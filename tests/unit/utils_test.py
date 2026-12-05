@@ -9,7 +9,13 @@ import pytest
 from qs_codec.enums.charset import Charset
 from qs_codec.enums.format import Format
 from qs_codec.models.decode_options import DecodeOptions
-from qs_codec.models.overflow_dict import OverflowDict
+from qs_codec.models.overflow_dict import (
+    ConflictDict,
+    ConflictList,
+    OverflowDict,
+    parse_bounded_decimal_index,
+    parse_canonical_index,
+)
 from qs_codec.models.undefined import Undefined
 from qs_codec.utils.decode_utils import DecodeUtils
 from qs_codec.utils.encode_utils import EncodeUtils
@@ -633,16 +639,18 @@ class TestUtils:
 
         result = Utils.merge(target, ["x"], DecodeOptions(list_limit=1))
 
-        assert result == {"0": ["1", "x"], "1": "2"}
+        assert result == {"0": {"0": "1", "1": "x"}, "1": "2"}
         assert isinstance(result, OverflowDict)
+        assert isinstance(result["0"], OverflowDict)
 
     def test_merge_combines_list_target_with_overflow_source_by_index(self) -> None:
         source = OverflowDict({"0": "1", "1": "2"})
 
         result = Utils.merge(["x"], source, DecodeOptions(list_limit=1))
 
-        assert result == {"0": ["x", "1"], "1": "2"}
+        assert result == {"0": {"0": "x", "1": "1"}, "1": "2"}
         assert isinstance(result, OverflowDict)
+        assert isinstance(result["0"], OverflowDict)
 
     def test_merge_combines_mapping_target_with_list_by_index(self) -> None:
         target = {"0": "1", "1": "2", "2": "z"}
@@ -1319,3 +1327,165 @@ class TestDecodeUtilsHelpers:
 
     def test_decode_returns_none_for_none_input(self) -> None:
         assert DecodeUtils.decode(None) is None
+
+
+class TestOverflowProvenanceAndShift:
+    def test_parse_canonical_and_bounded_index_helpers(self) -> None:
+        assert parse_canonical_index("0") == 0
+        assert parse_canonical_index("42") == 42
+        assert parse_canonical_index("9007199254740991") == 9_007_199_254_740_991
+        assert parse_canonical_index("9007199254740992") is None
+        assert parse_canonical_index("01") is None
+        assert parse_canonical_index("-1") is None
+        assert parse_canonical_index("") is None
+        assert parse_canonical_index(0) is None
+        assert parse_canonical_index("9" * 4301) is None
+        assert parse_canonical_index("\u0661") is None
+
+        assert parse_bounded_decimal_index("0", 1) == 0
+        assert parse_bounded_decimal_index("9007199254740992", 16) == 9_007_199_254_740_992
+        assert parse_bounded_decimal_index("9" * 4301, 16) is None
+        assert parse_bounded_decimal_index("01", 16) is None
+        assert parse_bounded_decimal_index("", 16) is None
+        assert parse_bounded_decimal_index(123, 16) is None
+
+    def test_direct_occupied_key_combine(self) -> None:
+        overflow = OverflowDict({"9007199254740991": "x", "9007199254740992": "kept"})
+        assert overflow.max_index == 9_007_199_254_740_991
+        result = Utils.combine(overflow, "y")
+        assert isinstance(result, OverflowDict)
+        assert result == {
+            "9007199254740991": "x",
+            "9007199254740992": "kept",
+            "9007199254740993": "y",
+        }
+        assert result.max_index == 9_007_199_254_740_993
+        assert result.generated_indices == {9_007_199_254_740_993}
+
+    def test_direct_explicit_key_before_shift(self) -> None:
+        overflow = OverflowDict({"9007199254740991": "x", "9007199254740992": "kept"})
+        result = Utils.merge("s", overflow)  # type: ignore[arg-type]
+        assert isinstance(result, OverflowDict)
+        assert result == {
+            "0": "s",
+            "9007199254740992": "kept",
+            "9007199254740993": "x",
+        }
+        assert result.max_index == 9_007_199_254_740_993
+        assert result.generated_indices == {9_007_199_254_740_993}
+
+    def test_direct_append_then_shift_preserves_order_without_swaps(self) -> None:
+        ov = Utils.merge(OverflowDict({"9007199254740991": "x"}), "y")  # type: ignore[arg-type]
+        assert isinstance(ov, OverflowDict)
+        assert ov == {"9007199254740991": "x", "9007199254740992": "y"}
+        assert ov.generated_indices == {9_007_199_254_740_992}
+
+        shifted = Utils.merge("s", ov)  # type: ignore[arg-type]
+        assert isinstance(shifted, OverflowDict)
+        assert shifted == {
+            "0": "s",
+            "9007199254740992": "x",
+            "9007199254740993": "y",
+        }
+        assert shifted.max_index == 9_007_199_254_740_993
+        assert shifted.generated_indices == {9_007_199_254_740_992, 9_007_199_254_740_993}
+
+    def test_direct_explicit_key_append_then_shift(self) -> None:
+        ov = Utils.combine(OverflowDict({"9007199254740991": "x", "9007199254740992": "kept"}), "y")
+        assert isinstance(ov, OverflowDict)
+        shifted = Utils.merge("s", ov)  # type: ignore[arg-type]
+        assert isinstance(shifted, OverflowDict)
+        assert shifted == {
+            "0": "s",
+            "9007199254740992": "kept",
+            "9007199254740993": "x",
+            "9007199254740994": "y",
+        }
+
+    def test_seeded_compact_reinsert_shift_provenance_invalidation(self) -> None:
+        ov = OverflowDict(
+            {"9007199254740991": "x", "9007199254740992": Undefined()},
+            max_index=9_007_199_254_740_992,
+            generated_indices={9_007_199_254_740_992},
+        )
+        # Explicitly assert BEFORE compact
+        assert "9007199254740992" in ov
+        assert ov.generated_indices == {9_007_199_254_740_992}
+
+        Utils.compact({"a": ov})
+
+        # Explicitly assert AFTER compact
+        assert "9007199254740992" not in ov
+        assert ov.generated_indices is None
+
+        merged = Utils.merge(ov, {"9007199254740992": "explicit"})
+        assert isinstance(merged, OverflowDict)
+        assert merged.generated_indices is None
+
+        shifted = Utils.merge("s", merged)  # type: ignore[arg-type]
+        assert isinstance(shifted, OverflowDict)
+        assert shifted == {
+            "0": "s",
+            "9007199254740992": "explicit",
+            "9007199254740993": "x",
+        }
+
+    def test_mixed_4301_digit_explicit_key_overflow_append_and_shift(self) -> None:
+        big_key = "9" * 4301
+        ov = OverflowDict({"9007199254740991": "x", big_key: "big"})
+        appended = Utils.merge(ov, "y")  # type: ignore[arg-type]
+        assert isinstance(appended, OverflowDict)
+        assert appended == {
+            "9007199254740991": "x",
+            big_key: "big",
+            "9007199254740992": "y",
+        }
+        shifted = Utils.merge("s", appended)  # type: ignore[arg-type]
+        assert isinstance(shifted, OverflowDict)
+        assert shifted == {
+            "0": "s",
+            "9007199254740992": "x",
+            "9007199254740993": "y",
+            big_key: "big",
+        }
+
+    def test_overflow_dict_mutation_methods_prune_generated_indices(self) -> None:
+        ov = OverflowDict(
+            {"9007199254740991": "x", "9007199254740992": "y", "9007199254740993": "z"},
+            max_index=9_007_199_254_740_993,
+            generated_indices={9_007_199_254_740_992, 9_007_199_254_740_993},
+        )
+        assert ov.pop("missing", None) is None
+        assert ov.pop("9007199254740992") == "y"
+        assert ov.generated_indices == {9_007_199_254_740_993}
+        k, v = ov.popitem()
+        assert (k, v) == ("9007199254740993", "z")
+        assert ov.generated_indices is None
+
+        ov2 = OverflowDict(
+            {"9007199254740992": "y"},
+            max_index=9_007_199_254_740_992,
+            generated_indices={9_007_199_254_740_992},
+        )
+        ov2_deep = copy.deepcopy(ov2)
+        assert ov2_deep.generated_indices == {9_007_199_254_740_992}
+        ov2.clear()
+        assert ov2.max_index == -1
+        assert ov2.generated_indices is None
+
+    def test_conflict_containers_copy_and_update(self) -> None:
+        cl = ConflictList([{"a": 1}, "b"])
+        cl_copy = copy.copy(cl)
+        assert isinstance(cl_copy, ConflictList)
+        assert cl_copy == cl and cl_copy is not cl
+
+        cd = ConflictDict({"0": "a", "2": "b"})
+        assert cd.max_index == 2
+        cd["5"] = "c"
+        assert cd.max_index == 5
+        cd.update({"7": "d"})
+        assert cd.max_index == 7
+        cd_copy = copy.copy(cd)
+        cd_deep = copy.deepcopy(cd)
+        assert isinstance(cd_copy, ConflictDict) and cd_copy.max_index == 7
+        assert isinstance(cd_deep, ConflictDict) and cd_deep.max_index == 7

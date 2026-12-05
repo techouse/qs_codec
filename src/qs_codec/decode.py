@@ -24,7 +24,7 @@ from .enums.decode_kind import DecodeKind
 from .enums.duplicates import Duplicates
 from .enums.sentinel import Sentinel
 from .models.decode_options import DecodeOptions
-from .models.overflow_dict import CommaOverflowDict, OverflowDict
+from .models.overflow_dict import CommaOverflowDict, ConflictDict, ConflictList, OverflowDict, parse_canonical_index
 from .models.structured_key_scan import StructuredKeyScan
 from .models.undefined import UNDEFINED
 from .utils.decode_utils import DecodeUtils
@@ -33,6 +33,95 @@ from .utils.utils import Utils
 
 def _list_limit_exceeded_message(limit: int) -> str:
     return f"List limit exceeded: Only {limit} element{'' if limit == 1 else 's'} allowed in a list."
+
+
+def _alloc_copy_shell(src: t.Any) -> t.Any:
+    """Allocate an empty detached container shell matching ``src``'s merge/overflow kind."""
+    if isinstance(src, OverflowDict):
+        return src.__class__(max_index=src.max_index)
+    if isinstance(src, ConflictDict):
+        return ConflictDict(max_index=src.max_index)
+    if isinstance(src, Mapping):
+        return {}
+    if isinstance(src, ConflictList):
+        return ConflictList()
+    return []
+
+
+def _resolve_copy_value(
+    root_val: t.Any,
+    memo: t.Dict[int, t.Any],
+    pending_mutables: t.List[t.Tuple[t.Any, t.Any]],
+) -> t.Any:
+    """Resolve a copied value iteratively, preserving tuples and cycles through mutable shells."""
+    if isinstance(root_val, (Mapping, list)):
+        obj_id: int = id(root_val)
+        if obj_id not in memo:
+            shell: t.Any = _alloc_copy_shell(root_val)
+            memo[obj_id] = shell
+            pending_mutables.append((root_val, shell))
+        return memo[obj_id]
+
+    if not isinstance(root_val, tuple):
+        return root_val
+
+    root_id: int = id(root_val)
+    if root_id in memo:
+        return memo[root_id]
+
+    tuple_stack: t.List[t.Tuple[t.Tuple[t.Any, ...], bool]] = [(root_val, False)]
+    while tuple_stack:
+        cur_tuple, expanded = tuple_stack.pop()
+        cur_id: int = id(cur_tuple)
+        if cur_id in memo:
+            continue
+        if expanded:
+            memo[cur_id] = tuple(
+                memo[id(item)] if isinstance(item, (Mapping, list, tuple)) else item for item in cur_tuple
+            )
+            continue
+        tuple_stack.append((cur_tuple, True))
+        for item in cur_tuple:
+            if isinstance(item, (Mapping, list)):
+                item_id: int = id(item)
+                if item_id not in memo:
+                    item_shell: t.Any = _alloc_copy_shell(item)
+                    memo[item_id] = item_shell
+                    pending_mutables.append((item, item_shell))
+            elif isinstance(item, tuple) and id(item) not in memo:
+                tuple_stack.append((item, False))
+
+    return memo[root_id]
+
+
+def _copy_input(mapping: t.Mapping[str, t.Any]) -> t.Dict[str, t.Any]:
+    """Iteratively copy structured caller input so ``merge`` and ``compact`` never mutate it.
+
+    Copies every ``Mapping`` to a fresh ``dict`` (preserving ``OverflowDict``/``CommaOverflowDict``
+    and ``ConflictDict`` metadata), every ``list`` to a fresh ``list`` (preserving ``ConflictList``),
+    and every ``tuple`` to a fresh ``tuple`` with copied elements. Shared references and cycles
+    (including cycles passing through tuples) are preserved; opaque objects are kept by reference.
+    """
+    result: t.Dict[str, t.Any] = {}
+    memo: t.Dict[int, t.Any] = {id(mapping): result}
+    pending_mutables: t.List[t.Tuple[t.Any, t.Any]] = [(mapping, result)]
+
+    while pending_mutables:
+        src, dst = pending_mutables.pop()
+        if isinstance(src, Mapping):
+            if isinstance(dst, (OverflowDict, ConflictDict)):
+                for k, v in src.items():
+                    dict.__setitem__(dst, k, _resolve_copy_value(v, memo, pending_mutables))
+                if isinstance(dst, OverflowDict) and isinstance(src, OverflowDict):
+                    dst.merge_generated_from(src)
+            else:
+                for k, v in src.items():
+                    dst[k] = _resolve_copy_value(v, memo, pending_mutables)
+        elif isinstance(src, list):
+            for item in src:
+                dst.append(_resolve_copy_value(item, memo, pending_mutables))
+
+    return result
 
 
 def decode(
@@ -82,7 +171,7 @@ def decode(
     if decode_from_string:
         temp_obj: t.Optional[t.Dict[str, t.Any]] = _parse_query_string_values(str_value, opts)
     else:
-        temp_obj = dict(mapping_value)
+        temp_obj = _copy_input(mapping_value)
     if not temp_obj:
         return obj
 
@@ -535,32 +624,22 @@ def _parse_object(
             else:
                 decoded_root = clean_root
 
-            # Parse numeric segment to decide between dict key vs. list index.
-            index: t.Optional[int]
-            try:
-                index = int(decoded_root, 10)
-            except (ValueError, TypeError):
-                index = None
+            # Parse canonical numeric segment (0..=2^53-1) before calling int() to avoid digit-limit crashes.
+            index: t.Optional[int] = parse_canonical_index(decoded_root)
 
             if not parse_lists_enabled and decoded_root == "":
                 if Utils.is_overflow(leaf):
                     obj = leaf
                 else:
                     obj = {"0": leaf}
-            elif (
-                index is not None
-                and index >= 0
-                and root != decoded_root
-                and str(index) == decoded_root
-                and parse_lists_enabled
-            ):
+            elif index is not None and root != decoded_root and parse_lists_enabled:
                 if index < options.list_limit:
                     obj = [UNDEFINED for _ in range(index + 1)]
                     obj[index] = leaf
                 elif options.raise_on_limit_exceeded:
                     raise ValueError(_list_limit_exceeded_message(options.list_limit))
                 else:
-                    obj[decoded_root] = leaf
+                    obj = OverflowDict({decoded_root: leaf}, max_index=index)
             else:
                 # Preserve the literal decoded key for non-array roots (e.g. "[01]" -> "01"),
                 # matching Node `qs` behavior for leading-zero numeric-like segments.
