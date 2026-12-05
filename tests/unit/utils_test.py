@@ -1515,3 +1515,12 @@ class TestOverflowProvenanceAndShift:
         cd_deep = copy.deepcopy(cd)
         assert isinstance(cd_copy, ConflictDict) and cd_copy.max_index == 7
         assert isinstance(cd_deep, ConflictDict) and cd_deep.max_index == 7
+
+    def test_merge_skips_falsy_primitive_sources_while_preserving_empty_containers(self) -> None:
+        for falsy in (None, Undefined(), "", False, 0, 0.0, float("nan")):
+            assert Utils.merge("kept", falsy) == "kept"  # type: ignore[arg-type]
+            assert Utils.merge(["kept"], falsy) == ["kept"]  # type: ignore[arg-type]
+
+        # Empty containers are truthy in JS merge and must not be dropped.
+        assert Utils.merge("kept", []) == ["kept"]  # type: ignore[arg-type]
+        assert Utils.merge("kept", {}) == ["kept", {}]  # type: ignore[arg-type]
