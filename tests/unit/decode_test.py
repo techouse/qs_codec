@@ -3003,7 +3003,9 @@ class TestRulesBAndDDecodeParity:
         # Non-ASCII Unicode digits (Arabic-Indic) are not matched
         arabic_entity = "&#\u0669\u0667\u0668\u0666;"
         assert decode("a=%26%23\u0669\u0667\u0668\u0666%3B", opts) == {"a": arabic_entity}
-        # UTF-16 surrogates (0xD800..=0xDFFF) stay literal (Decision D4) while adjacent valid scalars decode
+        # UTF-16 unpaired surrogates (0xD800..=0xDFFF) stay literal (Decision D4),
+        # while adjacent valid high+low surrogate pairs combine into one Unicode astral scalar
+        # (matching Latin-1 encoder output -> UTF-8 round-trip) and adjacent valid BMP scalars decode.
         assert decode("a=%26%2355295%3B&b=%26%2355296%3B&c=%26%2357343%3B&d=%26%2357344%3B", opts) == {
             "a": "\ud7ff",
             "b": "&#55296;",
@@ -3011,6 +3013,37 @@ class TestRulesBAndDDecodeParity:
             "d": "\ue000",
         }
         assert decode("a=%26%2355296%3B", opts)["a"].encode("utf-8") == b"&#55296;"
+        assert decode(
+            "a=%26%2355296%3B%26%2356320%3B"
+            "&b=%26%2355357%3B%26%2356832%3B"
+            "&c=%26%2356319%3B%26%2357343%3B"
+            "&d=pre%26%2300055357%3B%26%2300056832%3Bpost"
+            "&e=%26%2355357%3B%26%2355357%3B%26%2356832%3B"
+            "&f=%26%2355357%3Bx%26%2356832%3B"
+            "&g=%26%2356832%3B%26%2355357%3B"
+            "&h=plain%26%23notnum%3B",
+            opts,
+        ) == {
+            "a": "\U00010000",
+            "b": "😀",
+            "c": "\U0010ffff",
+            "d": "pre😀post",
+            "e": "&#55357;😀",
+            "f": "&#55357;x&#56832;",
+            "g": "&#56832;&#55357;",
+            "h": "plain&#notnum;",
+        }
+        # Latin-1 -> interpret_numeric_entities -> UTF-8 transcoding round-trip across all formats
+        from qs_codec import EncodeOptions, Format, encode
+
+        for fmt in (Format.RFC3986, Format.RFC1738, Format.WHATWG):
+            for ch in ("\U00010000", "😀", "\U0010ffff"):
+                latin1_wire = encode({"a": ch}, EncodeOptions(charset=Charset.LATIN1, format=fmt))
+                decoded = decode(latin1_wire, opts)
+                assert decoded == {"a": ch}
+                assert decoded["a"].encode("utf-8") == ch.encode("utf-8")
+                utf8_wire = encode(decoded, EncodeOptions(charset=Charset.UTF8, format=fmt))
+                assert utf8_wire == encode({"a": ch}, EncodeOptions(charset=Charset.UTF8, format=fmt))
 
     def test_u17_custom_decoder_nan_preserved_under_interpret_numeric_entities(self) -> None:
         import math
