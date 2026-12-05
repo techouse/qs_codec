@@ -330,17 +330,16 @@ def _interpret_numeric_entities(value: str) -> str:
     if "&#" not in value:
         return value
 
-    matches: t.List[t.Match[str]] = list(_NUMERIC_ENTITY_RE.finditer(value))
-    if not matches:
+    match_iter: t.Iterator[t.Match[str]] = _NUMERIC_ENTITY_RE.finditer(value)
+    match: t.Optional[t.Match[str]] = next(match_iter, None)
+    if match is None:
         return value
 
     out: t.List[str] = []
     cursor: int = 0
-    idx: int = 0
-    total: int = len(matches)
+    pending: t.Optional[t.Match[str]] = None
 
-    while idx < total:
-        match: t.Match[str] = matches[idx]
+    while match is not None:
         if match.start() > cursor:
             out.append(value[cursor : match.start()])
 
@@ -348,32 +347,31 @@ def _interpret_numeric_entities(value: str) -> str:
         if code_point is None:
             out.append(match.group(0))
             cursor = match.end()
-            idx += 1
-            continue
-
-        if 0xD800 <= code_point <= 0xDBFF:
-            if idx + 1 < total and matches[idx + 1].start() == match.end():
-                low_cp: t.Optional[int] = _parse_numeric_entity_code_point(matches[idx + 1].group(1))
+        elif 0xD800 <= code_point <= 0xDBFF:
+            nxt: t.Optional[t.Match[str]] = next(match_iter, None)
+            if nxt is not None and nxt.start() == match.end():
+                low_cp: t.Optional[int] = _parse_numeric_entity_code_point(nxt.group(1))
                 if low_cp is not None and 0xDC00 <= low_cp <= 0xDFFF:
                     astral: int = 0x10000 + ((code_point - 0xD800) << 10) + (low_cp - 0xDC00)
                     out.append(chr(astral))
-                    cursor = matches[idx + 1].end()
-                    idx += 2
+                    cursor = nxt.end()
+                    match = next(match_iter, None)
                     continue
             out.append(match.group(0))
             cursor = match.end()
-            idx += 1
-            continue
-
-        if 0xDC00 <= code_point <= 0xDFFF:
+            pending = nxt
+        elif 0xDC00 <= code_point <= 0xDFFF:
             out.append(match.group(0))
             cursor = match.end()
-            idx += 1
-            continue
+        else:
+            out.append(chr(code_point))
+            cursor = match.end()
 
-        out.append(chr(code_point))
-        cursor = match.end()
-        idx += 1
+        if pending is not None:
+            match = pending
+            pending = None
+        else:
+            match = next(match_iter, None)
 
     if cursor < len(value):
         out.append(value[cursor:])
