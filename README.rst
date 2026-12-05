@@ -1250,10 +1250,13 @@ Security & compatibility notes (``qs`` v6.17.1)
   (including ``2^53`` and 4,300+ digit keys) stay ordinary dictionary string
   keys, avoiding IEEE-754 precision-loss overwrites and Python 3.11+ ``int``
   string-digit conversion limits.
-- **Numeric entities above ``0x10FFFF`` (intentional divergence):**
+- **Numeric entities (out-of-range and surrogates — intentional divergence):**
   ``interpret_numeric_entities=True`` matches ASCII ``&#[0-9]+;``, decodes
-  ``0..=0x10FFFF`` (including astral code points), and keeps out-of-range values
-  above ``0x10FFFF`` verbatim.
+  Unicode scalar values in ``0..=0x10FFFF`` (including astral code points) and
+  combines adjacent UTF-16 surrogate pairs (e.g., ``&#55357;&#56832;`` → ``😀``)
+  into a single scalar character, while keeping unpaired surrogate entities
+  (``0xD800..=0xDFFF``) and values above ``0x10FFFF`` verbatim so decoded
+  strings remain valid UTF-8.
 - **Cyclic structured-input merge guard (post-v6.17.1 safety exception):**
   When decoding structured mapping inputs (not query strings), ``Utils.merge``
   tracks active ``(id(target), id(source))`` container pairs along the current

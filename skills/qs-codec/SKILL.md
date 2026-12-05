@@ -204,9 +204,11 @@ Use these options with `qs.decode(query, qs.DecodeOptions(...))`:
   `charset_sentinel=True` when a form may include `utf8=...` to signal the real
   charset.
 - HTML numeric entities: `interpret_numeric_entities=True`, usually with
-  Latin-1 or charset sentinel handling (decodes ASCII decimal `0..=0x10FFFF`
-  including astral code points, preserves comma lists, and keeps values above
-  `0x10FFFF` verbatim).
+  Latin-1 or charset sentinel handling (decodes ASCII decimal Unicode scalars in
+  `0..=0x10FFFF` including astral code points and combines adjacent UTF-16
+  surrogate pairs such as `&#55357;&#56832;` → `😀`, preserves comma lists, and
+  keeps unpaired surrogates `0xD800..=0xDFFF` and values above `0x10FFFF`
+  verbatim).
 - Untrusted input: keep `depth`, `parameter_limit`, and `list_limit` bounded;
   `strict_depth=True` raises `IndexError` independently of
   `raise_on_limit_exceeded`, while `raise_on_limit_exceeded=True` raises

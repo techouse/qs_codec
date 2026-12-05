@@ -309,30 +309,76 @@ def _scan_structured_keys(temp_obj: Mapping[str, t.Any], options: DecodeOptions)
 _NUMERIC_ENTITY_RE: t.Pattern[str] = re.compile(r"&#([0-9]+);")
 
 
-def _replace_numeric_entity(match: t.Match[str]) -> str:
-    """Decode an ASCII decimal numeric entity in ``0..=0x10FFFF`` excluding UTF-16 surrogates.
-
-    Out-of-range values (``> 0x10FFFF``) and surrogate code points (``0xD800..=0xDFFF``) remain
-    literal so decoded Python strings stay valid UTF-8 scalar sequences.
-    """
-    digits: str = match.group(1).lstrip("0") or "0"
+def _parse_numeric_entity_code_point(digits_raw: str) -> t.Optional[int]:
+    """Parse an ASCII decimal numeric entity into ``0..=0x10FFFF`` before ``int()`` conversion."""
+    digits: str = digits_raw.lstrip("0") or "0"
     if len(digits) > 7:
-        return match.group(0)
+        return None
     code_point: int = int(digits, 10)
-    if code_point > 0x10FFFF or 0xD800 <= code_point <= 0xDFFF:
-        return match.group(0)
-    return chr(code_point)
+    return code_point if code_point <= 0x10FFFF else None
 
 
 def _interpret_numeric_entities(value: str) -> str:
     """Convert HTML numeric entities (e.g., ``&#169;``) to their character equivalents.
 
     Only used when ``options.interpret_numeric_entities`` is True and the effective charset
-    is Latin-1; matches ASCII digits ``[0-9]+``, decodes ``0..=0x10FFFF`` (including astral
-    code points), and leaves values above ``0x10FFFF`` or UTF-16 surrogates (``0xD800..=0xDFFF``)
-    verbatim.
+    is Latin-1; matches ASCII digits ``[0-9]+``, decodes Unicode scalar values in ``0..=0x10FFFF``
+    (including astral code points) and adjacent UTF-16 surrogate pairs (e.g.,
+    ``&#55357;&#56832;`` -> ``😀``), and leaves unpaired surrogates (``0xD800..=0xDFFF``) and
+    values above ``0x10FFFF`` verbatim so decoded strings remain valid UTF-8 scalar sequences.
     """
-    return _NUMERIC_ENTITY_RE.sub(_replace_numeric_entity, value)
+    if "&#" not in value:
+        return value
+
+    matches: t.List[t.Match[str]] = list(_NUMERIC_ENTITY_RE.finditer(value))
+    if not matches:
+        return value
+
+    out: t.List[str] = []
+    cursor: int = 0
+    idx: int = 0
+    total: int = len(matches)
+
+    while idx < total:
+        match: t.Match[str] = matches[idx]
+        if match.start() > cursor:
+            out.append(value[cursor : match.start()])
+
+        code_point: t.Optional[int] = _parse_numeric_entity_code_point(match.group(1))
+        if code_point is None:
+            out.append(match.group(0))
+            cursor = match.end()
+            idx += 1
+            continue
+
+        if 0xD800 <= code_point <= 0xDBFF:
+            if idx + 1 < total and matches[idx + 1].start() == match.end():
+                low_cp: t.Optional[int] = _parse_numeric_entity_code_point(matches[idx + 1].group(1))
+                if low_cp is not None and 0xDC00 <= low_cp <= 0xDFFF:
+                    astral: int = 0x10000 + ((code_point - 0xD800) << 10) + (low_cp - 0xDC00)
+                    out.append(chr(astral))
+                    cursor = matches[idx + 1].end()
+                    idx += 2
+                    continue
+            out.append(match.group(0))
+            cursor = match.end()
+            idx += 1
+            continue
+
+        if 0xDC00 <= code_point <= 0xDFFF:
+            out.append(match.group(0))
+            cursor = match.end()
+            idx += 1
+            continue
+
+        out.append(chr(code_point))
+        cursor = match.end()
+        idx += 1
+
+    if cursor < len(value):
+        out.append(value[cursor:])
+
+    return "".join(out)
 
 
 def _is_truthy_for_entity_interpretation(value: t.Any) -> bool:
