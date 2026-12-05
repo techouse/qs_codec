@@ -19,6 +19,7 @@ from qs_codec.decode import (
 from qs_codec.enums.decode_kind import DecodeKind
 from qs_codec.models.overflow_dict import ConflictDict, ConflictList, OverflowDict
 from qs_codec.utils.decode_utils import DecodeUtils
+from qs_codec.utils.utils import Utils
 
 
 class TestDecode:
@@ -2768,3 +2769,83 @@ class TestRuleAOverflowConflictSparseAndCopy:
         assert opaque_res["rx"] is opaque_re
         assert opaque_res["b"] is opaque_bytes
         assert opaque_res["c"] is opaque_custom
+
+
+class TestDecisionD6CyclicMergeGuard:
+    """Tests for the post-v6.17.1 safety exception (upstream 6b64e77 / Decision D6)."""
+
+    def test_meeting_dict_cycles_terminate_and_do_not_mutate_callers(self) -> None:
+        c1: t.Dict[str, t.Any] = {"x": "1"}
+        c1["self"] = c1
+        c2: t.Dict[str, t.Any] = {"y": "2"}
+        c2["self"] = c2
+
+        res = decode({"a": c1, "[a]": c2})
+        assert res["a"]["x"] == "1"
+        assert res["a"]["y"] == "2"
+        assert res["a"]["self"] is res["a"]
+        assert c1 == {"x": "1", "self": c1} and "y" not in c1
+        assert c2 == {"y": "2", "self": c2} and "x" not in c2
+
+    def test_meeting_list_cycles_terminate(self) -> None:
+        l1: t.List[t.Any] = []
+        l1.append(l1)
+        l2: t.List[t.Any] = []
+        l2.append(l2)
+
+        res = decode({"a": l1, "[a]": l2})
+        assert isinstance(res["a"], list)
+        assert res["a"][0] is res["a"]
+        assert res["a"] is not l1 and res["a"] is not l2
+
+    def test_meeting_cross_container_and_coercion_cycles_terminate(self) -> None:
+        # Dict -> list -> dict cycle
+        d1: t.Dict[str, t.Any] = {}
+        l1: t.List[t.Any] = [d1]
+        d1["items"] = l1
+        d2: t.Dict[str, t.Any] = {}
+        l2: t.List[t.Any] = [d2]
+        d2["items"] = l2
+
+        cross_res = decode({"a": d1, "[a]": d2})
+        assert isinstance(cross_res["a"], dict)
+        assert isinstance(cross_res["a"]["items"], list)
+        assert cross_res["a"]["items"][0] is cross_res["a"]
+
+        # Dict meeting list with index-coercion cycle (guard runs before coercion)
+        dm: t.Dict[str, t.Any] = {}
+        dm["0"] = dm
+        lm: t.List[t.Any] = []
+        lm.append(lm)
+        coerced_res_1 = decode({"a": dm, "[a]": lm})
+        assert isinstance(coerced_res_1["a"], dict)
+        coerced_res_2 = decode({"a": lm, "[a]": dm})
+        assert isinstance(coerced_res_2["a"], dict)
+
+    def test_same_cyclic_container_meeting_itself_terminates(self) -> None:
+        c: t.Dict[str, t.Any] = {"x": "1"}
+        c["self"] = c
+        res = decode({"a": c, "[a]": c})
+        assert res["a"]["self"] is res["a"]
+        assert c["x"] == "1"
+
+    def test_diamond_dag_shared_references_merge_on_both_sibling_branches(self) -> None:
+        shared_t = {"a": "1"}
+        shared_s = {"b": "2"}
+        res = decode({"x": {"p": shared_t, "q": shared_t}, "[x]": {"p": shared_s, "q": shared_s}})
+        # Active-path pop allows sibling branch 'q' to merge into the shared target again (matching Node v6.17.1)
+        assert res["x"]["p"] == {"a": "1", "b": ["2", "2"]}
+        assert res["x"]["q"] is res["x"]["p"]
+        assert shared_t == {"a": "1"}
+        assert shared_s == {"b": "2"}
+
+    def test_active_pairs_cleared_on_exception(self) -> None:
+        active_pairs: t.Set[t.Tuple[int, int]] = set()
+        with pytest.raises(ValueError, match="List limit exceeded"):
+            Utils.merge(
+                ["a"],
+                ["b"],
+                DecodeOptions(list_limit=1, raise_on_limit_exceeded=True),
+                _active_pairs=active_pairs,
+            )
+        assert not active_pairs
