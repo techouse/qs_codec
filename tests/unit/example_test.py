@@ -37,6 +37,14 @@ class TestDecoding:
         assert qs_codec.decode("a[b][c][d][e][f][g][h][i]=j", qs_codec.DecodeOptions(depth=1)) == {
             "a": {"b": {"[c][d][e][f][g][h][i]": "j"}}
         }
+        assert qs_codec.decode("a[b]=c&a%5Bd%5D=e", qs_codec.DecodeOptions(depth=0)) == {
+            "a[b]": "c",
+            "a[d]": "e",
+        }
+        assert qs_codec.decode("[a]=b&[a]b=foo", qs_codec.DecodeOptions(depth=0)) == {
+            "a": "b",
+            "[a]b": "foo",
+        }
 
         # The depth limit helps mitigate abuse when **qs_codec** is used to parse user input, and it is recommended to keep
         # it a reasonably small number. For similar reasons, by default **qs_codec** will only parse up to 1000 parameters.
@@ -451,3 +459,4 @@ class TestEncoding:
         assert qs_codec.encode({"a": "b c"}, qs_codec.EncodeOptions(format=qs_codec.Format.RFC3986)) == "a=b%20c"
         assert qs_codec.encode({"a": "b c"}, qs_codec.EncodeOptions(format=qs_codec.Format.RFC3986)) == "a=b%20c"
         assert qs_codec.encode({"a": "b c"}, qs_codec.EncodeOptions(format=qs_codec.Format.RFC1738)) == "a=b+c"
+        assert qs_codec.encode({"a": "~*() "}, qs_codec.EncodeOptions(format=qs_codec.Format.WHATWG)) == "a=%7E*%28%29+"

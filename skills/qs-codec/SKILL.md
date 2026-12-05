@@ -184,22 +184,35 @@ Use these options with `qs.decode(query, qs.DecodeOptions(...))`:
   list; use `qs.Duplicates.FIRST` or `qs.Duplicates.LAST` to collapse.
 - Bracket lists: enabled by default; set `parse_lists=False` to treat list
   syntax as dictionary keys.
-- List limits: default `list_limit` is `20`; numeric indices at or above the
-  limit become dictionary keys. The limit also applies cumulatively to lists
-  grown by duplicate keys, mixed notation, or comma-separated values. Exact-limit
-  results remain lists; soft overflow becomes a numeric-keyed dictionary, while
-  `raise_on_limit_exceeded=True` raises `ValueError`.
-- Comma-separated values such as `a=b,c`: `comma=True`.
+- List limits: default `list_limit` is `20` (enforced per list, so across
+  distinct keys total items can reach `parameter_limit * list_limit`); canonical
+  numeric indices in `0..=2^53 - 1` at or above the limit become dictionary
+  keys. The limit also applies cumulatively to lists grown by duplicate keys,
+  mixed notation, or comma-separated values. Exact-limit results remain lists;
+  soft overflow becomes a numeric-keyed dictionary, while
+  `raise_on_limit_exceeded=True` raises `ValueError` (scalars and
+  `allow_empty_lists=True` empty lists remain permitted at `list_limit <= 0`).
+- Comma-separated values such as `a=b,c`: `comma=True`. Note `a[]=b,c&a[]=d`
+  produces `{"a": [["b", "c"], "d"]}` whereas flat `a=b,c&a=d` produces
+  `{"a": ["b", "c", "d"]}`.
+- Flat keys without nesting: `depth=0` keeps keys flat (including
+  percent-encoded brackets), except a single outer wrapping bracket pair is
+  stripped (`[a]=b` → `{"a": "b"}`).
 - Tokens without `=` as `None`: `strict_null_handling=True`.
 - Custom delimiters: `delimiter=";"` or `delimiter=re.compile(r"[;,]")`.
 - Legacy charset input: `charset=qs.Charset.LATIN1`; use
   `charset_sentinel=True` when a form may include `utf8=...` to signal the real
   charset.
 - HTML numeric entities: `interpret_numeric_entities=True`, usually with
-  Latin-1 or charset sentinel handling.
+  Latin-1 or charset sentinel handling (decodes ASCII decimal `0..=0x10FFFF`
+  including astral code points, preserves comma lists, and keeps values above
+  `0x10FFFF` verbatim).
 - Untrusted input: keep `depth`, `parameter_limit`, and `list_limit` bounded;
-  use `strict_depth=True` plus `raise_on_limit_exceeded=True` when callers need
-  hard failures instead of soft limiting.
+  `strict_depth=True` raises `IndexError` independently of
+  `raise_on_limit_exceeded`, while `raise_on_limit_exceeded=True` raises
+  `ValueError` on parameter/list limits. Avoid parser differentials with flat
+  parsers/proxies: `qs.decode` splits on `]=` before `=` (e.g., `a=b[c]=d` →
+  `{"a=b": {"c": "d"}}`, `role=guest%5D=admin` → `{"role=guest]": "admin"}`).
 
 Example for a request query:
 
@@ -244,8 +257,10 @@ Use these options with `qs.encode(data, qs.EncodeOptions(...))`:
 - Emit empty lists as `foo[]`: `allow_empty_lists=True`.
 - Omit arbitrary keys by filtering them out of the input mapping before
   encoding; avoid internal sentinels in application snippets.
-- Legacy form spaces as `+`: `format=qs.Format.RFC1738`; the default is
-  `qs.Format.RFC3986`, which emits spaces as `%20`.
+- Legacy form spaces as `+`: `format=qs.Format.RFC1738` (leaves `(` / `)`
+  unencoded); WHATWG `URLSearchParams`-compatible encoding:
+  `format=qs.Format.WHATWG` (`A-Za-z0-9-._*` unencoded, spaces as `+`); the
+  default is `qs.Format.RFC3986`, which emits spaces as `%20`.
 - Legacy charset output: `charset=qs.Charset.LATIN1`; use
   `charset_sentinel=True` to prepend the `utf8=...` sentinel.
 - Custom behavior: use `encoder`, `serialize_date`, `sort`, or `filter` when

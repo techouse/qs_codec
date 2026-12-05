@@ -53,9 +53,15 @@ class DecodeOptions:
     when ``raise_on_limit_exceeded=True``.
 
     For bracket-array assignments such as ``foo[]=1,2,3``, each comma-split payload is wrapped as one
-    outer list element. With ``raise_on_limit_exceeded=True``, an oversized inner comma group raises
-    independently of the outer list limit. Otherwise it remains a nested group, while exceeding the
-    outer list limit changes the result to a numeric-keyed mapping.
+    outer list element (``a[]=b,c&a[]=d`` yields ``{"a": [["b", "c"], "d"]}``, whereas flat
+    ``a=b,c&a=d`` yields ``{"a": ["b", "c", "d"]}``). With ``raise_on_limit_exceeded=True``, an
+    oversized inner comma group raises independently of the outer list limit. Otherwise it remains a
+    nested group, while exceeding the outer list limit changes the result to a numeric-keyed mapping.
+
+    ``list_limit`` is enforced per list rather than globally across the whole query string; combined
+    with ``parameter_limit``, total decoded items across distinct keys can reach up to
+    ``parameter_limit * list_limit``. Canonical numeric indices are bounded to ``0..=2^53 - 1``
+    (``9_007_199_254_740_991``); larger digit strings remain ordinary dictionary keys.
     """
 
     charset: Charset = Charset.UTF8
@@ -85,7 +91,11 @@ class DecodeOptions:
 
     depth: int = 5
     """By default, when nesting ``dict``\\s ``qs_codec`` will only decode up to 5 children deep.
-    This depth can be overridden by setting the ``depth``.
+    This depth can be overridden by setting ``depth``.
+
+    Setting ``depth=0`` disables nested key splitting and keeps keys flat (including percent-encoded
+    brackets), except that a single outer wrapping bracket pair is stripped (e.g., ``[a]=b`` decodes
+    to ``{"a": "b"}``, while ``[a]b=foo`` and ``[abc=v`` remain literal keys).
     The depth limit helps mitigate abuse when ``qs_codec`` is used to parse user input,
     and it is recommended to keep it a reasonably small number."""
 
@@ -105,34 +115,35 @@ class DecodeOptions:
     """Set to ``True`` to ignore the leading question mark query prefix in the encoded input."""
 
     interpret_numeric_entities: bool = False
-    """Set to ``True`` to interpret HTML numeric entities (``&#...;``) in the encoded input."""
+    """Set to ``True`` to interpret ASCII decimal HTML numeric entities (``&#...;``) in Latin-1 mode.
+
+    Decodes Unicode code points in ``0..=0x10FFFF`` (including astral characters) while preserving
+    out-of-range values above ``0x10FFFF`` verbatim and keeping comma-split lists intact."""
 
     parse_lists: bool = True
     """To disable ``list`` parsing entirely, set ``parse_lists`` to ``False``."""
 
     strict_depth: bool = False
-    """Enforce the ``depth`` limit when decoding nested structures.
+    """Enforce the ``depth`` limit strictly when decoding nested structures.
 
-    When ``True``, the decoder will not descend beyond ``depth`` levels. Combined with
-    ``raise_on_limit_exceeded``:
-
-    - if ``raise_on_limit_exceeded=True``, exceeding the depth raises an ``IndexError``;
-    - if ``False``, the decoder stops descending and treats deeper content as a terminal value, preserving the last valid container without raising.
+    When ``True``, exceeding ``depth`` raises an ``IndexError`` immediately (independent of
+    ``raise_on_limit_exceeded``). When ``False`` (default), deeper bracket segments are preserved
+    as a single literal remainder key without raising.
     """
 
     strict_null_handling: bool = False
     """Set to ``True`` to decode values without ``=`` to ``None``."""
 
     raise_on_limit_exceeded: bool = False
-    """Raise instead of degrading gracefully when limits are exceeded.
+    """Raise instead of degrading gracefully when parameter or list limits are exceeded.
 
-    When ``True``, the decoder raises:
-    - a ``ValueError`` for parameter and list limit violations; and
-    - an ``IndexError`` when nesting deeper than ``depth`` **and** ``strict_depth=True``.
+    When ``True``, the decoder raises ``ValueError`` for ``parameter_limit`` and per-list
+    ``list_limit`` violations (including colliding pairs and oversized comma groups; scalars and
+    explicitly allowed empty lists remain permitted when ``list_limit <= 0``).
 
     When ``False`` (default), the decoder degrades gracefully: it slices the parameter list
-    at ``parameter_limit``, represents list overflows as numeric-keyed mappings, and—if
-    ``strict_depth=True``—stops descending once ``depth`` is reached without raising.
+    at ``parameter_limit`` and represents list overflows as numeric-keyed mappings. Depth-limit
+    errors are controlled separately by ``strict_depth=True``.
     """
 
     decoder: t.Optional[t.Callable[..., t.Optional[t.Any]]] = DecodeUtils.decode
