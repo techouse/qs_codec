@@ -18,6 +18,7 @@ Notes:
 """
 
 import copy
+import math
 import typing as t
 from collections import deque
 from collections.abc import Mapping as ABCMapping
@@ -41,6 +42,20 @@ from ..models.undefined import Undefined
 def _list_limit_exceeded_message(limit: int) -> str:
     """Build the canonical list-limit error message."""
     return f"List limit exceeded: Only {limit} element{'' if limit == 1 else 's'} allowed in a list."
+
+
+def _is_falsy_merge_source(value: t.Any) -> bool:
+    """Match JavaScript ``!source`` semantics for primitive falsy merge sources.
+
+    Empty containers (``[]``, ``()``, ``{}``) are truthy in JavaScript and therefore return ``False``.
+    """
+    if value is None or isinstance(value, Undefined) or value is False:
+        return True
+    if isinstance(value, str):
+        return value == ""
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return value == 0 or math.isnan(value)
+    return False
 
 
 def _overflow_index_pairs(mapping: OverflowDict) -> t.List[t.Tuple[int, t.Any]]:
@@ -278,7 +293,7 @@ class Utils:
                     current_target: t.Any = frame.target
                     current_source: t.Any = frame.source
 
-                    if current_source is None:
+                    if _is_falsy_merge_source(current_source):
                         _pop_merge_frame(stack, _active_pairs)
                         last_result = current_target
                         continue
@@ -384,11 +399,6 @@ class Utils:
                                     for i, item in enumerate(current_source)
                                     if not isinstance(item, Undefined)
                                 }
-                                continue
-
-                            if isinstance(current_source, Undefined) or current_source == "":
-                                _pop_merge_frame(stack, _active_pairs)
-                                last_result = current_target
                                 continue
 
                             if Utils.is_overflow(current_target):

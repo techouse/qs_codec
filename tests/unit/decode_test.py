@@ -2979,6 +2979,11 @@ class TestRulesBAndDDecodeParity:
         assert decode("x[toString]=foo", opts) == {"x[toString]": "foo"}
         assert decode("[abc=v", opts) == {"[abc": "v"}
         assert decode("[a]b=foo", opts) == {"[a]b": "foo"}
+        assert decode(
+            "[a]=p+q&a=",
+            DecodeOptions(depth=0, duplicates=Duplicates.FIRST, list_limit=0),
+        ) == {"a": "p q"}
+        assert decode("a[]=1&a=&b[21]=x&b=") == {"a": ["1"], "b": {"21": "x"}}
 
     def test_u24_interpret_numeric_entities_astral_and_bounded_ascii(self) -> None:
         opts = DecodeOptions(charset=Charset.LATIN1, interpret_numeric_entities=True)
