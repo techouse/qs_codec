@@ -37,7 +37,8 @@ class EncodeOptions:
     """When `True`, prefix the output with a `?` (useful when appending to a base URL)."""
 
     allow_empty_lists: bool = False
-    """When `True`, include empty lists in the output (e.g. `a[]=` instead of omitting)."""
+    """When `True`, include empty lists in the output (e.g. `a[]` instead of omitting).
+    The key prefix is encoded (when enabled) and formatted by `format.formatter`, while the trailing `[]` stays literal."""
 
     indices: t.Optional[bool] = None
     """Deprecated: prefer `list_format`. If set, maps to `ListFormat.INDICES` when `True` or `ListFormat.REPEAT` when `False`."""
@@ -64,14 +65,16 @@ class EncodeOptions:
     """When `True`, the encoder is applied to values only; keys are left unencoded."""
 
     format: Format = Format.RFC3986
-    """Space handling and percent-encoding style. `RFC3986` encodes spaces as `%20`, while
-    `RFC1738` uses `+`."""
+    """Space handling and percent-encoding style. `RFC3986` encodes spaces as `%20`,
+    `RFC1738` encodes spaces as `+` while leaving `(` and `)` unencoded, and `WHATWG`
+    matches `URLSearchParams` in UTF-8 (`A-Za-z0-9-._*` unencoded, spaces as `+`)."""
 
     filter: t.Optional[t.Union[t.Callable[[str, t.Any], t.Any], t.Sequence[t.Union[str, int]]]] = field(default=None)
     """Restrict which keys get included.
     - If a callable is provided, it is invoked for each key and should return the
     replacement value (or `None` to drop when `skip_nulls` applies).
-    - If a sequence is provided, only those keys/indices are retained.
+    - If a sequence is provided, only those keys/indices are retained; the caller's
+    sequence is never mutated, and when `sort` is set, nested levels follow the sorted copy.
     """
 
     skip_nulls: bool = False
@@ -85,6 +88,7 @@ class EncodeOptions:
         default=EncodeUtils.encode, init=False, repr=False
     )
     """Custom scalar encoder. Signature: `(value, charset|None, format|None) -> str`.
+    Receives the active `Charset` and `Format` (`RFC3986`, `RFC1738`, or `WHATWG`).
     Note: when `encode=False`, this is bypassed and values are joined without
     percent-encoding."""
 

@@ -255,6 +255,24 @@ This depth can be overridden by setting the `depth <https://techouse.github.io/q
        qs.DecodeOptions(depth=1),
    ) == {'a': {'b': {'[c][d][e][f][g][h][i]': 'j'}}}
 
+Setting ``depth=0`` keeps keys flat without splitting bracket notation
+(including percent-encoded brackets), except that a single outer wrapping
+bracket pair is stripped (e.g., ``[a]=b`` decodes to ``{'a': 'b'}``, while
+``[a]b=foo`` and ``[abc=v`` stay literal):
+
+.. code:: python
+
+   import qs_codec as qs
+
+   assert qs.decode('a[b]=c&a%5Bd%5D=e', qs.DecodeOptions(depth=0)) == {
+       'a[b]': 'c',
+       'a[d]': 'e',
+   }
+   assert qs.decode('[a]=b&[a]b=foo', qs.DecodeOptions(depth=0)) == {
+       'a': 'b',
+       '[a]b': 'foo',
+   }
+
 You can configure `decode <https://techouse.github.io/qs_codec/qs_codec.html#module-qs_codec.decode>`__ to throw an error
 when parsing nested input beyond this depth using `strict_depth <https://techouse.github.io/qs_codec/qs_codec.models.html#qs_codec.models.decode_options.DecodeOptions.strict_depth>`__ (defaults to ``False``):
 
@@ -536,9 +554,16 @@ default, or raises ``ValueError`` when ``raise_on_limit_exceeded=True``.
    ) == {'a': {'0': 'x', '1': 'y'}}
 
 With ``comma=True``, a flat comma value is subject to the same limit. A value
-assigned through ``[]=`` counts as one outer list element. Without raising,
-its inner comma-separated group may exceed ``list_limit`` and stays nested;
-with ``raise_on_limit_exceeded=True``, each oversized inner group raises too.
+assigned through ``[]=`` counts as one outer list element, so
+``a[]=b,c&a[]=d`` decodes to ``{'a': [['b', 'c'], 'd']}``, whereas flat
+``a=b,c&a=d`` decodes to ``{'a': ['b', 'c', 'd']}``. Without raising, an
+inner comma-separated group assigned through ``[]=`` may exceed ``list_limit``
+and stays nested; with ``raise_on_limit_exceeded=True``, each oversized inner
+group raises too. ``list_limit`` is enforced per list rather than globally
+across the entire query string (so combined with ``parameter_limit``, total
+items across distinct keys can reach ``parameter_limit * list_limit``); scalars
+and explicitly allowed empty lists (``a[]=`` with ``allow_empty_lists=True``)
+remain accepted even when ``list_limit <= 0``.
 When duplicate comma values extend an already-overflowed numeric-keyed mapping,
 an incoming list or tuple spreads into successive numeric keys. If a later comma
 group also exceeds ``list_limit``, it becomes an overflow mapping stored under
@@ -1174,14 +1199,15 @@ This also works for decoding of query strings:
        qs.DecodeOptions(decoder=custom_decoder)
    ) == {'a': 'こんにちは！'}
 
-RFC 3986 and RFC 1738 space encoding
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+RFC 3986, RFC 1738, and WHATWG encoding
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
 The default `format <https://techouse.github.io/qs_codec/qs_codec.models.html#qs_codec.models.encode_options.EncodeOptions.format>`__ is
 `RFC3986 <https://techouse.github.io/qs_codec/qs_codec.models.html#qs_codec.enums.format.Format.RFC3986>`__ which encodes
 ``' '`` to ``%20`` which is backward compatible. You can also set the
 `format <https://techouse.github.io/qs_codec/qs_codec.models.html#qs_codec.models.encode_options.EncodeOptions.format>`__ to
-`RFC1738 <https://techouse.github.io/qs_codec/qs_codec.models.html#qs_codec.enums.format.Format.RFC1738>`__ which encodes ``' '`` to ``+``.
+`RFC1738 <https://techouse.github.io/qs_codec/qs_codec.models.html#qs_codec.enums.format.Format.RFC1738>`__ (encodes ``' '`` to ``+`` and leaves ``(`` / ``)`` unencoded), or
+`WHATWG <https://techouse.github.io/qs_codec/qs_codec.models.html#qs_codec.enums.format.Format.WHATWG>`__ (matches WHATWG ``URLSearchParams`` in UTF-8: ``A-Za-z0-9-._*`` unencoded, ``' '`` to ``+``, ``~`` / ``(`` / ``)`` percent-encoded).
 
 .. code:: python
 
@@ -1198,6 +1224,42 @@ The default `format <https://techouse.github.io/qs_codec/qs_codec.models.html#qs
        {'a': 'b c'},
        qs.EncodeOptions(format=qs.Format.RFC1738)
    ) == 'a=b+c'
+
+   assert qs.encode(
+       {'a': '~*() '},
+       qs.EncodeOptions(format=qs.Format.WHATWG)
+   ) == 'a=%7E*%28%29+'
+
+Security & compatibility notes (``qs`` v6.17.1)
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+- **Parser-differential guidance:** ``decode`` splits each ``key=value`` part on
+  the first ``]=`` before falling back to ``=`` (after normalizing ``%5B`` /
+  ``%5D`` to literal brackets), matching Node ``qs``. Inputs such as
+  ``a=b[c]=d``, ``q=%5B1%5D=2``, ``role=guest%5Bx%5Dy%5D=z``, or
+  ``role=guest%5D=admin`` therefore split at ``]=`` rather than the first ``=``.
+  Avoid parsing the same query string with both a flat parser (such as a proxy
+  or ``urllib.parse.parse_qs``) and ``qs_codec`` for security decisions; keep
+  ``parameter_limit``, ``depth`` (with ``strict_depth=True``), and ``list_limit``
+  (with ``raise_on_limit_exceeded=True``) bounded on untrusted input.
+- **Canonical index upper bound (intentional divergence):** Canonical numeric
+  bracket, overflow, and conflict indices are strictly ASCII non-negative
+  integers in ``0..=9_007_199_254_740_991`` (``2^53 - 1``). Larger digit strings
+  (including ``2^53`` and 4,300+ digit keys) stay ordinary dictionary string
+  keys, avoiding IEEE-754 precision-loss overwrites and Python 3.11+ ``int``
+  string-digit conversion limits.
+- **Numeric entities above ``0x10FFFF`` (intentional divergence):**
+  ``interpret_numeric_entities=True`` matches ASCII ``&#[0-9]+;``, decodes
+  ``0..=0x10FFFF`` (including astral code points), and keeps out-of-range values
+  above ``0x10FFFF`` verbatim.
+- **Cyclic structured-input merge guard (post-v6.17.1 safety exception):**
+  When decoding structured mapping inputs (not query strings), ``Utils.merge``
+  tracks active ``(id(target), id(source))`` container pairs along the current
+  merge path (derived from upstream ``ljharb/qs`` commit ``6b64e77``) so
+  conflicting cyclic containers terminate cleanly instead of looping until OOM.
+- **Python-specific semantics:** ``decode_dot_in_keys=True`` requires
+  ``allow_dots=True``; sparse holes are represented internally via ``Undefined``;
+  and JavaScript prototype-key dropping does not apply to Python dicts.
 
 --------------
 
