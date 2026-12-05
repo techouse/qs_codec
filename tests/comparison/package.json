@@ -6,6 +6,6 @@
   "license": "BSD-3-Clause",
   "packageManager": "pnpm@12.6.0",
   "dependencies": {
-    "qs": "^6.16.0"
+    "qs": "6.17.1"
   }
 }
