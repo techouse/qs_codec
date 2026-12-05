@@ -1524,3 +1524,6 @@ class TestOverflowProvenanceAndShift:
         # Empty containers are truthy in JS merge and must not be dropped.
         assert Utils.merge("kept", []) == ["kept"]  # type: ignore[arg-type]
         assert Utils.merge("kept", {}) == ["kept", {}]  # type: ignore[arg-type]
+        # Large arbitrary-precision integers must not coerce to float (OverflowError).
+        huge = 10**400
+        assert Utils.merge("kept", huge) == ["kept", huge]  # type: ignore[arg-type]

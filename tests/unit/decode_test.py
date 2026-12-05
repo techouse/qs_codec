@@ -3003,3 +3003,63 @@ class TestRulesBAndDDecodeParity:
         # Non-ASCII Unicode digits (Arabic-Indic) are not matched
         arabic_entity = "&#\u0669\u0667\u0668\u0666;"
         assert decode("a=%26%23\u0669\u0667\u0668\u0666%3B", opts) == {"a": arabic_entity}
+        # UTF-16 surrogates (0xD800..=0xDFFF) stay literal (Decision D4) while adjacent valid scalars decode
+        assert decode("a=%26%2355295%3B&b=%26%2355296%3B&c=%26%2357343%3B&d=%26%2357344%3B", opts) == {
+            "a": "\ud7ff",
+            "b": "&#55296;",
+            "c": "&#57343;",
+            "d": "\ue000",
+        }
+        assert decode("a=%26%2355296%3B", opts)["a"].encode("utf-8") == b"&#55296;"
+
+    def test_u17_custom_decoder_nan_preserved_under_interpret_numeric_entities(self) -> None:
+        import math
+
+        def nan_decoder(val: t.Optional[str], _charset: t.Optional[Charset] = None) -> t.Any:
+            return float("nan") if val == "nan" else val
+
+        opts = DecodeOptions(
+            comma=True,
+            charset=Charset.LATIN1,
+            interpret_numeric_entities=True,
+            decoder=nan_decoder,
+        )
+        comma_res = decode("a=nan,b", opts)
+        assert isinstance(comma_res["a"], list)
+        assert isinstance(comma_res["a"][0], float) and math.isnan(comma_res["a"][0])
+        assert comma_res["a"][1] == "b"
+
+        scalar_res = decode("a=nan", opts)
+        assert isinstance(scalar_res["a"], float) and math.isnan(scalar_res["a"])
+
+    def test_copy_input_pins_lazy_mapping_containers_against_id_reuse(self) -> None:
+        from collections.abc import Mapping as AbcMapping
+
+        class LazyItem(AbcMapping):  # type: ignore[type-arg]
+            def __init__(self, label: str) -> None:
+                self._label = label
+
+            def __iter__(self) -> t.Iterator[str]:
+                return iter(("value", "wrapped"))
+
+            def __len__(self) -> int:
+                return 2
+
+            def __getitem__(self, key: str) -> t.Any:
+                if key == "value":
+                    return {"label": self._label}
+                if key == "wrapped":
+                    return ({"tuple_label": self._label},)
+                raise KeyError(key)
+
+        out = decode({"left": LazyItem("left"), "right": LazyItem("right")})
+        assert out["left"]["value"]["label"] == "left"
+        assert out["right"]["value"]["label"] == "right"
+        assert out["left"]["value"] is not out["right"]["value"]
+        assert out["left"]["wrapped"][0]["tuple_label"] == "left"
+        assert out["right"]["wrapped"][0]["tuple_label"] == "right"
+        assert out["left"]["wrapped"][0] is not out["right"]["wrapped"][0]
+
+    def test_merge_accepts_large_python_integers_without_float_overflow(self) -> None:
+        huge = 10**400
+        assert decode({"a": "x", "[a]": huge}) == {"a": ["x", huge]}
