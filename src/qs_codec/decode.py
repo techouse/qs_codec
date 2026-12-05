@@ -181,6 +181,10 @@ def decode(
     if decode_from_string and not structured_scan.has_any_structured_syntax:
         return Utils.compact(temp_obj)
 
+    # Post-v6.17.1 safety exception (upstream 6b64e77 / Decision D6):
+    # guard active (target, source) pairs only for structured/mapping inputs.
+    active_pairs: t.Optional[t.Set[t.Tuple[int, int]]] = None if decode_from_string else set()
+
     # Iterate over the keys and setup the new object
     for key, val in temp_obj.items():
         if (
@@ -203,7 +207,7 @@ def decode(
             obj = new_obj
             continue
 
-        obj = Utils.merge(obj, new_obj, opts)  # type: ignore [assignment]
+        obj = Utils.merge(obj, new_obj, opts, _active_pairs=active_pairs)  # type: ignore [assignment]
 
     return Utils.compact(obj)
 
