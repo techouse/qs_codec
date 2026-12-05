@@ -31,10 +31,14 @@ class EncodeUtils:
     RFC1738_SAFE_CHARS: t.Set[int] = SAFE_CHARS | {0x28, 0x29}
     """0-9, A-Z, a-z, -, ., _, ~, (, )"""
 
+    WHATWG_SAFE_CHARS: t.Set[int] = SAFE_ALPHA | {0x2A, 0x2D, 0x2E, 0x5F}
+    """0-9, A-Z, a-z, *, -, ., _ (WHATWG application/x-www-form-urlencoded)"""
+
     SAFE_POINTS_ASCII: t.Tuple[bool, ...] = tuple(map(SAFE_POINTS.__contains__, range(0x80)))
     RFC1738_SAFE_POINTS_ASCII: t.Tuple[bool, ...] = tuple(map(RFC1738_SAFE_POINTS.__contains__, range(0x80)))
     SAFE_CHARS_ASCII: t.Tuple[bool, ...] = tuple(map(SAFE_CHARS.__contains__, range(0x80)))
     RFC1738_SAFE_CHARS_ASCII: t.Tuple[bool, ...] = tuple(map(RFC1738_SAFE_CHARS.__contains__, range(0x80)))
+    WHATWG_SAFE_CHARS_ASCII: t.Tuple[bool, ...] = tuple(map(WHATWG_SAFE_CHARS.__contains__, range(0x80)))
 
     _RE_UXXXX = re.compile(r"%u([0-9a-fA-F]{4})")
 
@@ -118,7 +122,7 @@ class EncodeUtils:
         if charset == Charset.LATIN1:
             u_escape_pattern: t.Pattern[str] = cls._RE_UXXXX
             escaped: str = cls.escape(string, format)
-            return u_escape_pattern.sub(lambda m: f"%26%23{int(m.group(1), 16)}%3B", escaped)
+            return u_escape_pattern.sub(lambda m: f"%26%23{int(m.group(1), 16)}%3B", escaped).replace("+", "%2B")
 
         return cls._encode_string(string, format)
 
@@ -140,16 +144,23 @@ class EncodeUtils:
         return str(value)
 
     @classmethod
+    def _safe_chars_for_format(cls, format: t.Optional[Format]) -> t.Tuple[bool, ...]:
+        """Return the ASCII safe-character lookup table for ``format``."""
+        if format == Format.RFC1738:
+            return cls.RFC1738_SAFE_CHARS_ASCII
+        if format == Format.WHATWG:
+            return cls.WHATWG_SAFE_CHARS_ASCII
+        return cls.SAFE_CHARS_ASCII
+
+    @classmethod
     def _encode_string(cls, string: str, format: t.Optional[Format]) -> str:
-        """Percent-encode `string` per RFC3986 or RFC1738, operating on UTF-16 code units.
+        """Percent-encode `string` per RFC3986, RFC1738, or WHATWG, operating on UTF-16 code units.
 
         We first expand non-BMP code points into surrogate pairs so that indexing and length checks are done in
         *code units*, matching JavaScript semantics. We then walk the string with a manual index, skipping the low
-        surrogate when we emit a surrogate pair.
+        surrogate when we emit a surrogate pair, and emitting U+FFFD (``%EF%BF%BD``) for lone surrogates.
         """
-        safe_chars_ascii: t.Tuple[bool, ...] = (
-            cls.RFC1738_SAFE_CHARS_ASCII if format == Format.RFC1738 else cls.SAFE_CHARS_ASCII
-        )
+        safe_chars_ascii: t.Tuple[bool, ...] = cls._safe_chars_for_format(format)
         if string.isascii():
             if cls._all_ascii_safe(string, safe_chars_ascii):
                 return string
@@ -184,21 +195,25 @@ class EncodeUtils:
                 )
                 i += 1
                 continue
-            # Surrogates → 4-byte UTF-8 (only when a valid high+low pair is present)
-            if 0xD800 <= c <= 0xDBFF and (i + 1) < n:
+            # 3-byte UTF-8 (non-surrogate BMP)
+            if c < 0xD800 or c >= 0xE000:
+                buffer.extend(
+                    [
+                        hex_table[0xE0 | (c >> 12)],
+                        hex_table[0x80 | ((c >> 6) & 0x3F)],
+                        hex_table[0x80 | (c & 0x3F)],
+                    ]
+                )
+                i += 1
+                continue
+            # Surrogates → 4-byte UTF-8 for valid high+low pairs, or U+FFFD (%EF%BF%BD) for lone surrogates
+            if c <= 0xDBFF and (i + 1) < n:
                 next_c = ord(s[i + 1])
                 if 0xDC00 <= next_c <= 0xDFFF:
                     buffer.extend(cls._encode_surrogate_pair(s, i, c))
                     i += 2
                     continue
-            # 3-byte UTF-8 (non-surrogate BMP)
-            buffer.extend(
-                [
-                    hex_table[0xE0 | (c >> 12)],
-                    hex_table[0x80 | ((c >> 6) & 0x3F)],
-                    hex_table[0x80 | (c & 0x3F)],
-                ]
-            )
+            buffer.append("%EF%BF%BD")
             i += 1
 
         return "".join(buffer)
@@ -206,9 +221,7 @@ class EncodeUtils:
     @classmethod
     def _is_safe_char(cls, c: int, format: t.Optional[Format]) -> bool:
         """Return True if code unit `c` is allowed unescaped for the given `format`."""
-        safe_chars_ascii: t.Tuple[bool, ...] = (
-            cls.RFC1738_SAFE_CHARS_ASCII if format == Format.RFC1738 else cls.SAFE_CHARS_ASCII
-        )
+        safe_chars_ascii: t.Tuple[bool, ...] = cls._safe_chars_for_format(format)
         return c < 0x80 and safe_chars_ascii[c]
 
     @classmethod
@@ -217,7 +230,8 @@ class EncodeUtils:
 
         - ASCII (`c &lt; 0x80`) → single `%XX`.
         - Two-byte, three-byte UTF-8 forms as needed.
-        - If `c` is a surrogate, defer to `_encode_surrogate_pair`.
+        - If `c` is a valid high+low surrogate pair, defer to `_encode_surrogate_pair`;
+          lone surrogates emit U+FFFD (``["%EF", "%BF", "%BD"]``).
         """
         if c < 0x80:  # ASCII
             return [cls.HEX_TABLE[c]]
@@ -232,7 +246,11 @@ class EncodeUtils:
                 cls.HEX_TABLE[0x80 | ((c >> 6) & 0x3F)],
                 cls.HEX_TABLE[0x80 | (c & 0x3F)],
             ]
-        return cls._encode_surrogate_pair(string, i, c)
+        if c <= 0xDBFF and (i + 1) < len(string):
+            next_c: int = ord(string[i + 1])
+            if 0xDC00 <= next_c <= 0xDFFF:
+                return cls._encode_surrogate_pair(string, i, c)
+        return ["%EF", "%BF", "%BD"]
 
     @classmethod
     def _encode_surrogate_pair(cls, string: str, i: int, c: int) -> t.List[str]:

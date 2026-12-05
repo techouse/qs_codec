@@ -103,6 +103,7 @@ def encode(value: t.Any, options: t.Optional[EncodeOptions] = None) -> str:
 
     # If an iterable filter is provided for the root, restrict emission to those keys.
     obj_keys: t.Optional[t.List[t.Any]] = None
+    effective_filter: t.Optional[t.Union[t.Callable[[str, t.Any], t.Any], t.Sequence[t.Union[str, int]]]] = filter_opt
     if filter_opt is not None:
         if filter_is_callable:
             # Callable filter may transform the root object.
@@ -111,6 +112,7 @@ def encode(value: t.Any, options: t.Optional[EncodeOptions] = None) -> str:
         elif filter_is_sequence:
             filter_keys = t.cast(t.Sequence[t.Union[str, int]], filter_opt)
             obj_keys = list(filter_keys)
+            effective_filter = obj_keys
 
     # Single-item list round-trip marker when using comma format.
     comma_round_trip: bool = list_format == ListFormat.COMMA and opts.comma_round_trip is True
@@ -120,8 +122,11 @@ def encode(value: t.Any, options: t.Optional[EncodeOptions] = None) -> str:
         obj_keys = list(obj) if isinstance(obj, dict) else list(obj.keys())
 
     # Deterministic ordering via user-supplied comparator (if any).
+    # When a sequence filter is used, pass the sorted copy into nested encoding without mutating caller's sequence.
     if sort_opt is not None:
         obj_keys = sorted(obj_keys, key=cmp_to_key(sort_opt))
+        if filter_is_sequence:
+            effective_filter = obj_keys
 
     # Side channel seed for legacy `_encode` compatibility (and cycle-state bootstrap when provided).
     side_channel: WeakKeyDictionary[t.Any, t.Any] = WeakKeyDictionary()
@@ -152,7 +157,7 @@ def encode(value: t.Any, options: t.Optional[EncodeOptions] = None) -> str:
             encoder=encoder,
             serialize_date=opts.serialize_date,
             sort=sort_opt,
-            filter_=filter_opt,
+            filter_=effective_filter,
             formatter=formatter,
             allow_empty_lists=opts.allow_empty_lists,
             strict_null_handling=opts.strict_null_handling,
@@ -888,7 +893,10 @@ def _encode(
                 comma_effective_length = len(comma_items)
 
                 if frame.encode_values_only and callable(frame.encoder):
-                    encoded_items = [frame.encoder(item, frame.charset, frame.format) for item in comma_items]
+                    encoded_items = [
+                        None if item is None else frame.encoder(item, frame.charset, frame.format)
+                        for item in comma_items
+                    ]
                     obj_keys_value: str = ",".join("" if e is None else str(e) for e in encoded_items)
                 else:
                     obj_keys_value = ",".join(Utils.normalize_comma_elem(e) for e in comma_items)
@@ -909,7 +917,9 @@ def _encode(
                     keys = []
                 frame.obj_keys = sorted(keys, key=cmp_to_key(frame.sort)) if frame.sort is not None else keys
 
-            path_for_children: KeyPathNode = current_path.as_dot_encoded() if frame.encode_dot_in_keys else current_path
+            # Individual key segments already encode literal dots when requested; do not re-encode
+            # structural separator dots accumulated in `current_path` (U10).
+            path_for_children: KeyPathNode = current_path
 
             single_item_for_round_trip: bool = False
             if frame.comma_round_trip and frame.is_sequence:
@@ -921,8 +931,17 @@ def _encode(
             frame.adjusted_path = path_for_children.append("[]") if single_item_for_round_trip else path_for_children
 
             if frame.allow_empty_lists and frame.is_sequence and not obj:
+                empty_list_prefix: str = frame.adjusted_path.materialize()
+                encoded_empty_prefix: str = (
+                    frame.encoder(empty_list_prefix, frame.charset, frame.format)
+                    if callable(frame.encoder) and not frame.encode_values_only
+                    else empty_list_prefix
+                )
+                formatted_empty_prefix: str = (
+                    frame.formatter(encoded_empty_prefix) if frame.formatter is not None else encoded_empty_prefix
+                )
                 stack.pop()
-                last_result = [frame.adjusted_path.append("[]").materialize()]
+                last_result = [f"{formatted_empty_prefix}[]"]
                 continue
 
             frame.index = 0

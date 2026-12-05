@@ -368,7 +368,7 @@ class TestUtils:
     @pytest.mark.parametrize(
         "decoded, encoded, format",
         [
-            ("foo+bar", "foo+bar", None),
+            ("foo+bar", "foo%2Bbar", None),
             ("foo-bar", "foo-bar", None),
             ("foo_bar", "foo_bar", None),
             ("foo~bar", "foo%7Ebar", None),
@@ -376,6 +376,7 @@ class TestUtils:
             ("foo bar", "foo%20bar", None),
             ("foo(bar)", "foo%28bar%29", None),
             ("foo(bar)", "foo(bar)", Format.RFC1738),
+            ("foo(bar)", "foo%28bar%29", Format.WHATWG),
             ([1, 2], "", None),
             ({"a": "b"}, "", None),
             (("a", "b"), "", None),
@@ -1077,6 +1078,13 @@ class TestUtils:
             ("@", Format.RFC1738, False),
             ("*", Format.RFC3986, False),
             ("*", Format.RFC1738, False),
+            ("*", Format.WHATWG, True),
+            ("~", Format.WHATWG, False),
+            ("(", Format.WHATWG, False),
+            (")", Format.WHATWG, False),
+            ("-", Format.WHATWG, True),
+            (".", Format.WHATWG, True),
+            ("_", Format.WHATWG, True),
         ],
     )
     def test_is_safe_char(self, char: str, format: Format, expected: bool) -> None:
@@ -1099,6 +1107,24 @@ class TestUtils:
         s = EncodeUtils._to_surrogates("💩")
         result = EncodeUtils._encode_char(s, 0, ord(s[0]))
         assert result == ["%F0", "%9F", "%92", "%A9"]
+
+    def test_encode_lone_surrogates_emit_replacement_character_in_utf8(self) -> None:
+        assert EncodeUtils._encode_char("\ud800", 0, 0xD800) == ["%EF", "%BF", "%BD"]
+        assert EncodeUtils._encode_char("\udc00", 0, 0xDC00) == ["%EF", "%BF", "%BD"]
+        assert EncodeUtils._encode_char("\ud800a", 0, 0xD800) == ["%EF", "%BF", "%BD"]
+
+        assert EncodeUtils.encode("\ud800") == "%EF%BF%BD"
+        assert EncodeUtils.encode("\udc00") == "%EF%BF%BD"
+        assert EncodeUtils.encode("\ud800a") == "%EF%BF%BDa"
+        assert EncodeUtils.encode("\udc00a") == "%EF%BF%BDa"
+        assert EncodeUtils.encode("\ud800\ud800\udc00") == "%EF%BF%BD%F0%90%80%80"
+        assert EncodeUtils.encode("\udc00\ud800") == "%EF%BF%BD%EF%BF%BD"
+        # Valid surrogate pairs across 1024-unit chunk boundaries
+        prefix = "a" * 1023
+        assert EncodeUtils.encode(prefix + "😀") == prefix + "%F0%9F%98%80"
+        assert EncodeUtils.encode(prefix + "\ud83d\ude00") == prefix + "%F0%9F%98%80"
+        # Latin-1 surrogate entity path untouched
+        assert EncodeUtils.encode("\ud800", charset=Charset.LATIN1) == "%26%2355296%3B"
 
     def test_encode_string(self):
         assert EncodeUtils._encode_string("💩", Format.RFC3986) == "%F0%9F%92%A9"

@@ -2,10 +2,12 @@
 
 This module defines the :class:`Format` enum that specifies how space and other
 characters are normalized in a *percent-encoded* query string after encoding.
-Two common profiles are provided:
+Three profiles are provided:
 
 - :attr:`Format.RFC1738` – replaces "%20" with "+" in the final output.
 - :attr:`Format.RFC3986` – leaves "%20" as-is (default on the web today).
+- :attr:`Format.WHATWG` – replaces "%20" with "+" and uses the WHATWG
+  ``URLSearchParams`` percent-encode set in UTF-8 mode.
 
 Use the functions on :class:`Formatter` if you need direct access to the
 formatting operations.
@@ -44,6 +46,15 @@ class Formatter:
         """
         return value
 
+    @staticmethod
+    def whatwg(value: str) -> str:
+        """Apply WHATWG ``application/x-www-form-urlencoded`` post-processing.
+
+        Replaces occurrences of ``"%20"`` with ``"+"`` to match the WHATWG URL
+        Standard (``URLSearchParams``) serializer.
+        """
+        return value.replace("%20", "+")
+
 
 @dataclass(frozen=True)
 class _FormatDataMixin:
@@ -76,3 +87,6 @@ class Format(_FormatDataMixin, Enum):
 
     RFC3986 = "RFC3986", Formatter.rfc3986
     """`RFC 3986 <https://datatracker.ietf.org/doc/html/rfc3986>`_."""
+
+    WHATWG = "WHATWG", Formatter.whatwg
+    """`WHATWG URL Standard <https://url.spec.whatwg.org/#application/x-www-form-urlencoded>`_."""
