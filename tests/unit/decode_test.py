@@ -1,6 +1,7 @@
 import re
 import sys
 import typing as t
+from collections.abc import Mapping as ABCMapping
 from contextlib import nullcontext as does_not_raise
 from datetime import datetime
 from sys import getsizeof
@@ -16,7 +17,7 @@ from qs_codec.decode import (
     _scan_structured_keys,
 )
 from qs_codec.enums.decode_kind import DecodeKind
-from qs_codec.models.overflow_dict import OverflowDict
+from qs_codec.models.overflow_dict import ConflictDict, ConflictList, OverflowDict
 from qs_codec.utils.decode_utils import DecodeUtils
 
 
@@ -942,7 +943,9 @@ class TestDecode:
         assert "bar" in parsed["foo"]
         assert "baz" in parsed["foo"]
         assert parsed["foo"]["bar"] == "baz"
-        assert parsed["foo"]["baz"] == a
+        assert parsed["foo"]["baz"] is not a
+        assert parsed["foo"]["baz"]["b"] is parsed["foo"]["baz"]
+        assert a["b"] is a
 
     def test_does_not_crash_when_parsing_deep_dicts(self) -> None:
         depth: int = 5000
@@ -1542,17 +1545,17 @@ class TestListLimit:
         [
             pytest.param(
                 "a=1,2&a[]=x",
-                {"a": {"0": ["1", "x"], "1": "2"}},
+                {"a": {"0": {"0": "1", "1": "x"}, "1": "2"}},
                 id="overflow-then-bracket",
             ),
             pytest.param(
                 "a[]=x&a=1,2",
-                {"a": {"0": ["x", "1"], "1": "2"}},
+                {"a": {"0": {"0": "x", "1": "1"}, "1": "2"}},
                 id="bracket-then-overflow",
             ),
             pytest.param(
                 "a=x&a=x&a[]=x",
-                {"a": {"0": ["x", "x"], "1": "x"}},
+                {"a": {"0": {"0": "x", "1": "x"}, "1": "x"}},
                 id="duplicates-then-bracket",
             ),
         ],
@@ -1562,6 +1565,7 @@ class TestListLimit:
 
         assert result == expected
         assert isinstance(result["a"], OverflowDict)
+        assert isinstance(result["a"]["0"], OverflowDict)
 
     def test_mapping_values_merge_with_later_bracket_assignment(self) -> None:
         result = decode("a=1,2&a[2]=z&a[]=x", DecodeOptions(comma=True, list_limit=2))
@@ -2467,3 +2471,300 @@ class TestGHSA2026CommaArrayLimit:
         )
 
         assert result == {"a": ["1", "2", "3", "4", "5"]}
+
+
+class TestRuleAOverflowConflictSparseAndCopy:
+    _HUGE_4301: str = "9" * 4301
+
+    @pytest.mark.parametrize(
+        "boundary",
+        [
+            "2147483647",
+            "2147483648",
+            "4294967295",
+            "9007199254740991",
+            "9007199254740992",
+            "9007199254740993",
+            "18446744073709551615",
+            _HUGE_4301,
+        ],
+    )
+    def test_boundary_duplicate_combine_parity(self, boundary: str) -> None:
+        assert decode(f"a[{boundary}]=x&a=y&a=z") == {"a": {"0": "y", "1": "z", boundary: "x"}}
+
+    @pytest.mark.parametrize(
+        "boundary, forward_expected, reverse_expected, append2_expected",
+        [
+            pytest.param(
+                "2147483647",
+                {"2147483647": "x", "2147483648": "y"},
+                {"0": "y", "2147483648": "x"},
+                {"2147483647": "x", "2147483648": "y", "2147483649": "z"},
+                id="2^31-1",
+            ),
+            pytest.param(
+                "2147483648",
+                {"2147483648": "x", "2147483649": "y"},
+                {"0": "y", "2147483649": "x"},
+                {"2147483648": "x", "2147483649": "y", "2147483650": "z"},
+                id="2^31",
+            ),
+            pytest.param(
+                "4294967295",
+                {"4294967295": "x", "4294967296": "y"},
+                {"0": "y", "4294967296": "x"},
+                {"4294967295": "x", "4294967296": "y", "4294967297": "z"},
+                id="2^32-1",
+            ),
+            pytest.param(
+                "9007199254740991",
+                {"9007199254740991": "x", "9007199254740992": "y"},
+                {"0": "y", "9007199254740992": "x"},
+                {"9007199254740991": "x", "9007199254740992": "y", "9007199254740993": "z"},
+                id="2^53-1",
+            ),
+            pytest.param(
+                "9007199254740992",
+                [{"9007199254740992": "x"}, "y"],
+                ["y", {"9007199254740992": "x"}],
+                [{"9007199254740992": "x"}, "y", "z"],
+                id="2^53-intentional-D9",
+            ),
+            pytest.param(
+                "9007199254740993",
+                [{"9007199254740993": "x"}, "y"],
+                ["y", {"9007199254740993": "x"}],
+                [{"9007199254740993": "x"}, "y", "z"],
+                id="2^53+1",
+            ),
+            pytest.param(
+                "18446744073709551615",
+                [{"18446744073709551615": "x"}, "y"],
+                ["y", {"18446744073709551615": "x"}],
+                [{"18446744073709551615": "x"}, "y", "z"],
+                id="2^64-1",
+            ),
+            pytest.param(
+                _HUGE_4301,
+                [{_HUGE_4301: "x"}, "y"],
+                ["y", {_HUGE_4301: "x"}],
+                [{_HUGE_4301: "x"}, "y", "z"],
+                id="4301-digits",
+            ),
+        ],
+    )
+    def test_boundary_overflow_vs_plain_key_matrix(
+        self,
+        boundary: str,
+        forward_expected: t.Any,
+        reverse_expected: t.Any,
+        append2_expected: t.Any,
+    ) -> None:
+        opts = DecodeOptions(list_limit=20, strict_merge=True)
+        assert decode(f"a[{boundary}]=x&a=y", opts) == {"a": forward_expected}
+        assert decode(f"a=y&a[{boundary}]=x", opts) == {"a": reverse_expected}
+        assert decode(f"a[{boundary}]=x&a=y&[a]=z", opts) == {"a": append2_expected}
+
+    def test_boundary_occupied_keys_before_and_after(self) -> None:
+        assert decode("a[9007199254740991]=x&a[9007199254740992]=kept&a=y") == {
+            "a": {
+                "9007199254740991": "x",
+                "9007199254740992": "kept",
+                "9007199254740993": "y",
+            }
+        }
+        assert decode("a[9007199254740991]=x&a=y&a[9007199254740992]=kept") == {
+            "a": {
+                "9007199254740991": "x",
+                "9007199254740992": ["y", "kept"],
+            }
+        }
+        assert decode("a=y&a[9007199254740991]=x&a[9007199254740992]=kept") == {
+            "a": {
+                "0": "y",
+                "9007199254740992": ["x", "kept"],
+            }
+        }
+
+    def test_numeric_bracket_overflow_marks_overflow_dict(self) -> None:
+        res = decode("a[21]=x")
+        assert isinstance(res["a"], OverflowDict)
+        assert res["a"].max_index == 21
+        assert decode("a[21]=x&a=y") == {"a": {"21": "x", "22": "y"}}
+        assert decode("a=y&a[21]=x") == {"a": {"0": "y", "22": "x"}}
+        assert decode("a[21]=x&a=") == {"a": {"21": "x"}}
+
+    def test_u1_strict_merge_conflict_bounding_and_seeding(self) -> None:
+        assert decode("a[z]=o&a=p&a[y]=q&[a]=r") == {
+            "a": {"0": {"z": "o"}, "1": "p", "2": "r", "y": "q"},
+        }
+        assert decode("x[a][z]=o&x[a]=p&x[a][y]=q&[x][a]=r&x[a][w]=s&x.a=t", DecodeOptions(allow_dots=True)) == {
+            "x": {"a": {"0": {"z": "o"}, "1": "p", "2": "r", "3": "t", "y": "q", "w": "s"}},
+        }
+        # Overflow takes precedence over conflict when an overflow merges into a conflict container
+        ov_over_conflict = decode("a[z]=o&a=p&a[y]=q&a[21]=x&[a]=r")
+        assert isinstance(ov_over_conflict["a"], OverflowDict)
+        assert ov_over_conflict == {"a": {"0": {"z": "o"}, "1": "p", "y": "q", "21": "x", "22": "r"}}
+        with pytest.raises(ValueError, match="List limit exceeded"):
+            decode("a[z]=o&a=p&a[y]=q&[a]=r", DecodeOptions(list_limit=2, raise_on_limit_exceeded=True))
+        assert decode("a[z]=o&a=p&a[y]=q&[a]=r", DecodeOptions(list_limit=3, raise_on_limit_exceeded=True)) == {
+            "a": {"0": {"z": "o"}, "1": "p", "2": "r", "y": "q"},
+        }
+        # Conflict list growth before map conversion updates conflictMax to target.length - 1
+        assert decode("a[b]=x&a=y&[a]=z&a[c]=w&[a]=r") == {
+            "a": {"0": {"b": "x"}, "1": "y", "2": "z", "c": "w", "3": "r"},
+        }
+        # Canonical numeric key merged into conflict map updates conflictMax
+        assert decode("a[b]=x&a=y&a[c]=z&a[5]=w&[a]=r") == {
+            "a": {"0": {"b": "x"}, "1": "y", "c": "z", "5": "w", "6": "r"},
+        }
+        # Empty scalar after conflict dict is ignored
+        assert decode("a[b]=x&a=y&a[c]=z&[a]=") == {"a": {"0": {"b": "x"}, "1": "y", "c": "z"}}
+        # Primitive-first is NOT marked as conflict in v6.17.1
+        assert decode("a=p&a[z]=o&[a]=r") == {"a": ["p", {"z": "o"}, "r"]}
+        assert decode("a=p&a[z]=o&a[y]=q&[a]=r") == {"a": [{"0": "p", "1": {"z": "o"}, "y": "q"}, "r"]}
+        # Plain-dict + overflow promotion seeds max_index from target's canonical numeric keys (0d415f3)
+        promoted = decode({"a": {"30": "z"}, "a[21]": "x", "[a]": "w"})
+        assert isinstance(promoted["a"], OverflowDict)
+        assert promoted == {"a": {"30": "z", "21": "x", "31": "w"}}
+
+    def test_u2_limited_pair_enforcement(self) -> None:
+        prim = decode("[a]=x&a=y", DecodeOptions(list_limit=1))
+        assert prim == {"a": {"0": "x", "1": "y"}}
+        assert isinstance(prim["a"], OverflowDict)
+        assert not isinstance(prim["a"], ConflictDict)
+        with pytest.raises(ValueError, match="List limit exceeded"):
+            decode("[a]=x&a=y", DecodeOptions(list_limit=1, raise_on_limit_exceeded=True))
+
+        obj_first = decode("a[b]=x&a=y", DecodeOptions(list_limit=1))
+        assert obj_first == {"a": {"0": {"b": "x"}, "1": "y"}}
+        assert isinstance(obj_first["a"], OverflowDict)
+        assert not isinstance(obj_first["a"], ConflictDict)
+        with pytest.raises(ValueError, match="List limit exceeded"):
+            decode("a[b]=x&a=y", DecodeOptions(list_limit=1, raise_on_limit_exceeded=True))
+
+        obj_first_ok = decode("a[b]=x&a=y", DecodeOptions(list_limit=2))
+        assert obj_first_ok == {"a": [{"b": "x"}, "y"]}
+        assert isinstance(obj_first_ok["a"], ConflictList)
+
+        assert decode("a[b]=x&a=y&a[c]=z&[a]=w", DecodeOptions(list_limit=1)) == {
+            "a": {"0": {"b": "x"}, "1": "y", "2": "w", "c": "z"},
+        }
+
+    def test_u21_sparse_dense_list_merge_and_occupied_counting(self) -> None:
+        assert decode("a[]=x&a[2]=z&a[1]=y") == {"a": ["x", "y", "z"]}
+        assert decode("a[]=new&a[19]=19&a[0]=0") == {"a": ["new", "19", "0"]}
+        assert decode("a[19]=x&a=y") == {"a": ["x", "y"]}
+
+        overflowed = decode("a[1]=x&a[]=y&a[]=z", DecodeOptions(list_limit=2))
+        assert overflowed == {"a": {"0": "y", "1": "x", "2": "z"}}
+        assert isinstance(overflowed["a"], OverflowDict)
+        with pytest.raises(ValueError, match="List limit exceeded"):
+            decode("a[1]=x&a[]=y&a[]=z", DecodeOptions(list_limit=2, raise_on_limit_exceeded=True))
+
+        # Nested colliding list/dict containers merge recursively
+        assert decode("a[0][0]=x&a[0][1]=y") == {"a": [["x", "y"]]}
+        assert decode("a[0][]=x&a[0][1]=y") == {"a": [["x", "y"]]}
+        assert decode("a[0][b]=x&a[0][]=y") == {"a": [{"0": "y", "b": "x"}]}
+        assert decode("a[0][]=y&a[0][b]=x") == {"a": [{"0": "y", "b": "x"}]}
+
+        # Scalar-first boundary (v6.17.1 throws at strict limit 2; post-release 1b12949 excluded)
+        with pytest.raises(ValueError, match="List limit exceeded"):
+            decode("a=s&a[1]=x", DecodeOptions(list_limit=2, raise_on_limit_exceeded=True))
+
+    def test_u11_structured_input_copy_non_mutation_and_cycles(self) -> None:
+        # Tuple containing dict merged with incoming list of dicts leaves caller dict untouched
+        d = {"old": "v"}
+        merged = decode({"a": (d,), "[a]": [{"new": "x"}]})
+        assert merged == {"a": [{"old": "v", "new": "x"}]}
+        assert d == {"old": "v"}
+
+        # Unmerged tuple remains a tuple and its nested dict is detached
+        unmerged = decode({"a": (d,)})
+        assert isinstance(unmerged["a"], tuple)
+        assert unmerged["a"] == ({"old": "v"},)
+        assert unmerged["a"][0] is not d
+
+        # Custom ABCMapping copied safely without mutating backing store
+        class ReadOnlyMap(ABCMapping):
+            def __init__(self, data: t.Dict[str, t.Any]) -> None:
+                self._data = data
+
+            def __getitem__(self, key: str) -> t.Any:
+                return self._data[key]
+
+            def __iter__(self) -> t.Iterator[str]:
+                return iter(self._data)
+
+            def __len__(self) -> int:
+                return len(self._data)
+
+        inner_backing = {"k": "v"}
+        outer_map = ReadOnlyMap({"a": ReadOnlyMap(inner_backing), "a[extra]": "w"})
+        custom_res = decode(outer_map)
+        assert custom_res == {"a": {"k": "v", "extra": "w"}}
+        assert inner_backing == {"k": "v"}
+
+        # Cyclic tuple (lst -> tuple -> lst) copied iteratively without recursion
+        lst: t.List[t.Any] = []
+        cyc_tup = (lst,)
+        lst.append(cyc_tup)
+        tup_res = decode({"a": cyc_tup})
+        assert isinstance(tup_res["a"], tuple)
+        assert tup_res["a"] is not cyc_tup
+        assert isinstance(tup_res["a"][0], list)
+        assert tup_res["a"][0] is not lst
+        assert tup_res["a"][0][0] is tup_res["a"]
+        assert lst[0] is cyc_tup
+
+        # Isolated self-cycle copied & preserved
+        cyc_dict: t.Dict[str, t.Any] = {"k": "v"}
+        cyc_dict["self"] = cyc_dict
+        cyc_res = decode({"a": cyc_dict})
+        assert cyc_res["a"] is not cyc_dict
+        assert cyc_res["a"]["self"] is cyc_res["a"]
+        assert cyc_dict["self"] is cyc_dict
+
+        # Nested tuple + OverflowDict/ConflictDict/ConflictList structured input copying preserves metadata & detaches
+        src_ov = OverflowDict(
+            {"9007199254740991": "x", "9007199254740992": "y"},
+            max_index=9_007_199_254_740_992,
+            generated_indices={9_007_199_254_740_992},
+        )
+        src_cd = ConflictDict({"0": {"b": "x"}, "1": "y"}, max_index=1)
+        src_cl = ConflictList([{"b": "x"}, "y"])
+        nested_tup = (({"k": "v"},), ())
+        meta_res = decode({"ov": src_ov, "cd": src_cd, "cl": src_cl, "nt": (nested_tup, nested_tup)})
+        assert isinstance(meta_res["ov"], OverflowDict) and meta_res["ov"] is not src_ov
+        assert meta_res["ov"].generated_indices == {9_007_199_254_740_992}
+        assert isinstance(meta_res["cd"], ConflictDict) and meta_res["cd"] is not src_cd
+        assert isinstance(meta_res["cl"], ConflictList) and meta_res["cl"] is not src_cl
+        assert isinstance(meta_res["nt"], tuple) and meta_res["nt"][0] is meta_res["nt"][1]
+
+        # Opaque objects preserved by reference
+        opaque_set = {1, 2}
+        opaque_frozenset = frozenset({3})
+        opaque_dt = datetime(2026, 1, 1)
+        opaque_re = re.compile(r"abc")
+        opaque_bytes = b"xyz"
+
+        class CustomObj:
+            pass
+
+        opaque_custom = CustomObj()
+        opaque_res = decode(
+            {
+                "s": opaque_set,
+                "fs": opaque_frozenset,
+                "dt": opaque_dt,
+                "rx": opaque_re,
+                "b": opaque_bytes,
+                "c": opaque_custom,
+            }
+        )
+        assert opaque_res["s"] is opaque_set
+        assert opaque_res["fs"] is opaque_frozenset
+        assert opaque_res["dt"] is opaque_dt
+        assert opaque_res["rx"] is opaque_re
+        assert opaque_res["b"] is opaque_bytes
+        assert opaque_res["c"] is opaque_custom

@@ -26,25 +26,54 @@ from datetime import datetime, timedelta
 from decimal import Decimal
 from enum import Enum
 
+from ..constants.decode_constants import MAX_SAFE_ARRAY_INDEX
 from ..models.decode_options import DecodeOptions
-from ..models.overflow_dict import CommaOverflowDict, OverflowDict
+from ..models.overflow_dict import (
+    CommaOverflowDict,
+    ConflictDict,
+    ConflictList,
+    OverflowDict,
+    parse_canonical_index,
+)
 from ..models.undefined import Undefined
 
 
-def _numeric_key_pairs(mapping: t.Mapping[t.Any, t.Any]) -> t.List[t.Tuple[int, t.Any]]:
-    """Return (numeric_key, original_key) for keys that coerce to int.
+def _list_limit_exceeded_message(limit: int) -> str:
+    """Build the canonical list-limit error message."""
+    return f"List limit exceeded: Only {limit} element{'' if limit == 1 else 's'} allowed in a list."
 
-    Note: distinct keys like "01" and "1" both coerce to 1; downstream merges
-    may overwrite earlier values when materializing numeric-keyed dicts.
-    """
+
+def _overflow_index_pairs(mapping: OverflowDict) -> t.List[t.Tuple[int, t.Any]]:
+    """Return ``(index, key)`` pairs for canonical or generated overflow indices."""
     pairs: t.List[t.Tuple[int, t.Any]] = []
     for key in mapping:
-        try:
-            numeric_key = int(key)
-        except (TypeError, ValueError):
-            continue
-        pairs.append((numeric_key, key))
+        idx: t.Optional[int] = parse_canonical_index(key)
+        if idx is None:
+            idx = mapping.generated_index_for_key(key)
+        if idx is not None:
+            pairs.append((idx, key))
     return pairs
+
+
+def _max_canonical_index(mapping: t.Mapping[t.Any, t.Any], min_index: int = -1) -> int:
+    """Return the maximum canonical non-negative integer key in ``mapping``, at least ``min_index``."""
+    best: int = min_index
+    for key, value in mapping.items():
+        if not isinstance(value, Undefined):
+            idx: t.Optional[int] = parse_canonical_index(key)
+            if idx is not None and idx > best:
+                best = idx
+    return best
+
+
+def _next_free_index(target: t.Mapping[t.Any, t.Any], start_max: int) -> t.Tuple[int, str]:
+    """Return the first ``(index, str(index))`` above ``start_max`` not already occupied in ``target``."""
+    next_idx: int = start_max + 1
+    next_str: str = str(next_idx)
+    while next_str in target:
+        next_idx += 1
+        next_str = str(next_idx)
+    return next_idx, next_str
 
 
 def _copy_overflow_append_value(value: t.Any) -> t.Any:
@@ -54,14 +83,101 @@ def _copy_overflow_append_value(value: t.Any) -> t.Any:
     return value
 
 
+def _limited_pair(
+    first: t.Any,
+    second: t.Any,
+    options: DecodeOptions,
+) -> t.Union[t.List[t.Any], OverflowDict]:
+    """Return ``[first, second]`` if within ``list_limit``, else raise or convert to ``OverflowDict``."""
+    if 2 > options.list_limit:
+        if options.raise_on_limit_exceeded:
+            raise ValueError(_list_limit_exceeded_message(options.list_limit))
+        return OverflowDict({"0": first, "1": second}, max_index=1)
+    return [first, second]
+
+
 def _enforce_list_limit(values: t.List[t.Any], options: DecodeOptions) -> t.Union[t.List[t.Any], OverflowDict]:
     """Return list values within the configured limit, or raise/degrade on overflow."""
     if not values or len(values) <= options.list_limit:
         return values
     if options.raise_on_limit_exceeded:
-        limit = options.list_limit
-        raise ValueError(f"List limit exceeded: Only {limit} element{'' if limit == 1 else 's'} allowed in a list.")
-    return OverflowDict({str(i): value for i, value in enumerate(values) if not isinstance(value, Undefined)})
+        raise ValueError(_list_limit_exceeded_message(options.list_limit))
+    return OverflowDict(
+        {str(i): value for i, value in enumerate(values) if not isinstance(value, Undefined)},
+        max_index=len(values) - 1,
+    )
+
+
+def _enforce_list_target_limit(values: t.List[t.Any], options: DecodeOptions) -> t.Union[t.List[t.Any], OverflowDict]:
+    """Enforce ``list_limit`` by occupied-slot count (excluding ``Undefined`` holes)."""
+    if not values or len(values) <= options.list_limit:
+        return values
+    occupied: int = sum(1 for item in values if not isinstance(item, Undefined))
+    if occupied <= options.list_limit:
+        return values
+    if options.raise_on_limit_exceeded:
+        raise ValueError(_list_limit_exceeded_message(options.list_limit))
+    return OverflowDict(
+        {str(i): item for i, item in enumerate(values) if not isinstance(item, Undefined)},
+        max_index=len(values) - 1,
+    )
+
+
+def _shift_overflow_source(target: t.Any, source_of: OverflowDict) -> OverflowDict:
+    """Shift an ``OverflowDict`` source after a scalar target, preserving explicit non-index keys."""
+    shift: int = 0 if isinstance(target, Undefined) else 1
+    source_items: t.List[t.Tuple[t.Any, t.Any]] = list(source_of.items())
+    shiftable_entries: t.List[t.Tuple[int, int]] = []
+    explicit_string_keys: t.Set[str] = {"0"} if shift == 1 else set()
+
+    for entry_pos, (key, val) in enumerate(source_items):
+        if isinstance(val, Undefined):
+            continue
+        old_idx: t.Optional[int] = parse_canonical_index(key)
+        if old_idx is None:
+            old_idx = source_of.generated_index_for_key(key)
+        if old_idx is not None:
+            shiftable_entries.append((old_idx, entry_pos))
+        elif isinstance(key, str):
+            explicit_string_keys.add(key)
+
+    shiftable_entries.sort()
+    dest_key_by_entry_pos: t.Dict[int, str] = {}
+    result_generated: t.Optional[t.Set[int]] = None
+    result_max: int = source_of.max_index + shift if source_of.max_index >= 0 else (0 if shift == 1 else -1)
+    last_assigned_dest: t.Optional[int] = None
+
+    for old_idx, entry_pos in shiftable_entries:
+        base: int = old_idx + shift
+        if last_assigned_dest is not None:
+            min_next: int = last_assigned_dest + 1
+            dest: int = base if base >= min_next else min_next
+        else:
+            dest = base
+        dest_str: str = str(dest)
+        while dest_str in explicit_string_keys:
+            dest += 1
+            dest_str = str(dest)
+        dest_key_by_entry_pos[entry_pos] = dest_str
+        last_assigned_dest = dest
+        if dest > MAX_SAFE_ARRAY_INDEX:
+            if result_generated is None:
+                result_generated = set()
+            result_generated.add(dest)
+        if dest > result_max:
+            result_max = dest
+
+    result_of: OverflowDict = OverflowDict(max_index=result_max)
+    if shift == 1:
+        dict.__setitem__(result_of, "0", target)
+    for entry_pos, (key, val) in enumerate(source_items):
+        if isinstance(val, Undefined):
+            continue
+        dest_key: t.Any = dest_key_by_entry_pos.get(entry_pos, key)
+        dict.__setitem__(result_of, dest_key, val)
+    if result_generated:
+        result_of.set_generated_indices(result_generated)
+    return result_of
 
 
 @dataclass
@@ -191,12 +307,27 @@ class Utils:
                             frame.phase = "list_iter"
                             continue
 
-                        candidate = [*current_target, current_source]
-                        enforced = _enforce_list_limit(candidate, frame.options)
-                        if isinstance(enforced, OverflowDict):
-                            stack.pop()
-                            last_result = enforced
-                            continue
+                        next_idx: int = len(current_target)
+                        if next_idx >= frame.options.list_limit:
+                            occupied: int = sum(1 for el in current_target if not isinstance(el, Undefined))
+                            if occupied >= frame.options.list_limit:
+                                if frame.options.raise_on_limit_exceeded:
+                                    raise ValueError(_list_limit_exceeded_message(frame.options.list_limit))
+                                ov: OverflowDict = OverflowDict(
+                                    {
+                                        str(i): el
+                                        for i, el in enumerate(current_target)
+                                        if not isinstance(el, Undefined)
+                                    },
+                                    max_index=next_idx,
+                                )
+                                if not isinstance(current_source, Undefined):
+                                    dict.__setitem__(ov, str(next_idx), current_source)
+                                    if next_idx > MAX_SAFE_ARRAY_INDEX:
+                                        ov.mark_generated(next_idx)
+                                stack.pop()
+                                last_result = ov
+                                continue
 
                         mutable_target = list(current_target) if isinstance(current_target, tuple) else current_target
                         mutable_target.append(current_source)
@@ -209,6 +340,8 @@ class Utils:
                             if Utils.is_overflow(current_target):
                                 overflow_target = t.cast(OverflowDict, current_target)
                                 frame.target = overflow_target.copy()
+                            elif isinstance(current_target, ConflictDict):
+                                frame.target = current_target.copy()
                             else:
                                 frame.target = dict(current_target)
                             frame.source = {
@@ -216,19 +349,34 @@ class Utils:
                             }
                             continue
 
-                        if Utils.is_overflow(current_target):
-                            stack.pop()
-                            last_result = Utils.combine(current_target, current_source, frame.options)
-                            continue
-
                         if isinstance(current_source, Undefined) or current_source == "":
                             stack.pop()
                             last_result = current_target
                             continue
 
-                        if frame.options.strict_merge:
+                        if Utils.is_overflow(current_target):
                             stack.pop()
-                            last_result = [dict(current_target), current_source]
+                            last_result = Utils.combine(current_target, current_source, frame.options)
+                            continue
+
+                        if frame.options.strict_merge and isinstance(current_target, ConflictDict):
+                            next_conflict, next_conflict_str = _next_free_index(
+                                current_target, current_target.max_index
+                            )
+                            if frame.options.raise_on_limit_exceeded and next_conflict >= frame.options.list_limit:
+                                raise ValueError(_list_limit_exceeded_message(frame.options.list_limit))
+                            dict.__setitem__(current_target, next_conflict_str, current_source)
+                            current_target.max_index = next_conflict
+                            stack.pop()
+                            last_result = current_target
+                            continue
+
+                        if frame.options.strict_merge:
+                            conflict_pair = _limited_pair(dict(current_target), current_source, frame.options)
+                            stack.pop()
+                            last_result = (
+                                ConflictList(conflict_pair) if isinstance(conflict_pair, list) else conflict_pair
+                            )
                             continue
 
                         if isinstance(current_source, str):
@@ -251,7 +399,7 @@ class Utils:
                         continue
 
                     stack.pop()
-                    last_result = [current_target, current_source]
+                    last_result = _limited_pair(current_target, current_source, frame.options)
                     continue
 
                 # Source is a mapping but target is not — coerce target to a mapping or
@@ -261,34 +409,20 @@ class Utils:
                         target_values = {
                             str(i): item for i, item in enumerate(current_target) if not isinstance(item, Undefined)
                         }
-                        frame.target = (
-                            OverflowDict(target_values) if Utils.is_overflow(current_source) else target_values
-                        )
+                        if Utils.is_overflow(current_source):
+                            source_overflow = t.cast(OverflowDict, current_source)
+                            seeded_max = _max_canonical_index(target_values, source_overflow.max_index)
+                            frame.target = OverflowDict(target_values, max_index=seeded_max)
+                        elif isinstance(current_target, ConflictList):
+                            frame.target = ConflictDict(target_values, max_index=len(current_target) - 1)
+                        else:
+                            frame.target = target_values
                         continue
 
                     if Utils.is_overflow(current_source):
                         source_of: OverflowDict = t.cast(OverflowDict, current_source)
-                        sorted_pairs: t.List[t.Tuple[int, t.Any]] = sorted(
-                            _numeric_key_pairs(source_of), key=lambda item: item[0]
-                        )
-                        numeric_keys: t.Set[str] = {key for _, key in sorted_pairs}
-                        result = OverflowDict()
-                        offset: int = 0
-                        if not isinstance(current_target, Undefined):
-                            result["0"] = current_target
-                            offset = 1
-                        for numeric_key, key in sorted_pairs:
-                            val: t.Any = source_of[key]
-                            if not isinstance(val, Undefined):
-                                # Offset ensures target occupies index "0"; source indices shift up by 1.
-                                result[str(numeric_key + offset)] = val
-                        for key, val in source_of.items():
-                            if key in numeric_keys:
-                                continue
-                            if not isinstance(val, Undefined):
-                                result[key] = val
                         stack.pop()
-                        last_result = result
+                        last_result = _shift_overflow_source(current_target, source_of)
                         continue
 
                     result_list: t.List[t.Any] = []
@@ -300,8 +434,13 @@ class Utils:
                     last_result = _enforce_list_limit(result_list, frame.options)
                     continue
 
-                # Prepare a mutable target we can merge into; reuse dict targets for performance.
-                frame.merge_target = current_target if isinstance(current_target, dict) else dict(current_target)
+                # Prepare a mutable target we can merge into; promote plain mappings when merging an overflow source.
+                if Utils.is_overflow(current_source) and not Utils.is_overflow(current_target):
+                    source_overflow = t.cast(OverflowDict, current_source)
+                    seeded_max = _max_canonical_index(current_target, source_overflow.max_index)
+                    frame.merge_target = OverflowDict(current_target, max_index=seeded_max)
+                else:
+                    frame.merge_target = current_target if isinstance(current_target, dict) else dict(current_target)
                 frame.merge_existing_keys = set(frame.merge_target)
                 frame.pending_updates = {}
                 frame.source_items = list(current_source.items())
@@ -318,6 +457,11 @@ class Utils:
                 if frame.entry_index >= len(frame.source_items):
                     if frame.pending_updates:
                         merge_target.update(frame.pending_updates)
+                    if isinstance(merge_target, OverflowDict) and isinstance(frame.source, OverflowDict):
+                        source_of = t.cast(OverflowDict, frame.source)
+                        if source_of.max_index > merge_target.max_index:
+                            merge_target.max_index = source_of.max_index
+                        merge_target.merge_generated_from(source_of)
                     stack.pop()
                     last_result = merge_target
                     continue
@@ -352,7 +496,7 @@ class Utils:
             if frame.phase == "list_iter":
                 if frame.list_index >= frame.list_max_len:
                     stack.pop()
-                    enforced = _enforce_list_limit(frame.list_merged, frame.options)
+                    enforced = _enforce_list_target_limit(frame.list_merged, frame.options)
                     if isinstance(frame.target, list) and isinstance(enforced, list):
                         frame.target[:] = enforced
                         last_result = frame.target
@@ -369,7 +513,9 @@ class Utils:
                 has_target = idx < len(frame.list_merged) and not isinstance(frame.list_merged[idx], Undefined)
                 if has_target:
                     target_value = frame.list_merged[idx]
-                    if isinstance(target_value, ABCMapping) and isinstance(source_value, ABCMapping):
+                    if isinstance(target_value, (ABCMapping, list, tuple)) and isinstance(
+                        source_value, (ABCMapping, list, tuple)
+                    ):
                         frame.phase = "list_wait_child"
                         stack.append(_MergeFrame(target=target_value, source=source_value, options=frame.options))
                     else:
@@ -553,21 +699,22 @@ class Utils:
         """
         if Utils.is_overflow(a):
             if options is not None and options.raise_on_limit_exceeded:
-                limit = options.list_limit
-                raise ValueError(
-                    f"List limit exceeded: Only {limit} element{'' if limit == 1 else 's'} allowed in a list."
-                )
-            # Copy on write; append top-level values after the highest numeric index.
+                raise ValueError(_list_limit_exceeded_message(options.list_limit))
+            # Copy on write; append top-level values after the highest tracked overflow index, skipping occupied slots.
             orig_a: OverflowDict = t.cast(OverflowDict, a)
-            a_copy: OverflowDict = orig_a.__class__({k: v for k, v in orig_a.items() if not isinstance(v, Undefined)})
-            # Use max key + 1 to handle sparse dicts safely, rather than len(a)
-            key_pairs: t.List[t.Tuple[int, str]] = _numeric_key_pairs(a_copy)
-            idx: int = (max(key for key, _ in key_pairs) + 1) if key_pairs else 0
+            a_copy: OverflowDict = orig_a.__class__(
+                {k: v for k, v in orig_a.items() if not isinstance(v, Undefined)},
+                max_index=orig_a.max_index,
+            )
+            a_copy.merge_generated_from(orig_a)
 
             for value in b if isinstance(b, (list, tuple)) else (b,):
                 if not isinstance(value, Undefined):
-                    a_copy[str(idx)] = _copy_overflow_append_value(value)
-                    idx += 1
+                    next_idx, next_str = _next_free_index(a_copy, a_copy.max_index)
+                    dict.__setitem__(a_copy, next_str, _copy_overflow_append_value(value))
+                    a_copy.max_index = next_idx
+                    if next_idx > MAX_SAFE_ARRAY_INDEX:
+                        a_copy.mark_generated(next_idx)
             return a_copy
 
         # Normal combination: flatten lists/tuples
@@ -586,7 +733,7 @@ class Utils:
             b_of: OverflowDict = t.cast(OverflowDict, b)
             list_b = [
                 b_of[k]
-                for _, k in sorted(_numeric_key_pairs(b_of), key=lambda item: item[0])
+                for _, k in sorted(_overflow_index_pairs(b_of), key=lambda item: item[0])
                 if not isinstance(b_of[k], Undefined)
             ]
         else:
