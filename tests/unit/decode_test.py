@@ -17,7 +17,7 @@ from qs_codec.decode import (
     _scan_structured_keys,
 )
 from qs_codec.enums.decode_kind import DecodeKind
-from qs_codec.models.overflow_dict import ConflictDict, ConflictList, OverflowDict
+from qs_codec.models.overflow_dict import CommaOverflowDict, ConflictDict, ConflictList, OverflowDict
 from qs_codec.utils.decode_utils import DecodeUtils
 from qs_codec.utils.utils import Utils
 
@@ -894,7 +894,7 @@ class TestDecode:
             pytest.param(
                 "a[b]=x,y[]=z",
                 DecodeOptions(comma=True),
-                {"a": {"b": [["x", "y[]=z"]]}},
+                {"a": {"b": ["x", "y[]=z"]}},
                 id="comma-value-containing-empty-brackets-marker",
             ),
         ],
@@ -1224,7 +1224,7 @@ class TestCharset:
             pytest.param(
                 f"b&a[]=1,{url_encoded_num_smiley}",
                 DecodeOptions(comma=True, charset=Charset.LATIN1, interpret_numeric_entities=True),
-                {"b": "", "a": ["1,☺"]},
+                {"b": "", "a": [["1", "☺"]]},
                 id="comma-interpret-numeric-latin1",
             ),
             pytest.param(
@@ -1811,7 +1811,7 @@ class TestListLimit:
             ),
             pytest.param(
                 DecodeOptions(comma=True, list_limit=0, parse_lists=False),
-                {"foo": {"0": ["1", "2", "3", "4"]}},
+                {"foo": {"0": {"0": ["1", "2", "3", "4"]}}},
                 id="parse-lists-disabled-over-outer-list-limit",
             ),
         ],
@@ -2849,3 +2849,152 @@ class TestDecisionD6CyclicMergeGuard:
                 _active_pairs=active_pairs,
             )
         assert not active_pairs
+
+
+class TestRulesBAndDDecodeParity:
+    def test_u3_empty_bracket_key_anchored_at_split_point(self) -> None:
+        # `[]=` inside value must NOT bypass duplicates policy or double-wrap comma arrays
+        assert decode("a[b]=1&a[b]=2[]=3", DecodeOptions(duplicates=Duplicates.FIRST)) == {"a": {"b": "1"}}
+        assert decode("a[b]=1&a[b]=2[]=3", DecodeOptions(duplicates=Duplicates.LAST)) == {"a": {"b": "2[]=3"}}
+        assert decode("a[b]=1,2[]=3", DecodeOptions(comma=True)) == {"a": {"b": ["1", "2[]=3"]}}
+        # Bare `a[]` without `=` is NOT an empty-bracket assignment in v6.17.1
+        assert decode("a[]&a[]", DecodeOptions(duplicates=Duplicates.FIRST)) == {"a": [""]}
+        assert decode("a[]&a[]", DecodeOptions(duplicates=Duplicates.LAST)) == {"a": [""]}
+        # Mixed percent-encoded empty brackets at split point combine regardless of duplicates/parse_lists
+        assert decode("a%5B]=1&a[%5d=2", DecodeOptions(duplicates=Duplicates.FIRST)) == {"a": ["1", "2"]}
+        assert decode("a%5B]=1&a[%5d=2", DecodeOptions(parse_lists=False, duplicates=Duplicates.FIRST)) == {
+            "a": {"0": ["1", "2"]},
+        }
+        assert decode("[]=1&[]=2", DecodeOptions(duplicates=Duplicates.FIRST)) == {"0": "1", "1": "2"}
+
+    def test_u23_parse_lists_false_retains_outer_zero_wrapper_on_overflow(self) -> None:
+        assert decode("a[]=b", DecodeOptions(parse_lists=False)) == {"a": {"0": "b"}}
+        assert decode("a[]=1&a[]=2&a[]=3", DecodeOptions(parse_lists=False, list_limit=2)) == {
+            "a": {"0": {"0": "1", "1": "2", "2": "3"}},
+        }
+
+    def test_u6_top_level_dots_and_stray_closing_bracket(self) -> None:
+        opts = DecodeOptions(allow_dots=True)
+        assert decode("outer[a.b]=1", opts) == {"outer": {"a.b": "1"}}
+        assert decode("a].b=c", opts) == {"a]": {"b": "c"}}
+        assert decode("a]].b[c.d]=e", opts) == {"a]]": {"b": {"c.d": "e"}}}
+
+    def test_u7_decode_percent_free_fast_path(self) -> None:
+        assert DecodeUtils.decode("plain", Charset.UTF8) == "plain"
+        assert DecodeUtils.decode("a+b+c", Charset.UTF8) == "a b c"
+        assert DecodeUtils.decode("plain", Charset.LATIN1) == "plain"
+        assert DecodeUtils.decode("a+b+c", Charset.LATIN1) == "a b c"
+
+    def test_u12_bracket_equals_split_and_comma_semantics(self) -> None:
+        assert decode("a=b[c]=d") == {"a=b": {"c": "d"}}
+        assert decode("q=%5B1%5D=2") == {"q=": ["2"]}
+        assert decode("role=guest%5Bx%5Dy%5D=z") == {"role=guest": {"x": "z"}}
+        assert decode("role=guest%5D=admin") == {"role=guest]": "admin"}
+        assert decode("a[]=b,c&a[]=d", DecodeOptions(comma=True)) == {"a": [["b", "c"], "d"]}
+        assert decode("a=b,c&a=d", DecodeOptions(comma=True)) == {"a": ["b", "c", "d"]}
+
+    def test_u16_list_limit_zero_negative_and_non_combining_duplicates(self) -> None:
+        for limit in (0, -1):
+            opts = DecodeOptions(list_limit=limit, raise_on_limit_exceeded=True)
+            assert decode("a=1", opts) == {"a": "1"}
+            assert decode("a=1&b=2", opts) == {"a": "1", "b": "2"}
+
+            empty_opts = DecodeOptions(list_limit=limit, allow_empty_lists=True, raise_on_limit_exceeded=True)
+            assert decode("a[]=", empty_opts) == {"a": []}
+
+            with pytest.raises(ValueError, match="List limit exceeded"):
+                decode("a[]=b", opts)
+            with pytest.raises(ValueError, match="List limit exceeded"):
+                decode("a[]=", opts)
+            with pytest.raises(ValueError, match="List limit exceeded"):
+                decode("a[0]=b", opts)
+            with pytest.raises(ValueError, match="List limit exceeded"):
+                decode("a=b,c", DecodeOptions(comma=True, list_limit=limit, raise_on_limit_exceeded=True))
+
+        # Non-combining duplicates do not pass prior comma list length into _parse_array_value
+        first_opts = DecodeOptions(comma=True, list_limit=2, duplicates=Duplicates.FIRST, raise_on_limit_exceeded=True)
+        last_opts = DecodeOptions(comma=True, list_limit=2, duplicates=Duplicates.LAST, raise_on_limit_exceeded=True)
+        assert decode("a=x,y&a=z", first_opts) == {"a": ["x", "y"]}
+        assert decode("a=x,y&a=z", last_opts) == {"a": "z"}
+
+        # Incoming oversized comma group MUST still raise under FIRST and LAST
+        with pytest.raises(ValueError, match="List limit exceeded"):
+            decode("a=1&a=2,3,4", first_opts)
+        with pytest.raises(ValueError, match="List limit exceeded"):
+            decode("a=1&a=2,3,4", last_opts)
+        # Bracket array assignments still combine and enforce list limit even under FIRST
+        with pytest.raises(ValueError, match="List limit exceeded"):
+            decode("a[]=x&a[]=y&a[]=z", first_opts)
+
+    def test_u17_interpret_numeric_entities_preserves_comma_lists_and_overflow(self) -> None:
+        opts = DecodeOptions(comma=True, charset=Charset.LATIN1, interpret_numeric_entities=True)
+        assert decode("a=b,%26%239786%3B", opts) == {"a": ["b", "☺"]}
+        assert decode("a=,%26%239786%3B,", opts) == {"a": ["", "☺", ""]}
+        assert decode("a=x,%26%2344%3B,y", opts) == {"a": ["x", ",", "y"]}
+        assert decode(
+            "utf8=%26%2310003%3B&a=1,%26%239786%3B",
+            DecodeOptions(comma=True, charset_sentinel=True, interpret_numeric_entities=True),
+        ) == {"a": ["1", "☺"]}
+
+        # Preserve falsy custom-decoder results (None, 0, False, "") while interpreting truthy elements
+        mapping: t.Dict[str, t.Any] = {"n": None, "z": 0, "f": False, "e": "", "s": "&#9786;", "num": 42}
+        custom_opts = DecodeOptions(
+            comma=True,
+            charset=Charset.LATIN1,
+            interpret_numeric_entities=True,
+            decoder=lambda s, charset, kind=DecodeKind.VALUE: (
+                mapping.get(s, s) if kind == DecodeKind.VALUE and s is not None else s
+            ),
+        )
+        assert decode("a=n,z,f,e,s,num", custom_opts) == {"a": [None, 0, False, "", "☺", "42"]}
+
+        # F06: CommaOverflowDict decodes & interprets elements before wrapping and preserves marker
+        ov_opts = DecodeOptions(comma=True, list_limit=2, charset=Charset.LATIN1, interpret_numeric_entities=True)
+        ov_res = decode("a=b,c%20d,e%2Bf", ov_opts)
+        assert ov_res == {"a": {"0": "b", "1": "c d", "2": "e+f"}}
+        assert isinstance(ov_res["a"], CommaOverflowDict)
+
+        ov_ent = decode("a=%26%239786%3B,%26%23128512%3B,ok", ov_opts)
+        assert ov_ent == {"a": {"0": "☺", "1": "😀", "2": "ok"}}
+        assert isinstance(ov_ent["a"], CommaOverflowDict)
+
+        dup_right = decode("a=x&a=b,c%20d,e%2Bf", ov_opts)
+        assert dup_right == {"a": ["x", {"0": "b", "1": "c d", "2": "e+f"}]}
+        assert isinstance(dup_right["a"][1], CommaOverflowDict)
+
+        dup_left = decode("a=b,c%20d,e%2Bf&a=x", ov_opts)
+        assert dup_left == {"a": {"0": "b", "1": "c d", "2": "e+f", "3": "x"}}
+        assert isinstance(dup_left["a"], CommaOverflowDict)
+
+    def test_u18_decode_dot_in_keys_case_insensitive(self) -> None:
+        opts = DecodeOptions(decode_dot_in_keys=True)
+        assert decode("a%252Eb.c%252ed=1", opts) == {"a.b": {"c.d": "1"}}
+        raw_opts = DecodeOptions(decode_dot_in_keys=True, decoder=lambda s, charset: s)
+        assert decode("a%2Eb[c%2ed]=1", raw_opts) == {"a.b": {"c.d": "1"}}
+
+    def test_u20_depth_zero_single_wrapping_bracket(self) -> None:
+        opts = DecodeOptions(depth=0)
+        assert decode("[a]=b", opts) == {"a": "b"}
+        assert decode("[[toString]]=foo", opts) == {"[toString]": "foo"}
+        assert decode("x[toString]=foo", opts) == {"x[toString]": "foo"}
+        assert decode("[abc=v", opts) == {"[abc": "v"}
+        assert decode("[a]b=foo", opts) == {"[a]b": "foo"}
+
+    def test_u24_interpret_numeric_entities_astral_and_bounded_ascii(self) -> None:
+        opts = DecodeOptions(charset=Charset.LATIN1, interpret_numeric_entities=True)
+        # Astral code points 0x10000..=0x10FFFF
+        assert decode("a=%26%2365536%3B", opts) == {"a": "\U00010000"}
+        assert decode("a=%26%23128512%3B", opts) == {"a": "😀"}
+        assert decode("a=%26%231114111%3B", opts) == {"a": "\U0010ffff"}
+        # Leading zeros including all-zero fallback
+        assert decode("a=%26%230%3B&b=%26%230000%3B", opts) == {"a": "\x00", "b": "\x00"}
+        assert decode("a=%26%2300000000009786%3B", opts) == {"a": "☺"}
+        assert decode(f"a=%26%23{'0' * 5000}65%3B", opts) == {"a": "A"}
+        # Out-of-range > 0x10FFFF kept literal (Decision D4) without 4300-digit ValueError
+        assert decode("a=%26%231114112%3B", opts) == {"a": "&#1114112;"}
+        assert decode("a=%26%239999999%3B", opts) == {"a": "&#9999999;"}
+        huge = "9" * 5000
+        assert decode(f"a=%26%23{huge}%3B", opts) == {"a": f"&#{huge};"}
+        # Non-ASCII Unicode digits (Arabic-Indic) are not matched
+        arabic_entity = "&#\u0669\u0667\u0668\u0666;"
+        assert decode("a=%26%23\u0669\u0667\u0668\u0666%3B", opts) == {"a": arabic_entity}

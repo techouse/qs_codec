@@ -299,13 +299,28 @@ def _scan_structured_keys(temp_obj: Mapping[str, t.Any], options: DecodeOptions)
     )
 
 
+_NUMERIC_ENTITY_RE: t.Pattern[str] = re.compile(r"&#([0-9]+);")
+
+
+def _replace_numeric_entity(match: t.Match[str]) -> str:
+    """Decode an ASCII decimal numeric entity in ``0..=0x10FFFF``, keeping out-of-range literals."""
+    digits: str = match.group(1).lstrip("0") or "0"
+    if len(digits) > 7:
+        return match.group(0)
+    code_point: int = int(digits, 10)
+    if code_point > 0x10FFFF:
+        return match.group(0)
+    return chr(code_point)
+
+
 def _interpret_numeric_entities(value: str) -> str:
     """Convert HTML numeric entities (e.g., ``&#169;``) to their character equivalents.
 
     Only used when ``options.interpret_numeric_entities`` is True and the effective charset
-    is Latin-1; see the Node `qs` compatibility behavior.
+    is Latin-1; matches ASCII digits ``[0-9]+``, decodes ``0..=0x10FFFF`` (including astral
+    code points), and leaves values above ``0x10FFFF`` verbatim.
     """
-    return re.sub(r"&#(\d+);", lambda match: chr(int(match.group(1))), value)
+    return _NUMERIC_ENTITY_RE.sub(_replace_numeric_entity, value)
 
 
 def _parse_array_value(
@@ -346,10 +361,13 @@ def _parse_array_value(
 
         split_val: t.List[str] = value.split(",")
         if enforce_comma_limit and len(split_val) > options.list_limit:
-            return CommaOverflowDict({str(i): item for i, item in enumerate(split_val)})
+            return CommaOverflowDict(
+                {str(i): item for i, item in enumerate(split_val)},
+                max_index=len(split_val) - 1,
+            )
         return split_val
 
-    if options.raise_on_limit_exceeded and current_list_length >= options.list_limit:
+    if options.raise_on_limit_exceeded and current_list_length > 0 and current_list_length >= options.list_limit:
         raise ValueError(_list_limit_exceeded_message(options.list_limit))
 
     return value
@@ -448,11 +466,11 @@ def _parse_query_string_values(value: str, options: DecodeOptions) -> t.Dict[str
             continue
         bracket_equals_pos: int = part.find("]=")
         pos: int = part.find("=") if bracket_equals_pos == -1 else (bracket_equals_pos + 1)
-        bracket_array_assignment: bool = pos != -1 and "[]=" in part
+        # `[]` belongs to the key, so anchor strictly at the key/value split point (not in values or bare keys).
+        bracket_array_assignment: bool = pos > 1 and part[pos - 2 : pos] == "[]"
 
         # Decode key and value with a key-aware decoder; skip pairs whose key decodes to None
         raw_key: str = ""
-        list_limit_exceeded: bool = False
         if pos == -1:
             key_decoded: t.Optional[str] = decoder_fn(part, charset, kind=DecodeKind.KEY)
             if key_decoded is None:
@@ -469,32 +487,44 @@ def _parse_query_string_values(value: str, options: DecodeOptions) -> t.Dict[str
             key = key_decoded
             if not key:
                 continue
+            current_len: int = (
+                len(obj[key])
+                if key in obj
+                and isinstance(obj[key], (list, tuple))
+                and (duplicates == Duplicates.COMBINE or bracket_array_assignment)
+                else 0
+            )
             parsed_value: t.Any = _parse_array_value(
                 part[pos + 1 :],
                 options,
-                len(obj[key]) if key in obj and isinstance(obj[key], (list, tuple)) else 0,
-                enforce_comma_limit=not bracket_array_assignment,
+                current_len,
+                enforce_comma_limit=False,
             )
-            list_limit_exceeded = isinstance(parsed_value, (list, tuple)) and len(parsed_value) > options.list_limit
             if isinstance(parsed_value, (list, tuple)):
                 val = [decoder_fn(v, charset, kind=DecodeKind.VALUE) for v in parsed_value]
             else:
                 val = decoder_fn(parsed_value, charset, kind=DecodeKind.VALUE)
 
         if val and options.interpret_numeric_entities and charset == Charset.LATIN1:
-            val = _interpret_numeric_entities(
-                val if isinstance(val, str) else ",".join(val) if isinstance(val, (list, tuple)) else str(val)
-            )
+            if isinstance(val, (list, tuple)):
+                val = [
+                    _interpret_numeric_entities(item if isinstance(item, str) else str(item)) if item else item
+                    for item in val
+                ]
+            else:
+                val = _interpret_numeric_entities(val if isinstance(val, str) else str(val))
 
-        # Upstream parity: if token contains "[]=", only wrap values that are already arrays
+        # Upstream parity: if key ends with "[]=", only wrap values that are already arrays
         # (typically produced by comma splitting), preserving list-of-lists semantics.
         if bracket_array_assignment and isinstance(val, (list, tuple)):
             val = [val]
-            list_limit_exceeded = len(val) > options.list_limit
-        if list_limit_exceeded and isinstance(val, (list, tuple)):
+        if options.comma and isinstance(val, (list, tuple)) and len(val) > options.list_limit:
             if options.raise_on_limit_exceeded:
                 raise ValueError(_list_limit_exceeded_message(options.list_limit))  # pragma: no cover - pre-split guard
-            val = CommaOverflowDict({str(i): item for i, item in enumerate(val)})
+            val = CommaOverflowDict(
+                {str(idx): item for idx, item in enumerate(val)},
+                max_index=len(val) - 1,
+            )
 
         existing: bool = key in obj
         part_duplicates: Duplicates = Duplicates.COMBINE if bracket_array_assignment else duplicates
@@ -561,12 +591,7 @@ def _parse_object(
     #   Keeping this lightweight probe matches the other ports and avoids costly look-ahead into
     #   parent structures while maintaining correct limit behavior.
     if bool(chain) and chain[-1] == "[]":
-        parent_key: t.Optional[int]
-
-        try:
-            parent_key = int("".join(chain[0:-1]))
-        except ValueError:
-            parent_key = None
+        parent_key: t.Optional[int] = parse_canonical_index("".join(chain[0:-1]))
 
         if parent_key is not None and isinstance(val, (list, tuple)) and parent_key in dict(enumerate(val)):
             current_list_length = len(val[parent_key])
@@ -595,7 +620,10 @@ def _parse_object(
         if len(leaf) > options.list_limit:
             if options.raise_on_limit_exceeded:
                 raise ValueError(_list_limit_exceeded_message(options.list_limit))  # pragma: no cover - pre-split guard
-            leaf = CommaOverflowDict({str(i): item for i, item in enumerate(leaf)})
+            leaf = CommaOverflowDict(
+                {str(idx): item for idx, item in enumerate(leaf)},
+                max_index=len(leaf) - 1,
+            )
 
     # Walk the chain from the leaf to the root, building nested containers on the way out.
     i: int
@@ -610,8 +638,10 @@ def _parse_object(
                 obj = []
             else:
                 obj = list(leaf) if isinstance(leaf, (list, tuple)) else [leaf]
-                if options.list_limit is not None and len(obj) > options.list_limit:
-                    obj = OverflowDict({str(i): x for i, x in enumerate(obj)})
+                if len(obj) > options.list_limit:
+                    if options.raise_on_limit_exceeded:
+                        raise ValueError(_list_limit_exceeded_message(options.list_limit))
+                    obj = OverflowDict({str(idx): x for idx, x in enumerate(obj)}, max_index=len(obj) - 1)
         else:
             obj = dict()
 
@@ -632,10 +662,7 @@ def _parse_object(
             index: t.Optional[int] = parse_canonical_index(decoded_root)
 
             if not parse_lists_enabled and decoded_root == "":
-                if Utils.is_overflow(leaf):
-                    obj = leaf
-                else:
-                    obj = {"0": leaf}
+                obj = {"0": leaf}
             elif index is not None and root != decoded_root and parse_lists_enabled:
                 if index < options.list_limit:
                     obj = [UNDEFINED for _ in range(index + 1)]
