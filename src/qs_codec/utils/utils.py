@@ -53,8 +53,10 @@ def _is_falsy_merge_source(value: t.Any) -> bool:
         return True
     if isinstance(value, str):
         return value == ""
-    if isinstance(value, (int, float)) and not isinstance(value, bool):
-        return value == 0 or math.isnan(value)
+    if isinstance(value, int) and not isinstance(value, bool):
+        return value == 0
+    if isinstance(value, float):
+        return value == 0.0 or math.isnan(value)
     return False
 
 

@@ -17,7 +17,7 @@ from __future__ import annotations
 import re
 import typing as t
 from collections.abc import Mapping
-from math import isinf
+from math import isinf, isnan
 
 from .enums.charset import Charset
 from .enums.decode_kind import DecodeKind
@@ -51,6 +51,7 @@ def _alloc_copy_shell(src: t.Any) -> t.Any:
 def _resolve_copy_value(
     root_val: t.Any,
     memo: t.Dict[int, t.Any],
+    keepalive: t.List[t.Any],
     pending_mutables: t.List[t.Tuple[t.Any, t.Any]],
 ) -> t.Any:
     """Resolve a copied value iteratively, preserving tuples and cycles through mutable shells."""
@@ -59,6 +60,7 @@ def _resolve_copy_value(
         if obj_id not in memo:
             shell: t.Any = _alloc_copy_shell(root_val)
             memo[obj_id] = shell
+            keepalive.append(root_val)
             pending_mutables.append((root_val, shell))
         return memo[obj_id]
 
@@ -79,6 +81,7 @@ def _resolve_copy_value(
             memo[cur_id] = tuple(
                 memo[id(item)] if isinstance(item, (Mapping, list, tuple)) else item for item in cur_tuple
             )
+            keepalive.append(cur_tuple)
             continue
         tuple_stack.append((cur_tuple, True))
         for item in cur_tuple:
@@ -87,6 +90,7 @@ def _resolve_copy_value(
                 if item_id not in memo:
                     item_shell: t.Any = _alloc_copy_shell(item)
                     memo[item_id] = item_shell
+                    keepalive.append(item)
                     pending_mutables.append((item, item_shell))
             elif isinstance(item, tuple) and id(item) not in memo:
                 tuple_stack.append((item, False))
@@ -104,6 +108,9 @@ def _copy_input(mapping: t.Mapping[str, t.Any]) -> t.Dict[str, t.Any]:
     """
     result: t.Dict[str, t.Any] = {}
     memo: t.Dict[int, t.Any] = {id(mapping): result}
+    # Pin every memoized source container for the duration of the copy so lazy Mapping
+    # implementations cannot have transient containers freed and their id() reused.
+    keepalive: t.List[t.Any] = [mapping]
     pending_mutables: t.List[t.Tuple[t.Any, t.Any]] = [(mapping, result)]
 
     while pending_mutables:
@@ -111,15 +118,15 @@ def _copy_input(mapping: t.Mapping[str, t.Any]) -> t.Dict[str, t.Any]:
         if isinstance(src, Mapping):
             if isinstance(dst, (OverflowDict, ConflictDict)):
                 for k, v in src.items():
-                    dict.__setitem__(dst, k, _resolve_copy_value(v, memo, pending_mutables))
+                    dict.__setitem__(dst, k, _resolve_copy_value(v, memo, keepalive, pending_mutables))
                 if isinstance(dst, OverflowDict) and isinstance(src, OverflowDict):
                     dst.merge_generated_from(src)
             else:
                 for k, v in src.items():
-                    dst[k] = _resolve_copy_value(v, memo, pending_mutables)
+                    dst[k] = _resolve_copy_value(v, memo, keepalive, pending_mutables)
         elif isinstance(src, list):
             for item in src:
-                dst.append(_resolve_copy_value(item, memo, pending_mutables))
+                dst.append(_resolve_copy_value(item, memo, keepalive, pending_mutables))
 
     return result
 
@@ -303,12 +310,16 @@ _NUMERIC_ENTITY_RE: t.Pattern[str] = re.compile(r"&#([0-9]+);")
 
 
 def _replace_numeric_entity(match: t.Match[str]) -> str:
-    """Decode an ASCII decimal numeric entity in ``0..=0x10FFFF``, keeping out-of-range literals."""
+    """Decode an ASCII decimal numeric entity in ``0..=0x10FFFF`` excluding UTF-16 surrogates.
+
+    Out-of-range values (``> 0x10FFFF``) and surrogate code points (``0xD800..=0xDFFF``) remain
+    literal so decoded Python strings stay valid UTF-8 scalar sequences.
+    """
     digits: str = match.group(1).lstrip("0") or "0"
     if len(digits) > 7:
         return match.group(0)
     code_point: int = int(digits, 10)
-    if code_point > 0x10FFFF:
+    if code_point > 0x10FFFF or 0xD800 <= code_point <= 0xDFFF:
         return match.group(0)
     return chr(code_point)
 
@@ -318,9 +329,15 @@ def _interpret_numeric_entities(value: str) -> str:
 
     Only used when ``options.interpret_numeric_entities`` is True and the effective charset
     is Latin-1; matches ASCII digits ``[0-9]+``, decodes ``0..=0x10FFFF`` (including astral
-    code points), and leaves values above ``0x10FFFF`` verbatim.
+    code points), and leaves values above ``0x10FFFF`` or UTF-16 surrogates (``0xD800..=0xDFFF``)
+    verbatim.
     """
     return _NUMERIC_ENTITY_RE.sub(_replace_numeric_entity, value)
+
+
+def _is_truthy_for_entity_interpretation(value: t.Any) -> bool:
+    """Match JavaScript truthiness for numeric-entity interpretation (including ``NaN`` as falsy)."""
+    return bool(value) and not (isinstance(value, float) and isnan(value))
 
 
 def _parse_array_value(
@@ -505,10 +522,18 @@ def _parse_query_string_values(value: str, options: DecodeOptions) -> t.Dict[str
             else:
                 val = decoder_fn(parsed_value, charset, kind=DecodeKind.VALUE)
 
-        if val and options.interpret_numeric_entities and charset == Charset.LATIN1:
+        if (
+            _is_truthy_for_entity_interpretation(val)
+            and options.interpret_numeric_entities
+            and charset == Charset.LATIN1
+        ):
             if isinstance(val, (list, tuple)):
                 val = [
-                    _interpret_numeric_entities(item if isinstance(item, str) else str(item)) if item else item
+                    (
+                        _interpret_numeric_entities(item if isinstance(item, str) else str(item))
+                        if _is_truthy_for_entity_interpretation(item)
+                        else item
+                    )
                     for item in val
                 ]
             else:
