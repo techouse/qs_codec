@@ -1614,11 +1614,17 @@ class TestListLimit:
         with pytest.raises(ValueError, match="List limit exceeded"):
             decode(query, DecodeOptions(comma=True, list_limit=3, raise_on_limit_exceeded=True))
 
-    @pytest.mark.parametrize("query", ["a[]=1,2,3", {"a[]": "1,2,3"}])
-    def test_bracket_comma_group_at_limit_remains_nested(self, query: t.Union[str, t.Mapping[str, str]]) -> None:
-        assert decode(query, DecodeOptions(comma=True, list_limit=3, raise_on_limit_exceeded=True)) == {
-            "a": [["1", "2", "3"]]
-        }
+    @pytest.mark.parametrize(
+        "query, expected",
+        [
+            pytest.param("a[]=1,2,3", {"a": [["1", "2", "3"]]}, id="query-string"),
+            pytest.param({"a[]": "1,2,3"}, {"a": ["1", "2", "3"]}, id="structured-mapping"),
+        ],
+    )
+    def test_bracket_comma_group_at_limit(
+        self, query: t.Union[str, t.Mapping[str, str]], expected: t.Mapping[str, t.Any]
+    ) -> None:
+        assert decode(query, DecodeOptions(comma=True, list_limit=3, raise_on_limit_exceeded=True)) == expected
 
     def test_non_raising_oversized_bracket_comma_group_remains_nested(self) -> None:
         assert decode("a[]=1,2,3,4", DecodeOptions(comma=True, list_limit=3)) == {"a": [["1", "2", "3", "4"]]}
@@ -1769,11 +1775,10 @@ class TestListLimit:
         assert isinstance(result["a"], OverflowDict)
         assert result == {"a": {"0": "1", "1": "2", "2": "3", "3": "4"}}
 
-    def test_mapping_comma_list_over_limit_converts_to_overflow_dict(self) -> None:
+    def test_mapping_comma_list_over_limit_remains_list_without_raise(self) -> None:
         result = decode({"a": "1,2,3,4"}, DecodeOptions(comma=True, list_limit=3))
 
-        assert isinstance(result["a"], OverflowDict)
-        assert result == {"a": {"0": "1", "1": "2", "2": "3", "3": "4"}}
+        assert result == {"a": ["1", "2", "3", "4"]}
 
     def test_mapping_comma_list_over_limit_raises(self) -> None:
         with pytest.raises(ValueError):
@@ -1792,35 +1797,59 @@ class TestListLimit:
         assert result == {"a": {"0": ["1", "2"]}}
 
     @pytest.mark.parametrize(
-        "options, expected",
+        "options, expected_query, expected_mapping",
         [
             pytest.param(
                 DecodeOptions(comma=True, list_limit=3),
                 {"foo": [["1", "2", "3", "4"]]},
+                {"foo": {"0": "1", "1": "2", "2": "3", "3": "4"}},
                 id="over-inner-list-limit",
             ),
             pytest.param(
                 DecodeOptions(comma=True, list_limit=0),
                 {"foo": {"0": ["1", "2", "3", "4"]}},
+                {"foo": {"0": "1", "1": "2", "2": "3", "3": "4"}},
                 id="over-outer-list-limit",
             ),
             pytest.param(
                 DecodeOptions(comma=True, list_limit=3, parse_lists=False),
                 {"foo": {"0": [["1", "2", "3", "4"]]}},
+                {"foo": {"0": ["1", "2", "3", "4"]}},
                 id="parse-lists-disabled",
             ),
             pytest.param(
                 DecodeOptions(comma=True, list_limit=0, parse_lists=False),
                 {"foo": {"0": {"0": ["1", "2", "3", "4"]}}},
+                {"foo": {"0": ["1", "2", "3", "4"]}},
                 id="parse-lists-disabled-over-outer-list-limit",
             ),
         ],
     )
-    def test_mapping_bracket_comma_list_matches_query_string_path(
-        self, options: DecodeOptions, expected: t.Mapping[str, t.Any]
+    def test_bracket_comma_list_query_string_vs_structured_mapping(
+        self,
+        options: DecodeOptions,
+        expected_query: t.Mapping[str, t.Any],
+        expected_mapping: t.Mapping[str, t.Any],
     ) -> None:
-        assert decode("foo[]=1,2,3,4", options) == expected
-        assert decode({"foo[]": "1,2,3,4"}, options) == expected
+        assert decode("foo[]=1,2,3,4", options) == expected_query
+        assert decode({"foo[]": "1,2,3,4"}, options) == expected_mapping
+
+    def test_structured_bracket_comma_merge_enforces_strict_list_limit(self) -> None:
+        with pytest.raises(ValueError, match="List limit exceeded"):
+            decode(
+                {"a[]": "w,z", "a": [[], "q"]},
+                DecodeOptions(comma=True, list_limit=2, raise_on_limit_exceeded=True),
+            )
+
+        assert decode(
+            {"a[]": "w,z", "a": [[], "q"]},
+            DecodeOptions(comma=True, list_limit=2),
+        ) == {"a": {"0": "w", "1": "z", "2": [], "3": "q"}}
+
+        assert decode(
+            {"a[]": "w,z"},
+            DecodeOptions(comma=True, list_limit=0, parse_lists=False),
+        ) == {"a": {"0": ["w", "z"]}}
 
     def test_mapping_bracket_comma_list_over_zero_limit_raises(self) -> None:
         options = DecodeOptions(comma=True, list_limit=0, raise_on_limit_exceeded=True)
