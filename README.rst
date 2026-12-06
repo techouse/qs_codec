@@ -567,9 +567,9 @@ remain accepted even when ``list_limit <= 0``.
 When duplicate comma values extend an already-overflowed numeric-keyed mapping,
 an incoming list or tuple spreads into successive numeric keys. If a later comma
 group also exceeds ``list_limit``, it becomes an overflow mapping stored under
-one key instead. Bracketed comma groups remain one nested value apiece.
-Note that on pre-tokenized ``Mapping`` inputs with ``comma=True``, ``qs.decode({'a[]': 'b,c'}, DecodeOptions(comma=True))``
-also preserves the nested wrapper (``{'a': [['b', 'c']]}``), whereas Node.js ``qs`` returns ``{'a': ['b', 'c']}`` because it only wraps comma values during raw string parsing.
+one key instead. Bracketed comma groups in raw query strings remain one nested
+value apiece (whereas on pre-tokenized ``Mapping`` inputs, ``qs.decode({'a[]': 'b,c'}, DecodeOptions(comma=True))``
+returns ``{'a': ['b', 'c']}``, matching Node.js ``qs``).
 
 To disable ``list`` parsing entirely, set `parse_lists <https://techouse.github.io/qs_codec/qs_codec.models.html#qs_codec.models.decode_options.DecodeOptions.parse_lists>`__
 to ``False``.

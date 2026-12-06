@@ -388,8 +388,6 @@ def _parse_array_value(
     value: t.Any,
     options: DecodeOptions,
     current_list_length: int,
-    *,
-    enforce_comma_limit: bool = True,
 ) -> t.Any:
     """Post-process a raw scalar for list semantics and enforce ``list_limit``.
 
@@ -397,13 +395,10 @@ def _parse_array_value(
     --------
     - If ``comma=True`` and ``value`` is a string that contains commas, split into a list.
       With ``raise_on_limit_exceeded=True``, an over-limit comma group raises before splitting or decoding,
-      including values assigned to ``[]``. Otherwise ``enforce_comma_limit`` controls conversion of an
-      over-limit group to ``CommaOverflowDict``; bracket assignments defer conversion until after wrapping.
+      including values assigned to ``[]``. Soft overflow conversion for query-string values is performed by
+      ``_parse_query_string_values`` after bracket wrapping and decoding, matching upstream ``qs``.
     - Otherwise, enforce the per-list length limit by comparing ``current_list_length`` to ``options.list_limit``.
-      When ``raise_on_limit_exceeded=True``, violations raise ``ValueError``.
-    - When ``list_limit`` is negative, any non-empty comma split exceeds the limit: raising mode raises,
-      while non-raising mode degrades to an ``OverflowDict``/``CommaOverflowDict``. Bracket assignments
-      temporarily return the split list so the caller can apply wrapping before the final limit check.
+      When ``raise_on_limit_exceeded=True`` and ``current_list_length > 0``, violations raise ``ValueError``.
 
     Returns
     -------
@@ -420,13 +415,7 @@ def _parse_array_value(
                     raise ValueError(_list_limit_exceeded_message(options.list_limit))
                 comma_index = value.find(",", comma_index + 1)
 
-        split_val: t.List[str] = value.split(",")
-        if enforce_comma_limit and len(split_val) > options.list_limit:
-            return CommaOverflowDict(
-                {str(i): item for i, item in enumerate(split_val)},
-                max_index=len(split_val) - 1,
-            )
-        return split_val
+        return value.split(",")
 
     if options.raise_on_limit_exceeded and current_list_length > 0 and current_list_length >= options.list_limit:
         raise ValueError(_list_limit_exceeded_message(options.list_limit))
@@ -559,7 +548,6 @@ def _parse_query_string_values(value: str, options: DecodeOptions) -> t.Dict[str
                 part[pos + 1 :],
                 options,
                 current_len,
-                enforce_comma_limit=False,
             )
             if isinstance(parsed_value, (list, tuple)):
                 val = [decoder_fn(v, charset, kind=DecodeKind.VALUE) for v in parsed_value]
@@ -665,34 +653,7 @@ def _parse_object(
         if parent_key is not None and isinstance(val, (list, tuple)) and parent_key in dict(enumerate(val)):
             current_list_length = len(val[parent_key])
 
-    bracket_array_comma_value: bool = (
-        not values_parsed
-        and bool(chain)
-        and chain[-1] == "[]"
-        and isinstance(val, str)
-        and bool(val)
-        and options.comma
-        and "," in val
-    )
-    leaf: t.Any = (
-        val
-        if values_parsed
-        else _parse_array_value(
-            val,
-            options,
-            current_list_length,
-            enforce_comma_limit=not bracket_array_comma_value,
-        )
-    )
-    if bracket_array_comma_value and isinstance(leaf, (list, tuple)):
-        leaf = [leaf]
-        if len(leaf) > options.list_limit:
-            if options.raise_on_limit_exceeded:
-                raise ValueError(_list_limit_exceeded_message(options.list_limit))  # pragma: no cover - pre-split guard
-            leaf = CommaOverflowDict(
-                {str(idx): item for idx, item in enumerate(leaf)},
-                max_index=len(leaf) - 1,
-            )
+    leaf: t.Any = val if values_parsed else _parse_array_value(val, options, current_list_length)
 
     # Walk the chain from the leaf to the root, building nested containers on the way out.
     i: int
