@@ -3125,3 +3125,85 @@ class TestRulesBAndDDecodeParity:
     def test_merge_accepts_large_python_integers_without_float_overflow(self) -> None:
         huge = 10**400
         assert decode({"a": "x", "[a]": huge}) == {"a": ["x", huge]}
+
+    def test_numeric_root_current_list_length_lists_utf16_strings_and_d10(self) -> None:
+        strict = DecodeOptions(list_limit=1, raise_on_limit_exceeded=True)
+        strict_no_lists = DecodeOptions(list_limit=1, raise_on_limit_exceeded=True, parse_lists=False)
+
+        for opts in (strict, strict_no_lists):
+            with pytest.raises(ValueError, match="List limit exceeded"):
+                decode({"0[]": [["a", "b"]]}, opts)
+            with pytest.raises(ValueError, match="List limit exceeded"):
+                decode({"0[]": [("a", "b")]}, opts)
+            with pytest.raises(ValueError, match="List limit exceeded"):
+                decode({"0[]": ["ab"]}, opts)
+            with pytest.raises(ValueError, match="List limit exceeded"):
+                decode({"0[]": ["😀"]}, opts)
+
+        # Non-canonical, bracketed, non-numeric, or out-of-range parent keys do not trigger
+        assert decode({"[0][]": [["a", "b"]]}, strict) == {"0": [["a", "b"]]}
+        assert decode({"a[0][]": [["a", "b"]]}, strict) == {"a": [[["a", "b"]]]}
+        assert decode({"00[]": [["a", "b"]]}, strict) == {"00": [["a", "b"]]}
+        assert decode({"+0[]": [["a", "b"]]}, strict) == {"+0": [["a", "b"]]}
+        assert decode({"9007199254740992[]": [["a", "b"]]}, strict) == {"9007199254740992": [["a", "b"]]}
+
+        # Non-sequence entries (int/None/bool/dict) do not raise TypeError or measure dict length (D10)
+        assert decode({"0[]": [1]}, strict) == {"0": [1]}
+        assert decode({"0[]": [None]}, strict) == {"0": [None]}
+        assert decode({"0[]": [True]}, strict) == {"0": [True]}
+        assert decode({"0[]": [{"a": 1, "b": 2}]}, strict) == {"0": [{"a": 1, "b": 2}]}
+        assert decode({"0[]": [{"length": 1}]}, strict) == {"0": [{"length": 1}]}
+        assert decode({"map[]": ["x"]}, strict) == {"map": ["x"]}
+
+    def test_legacy_strict_merge_false_non_string_scalar_enforces_limits_and_preserves_identity(self) -> None:
+        # Caller input isolation and shared alias preservation at limit 2 and soft limit 1
+        shared: t.Dict[str, t.Any] = {"k": "v"}
+        res_list = decode(
+            {"a": shared, "alias": shared, "[a]": 7},
+            DecodeOptions(strict_merge=False, list_limit=2),
+        )
+        assert res_list == {"a": [{"k": "v"}, 7], "alias": {"k": "v"}}
+        assert type(res_list["a"]) is list
+        assert res_list["a"][0] is res_list["alias"]
+        assert res_list["a"][0] is not shared
+        assert shared == {"k": "v"}
+
+        res_soft = decode(
+            {"a": shared, "alias": shared, "[a]": 7},
+            DecodeOptions(strict_merge=False, list_limit=1),
+        )
+        assert res_soft == {"a": {"0": {"k": "v"}, "1": 7}, "alias": {"k": "v"}}
+        assert isinstance(res_soft["a"], OverflowDict)
+        assert res_soft["a"]["0"] is res_soft["alias"]
+        assert res_soft["a"]["0"] is not shared
+
+        # Strict limit enforcement rejects immediately
+        with pytest.raises(ValueError, match="List limit exceeded"):
+            decode(
+                {"a": shared, "[a]": 7},
+                DecodeOptions(strict_merge=False, list_limit=1, raise_on_limit_exceeded=True),
+            )
+
+        # Self-cycle identity preserved under both list and soft OverflowDict outcomes
+        cyclic: t.Dict[str, t.Any] = {}
+        cyclic["self"] = cyclic
+        cyc_list = decode({"a": cyclic, "[a]": 7}, DecodeOptions(strict_merge=False, list_limit=2))
+        assert cyc_list["a"][1] == 7
+        assert cyc_list["a"][0] is not cyclic
+        assert cyc_list["a"][0]["self"] is cyc_list["a"][0]
+
+        cyc_soft = decode({"a": cyclic, "[a]": 7}, DecodeOptions(strict_merge=False, list_limit=1))
+        assert isinstance(cyc_soft["a"], OverflowDict)
+        assert cyc_soft["a"]["1"] == 7
+        assert cyc_soft["a"]["0"] is not cyclic
+        assert cyc_soft["a"]["0"]["self"] is cyc_soft["a"]["0"]
+
+        # Third merge into both plain list and soft OverflowDict
+        assert decode(
+            {"a": {"k": "v"}, "[a]": 7, "a[2]": 8},
+            DecodeOptions(strict_merge=False, list_limit=3),
+        ) == {"a": [{"k": "v"}, 7, 8]}
+        assert decode(
+            {"a": {"k": "v"}, "[a]": 7, "a[2]": 8},
+            DecodeOptions(strict_merge=False, list_limit=1),
+        ) == {"a": {"0": {"k": "v"}, "1": 7, "2": 8}}
