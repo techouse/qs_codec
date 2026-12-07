@@ -565,12 +565,11 @@ assigned through ``[]=`` counts as one outer list element, so
 inner comma-separated group assigned through ``[]=`` may exceed ``list_limit``
 and stays nested; with ``raise_on_limit_exceeded=True``, each oversized inner
 group raises too. ``list_limit`` is enforced per list rather than globally
-across the entire query string (under strict enforcement with
-``raise_on_limit_exceeded=True``, total list elements across distinct keys
-remain bounded by ``parameter_limit * list_limit``, whereas soft mode retains
-oversized ``[]=`` inner comma groups and overflow mappings); scalars and
-explicitly allowed empty lists (``a[]=`` with ``allow_empty_lists=True``)
-remain accepted even when ``list_limit <= 0``.
+across the entire query string (under ``raise_on_limit_exceeded=True``, each
+outer and nested list is checked independently against ``list_limit``, whereas
+soft mode retains oversized ``[]=`` inner comma groups and overflow mappings);
+scalars and explicitly allowed empty lists (``a[]=`` with
+``allow_empty_lists=True``) remain accepted even when ``list_limit <= 0``.
 When duplicate comma values extend an already-overflowed numeric-keyed mapping,
 an incoming list or tuple spreads into successive numeric keys. If a later comma
 group also exceeds ``list_limit``, it becomes an overflow mapping stored under
@@ -1277,9 +1276,10 @@ Security & compatibility notes (``qs`` v6.17.1)
   size or UTF-16 ``str`` code-unit length at that index counts toward
   ``list_limit`` (independent of ``parse_lists``) without duck-typing dict
   ``"length"`` keys or JS ``Array.prototype`` members (Decision D10); and under
-  ``strict_merge=False``, truthy non-string scalar sources merging into a
-  mapping (excluding falsy merge no-ops such as ``None``, ``False``, ``0``,
-  ``0.0``, ``NaN``, ``""``, and ``Undefined``) preserve the ``1.x``
+  ``strict_merge=False``, non-string scalar sources merging into an ordinary
+  (non-overflow) mapping that are not merge no-ops (merge no-ops are ``None``,
+  ``Undefined``, ``False``, ``0``, ``0.0``, ``NaN``, and ``""``; overflow
+  mappings append at the next numeric index) preserve the ``1.x``
   ``[target, source]`` wrapping behavior while enforcing ``list_limit`` and
   ``raise_on_limit_exceeded`` (degrading to ``OverflowDict`` in soft mode or
   raising ``ValueError`` in strict mode).
