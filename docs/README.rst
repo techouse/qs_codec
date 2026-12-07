@@ -126,6 +126,23 @@ This depth can be overridden by setting the :py:attr:`depth <qs_codec.models.dec
        qs.DecodeOptions(depth=1),
    ) == {'a': {'b': {'[c][d][e][f][g][h][i]': 'j'}}}
 
+Setting ``depth=0`` keeps keys flat without splitting bracket notation
+(including percent-encoded brackets), except that a single outer wrapping
+bracket pair is stripped (e.g., ``[a]=b`` decodes to ``{'a': 'b'}``, while
+``[a]b=foo`` and ``[abc=v`` stay literal):
+
+.. code:: python
+
+   import qs_codec as qs
+
+   assert qs.decode('a[b]=c&a%5Bd%5D=e', qs.DecodeOptions(depth=0)) == {
+       'a[b]': 'c',
+       'a[d]': 'e',
+   }
+   assert qs.decode('[a]=b&[a]b=foo', qs.DecodeOptions(depth=0)) == {
+       'a': 'b',
+       '[a]b': 'foo',
+   }
 
 You can configure :py:attr:`decode <qs_codec.decode>` to throw an error
 when parsing nested input beyond this depth using :py:attr:`strict_depth <qs_codec.models.decode_options.DecodeOptions.strict_depth>` (defaults to ``False``):
@@ -442,14 +459,29 @@ default, or raises ``ValueError`` when
        qs.DecodeOptions(list_limit=1),
    ) == {'a': {'0': 'x', '1': 'y'}}
 
-With ``comma=True``, a flat comma value is subject to the same limit. A value
-assigned through ``[]=`` counts as one outer list element. Without raising,
-its inner comma-separated group may exceed ``list_limit`` and stays nested;
-with ``raise_on_limit_exceeded=True``, each oversized inner group raises too.
+With ``comma=True``, raw query-string comma values on non-``[]=`` keys (both
+flat ``a=1,2,3,4`` and nested ``a[b]=1,2,3,4``) promote to numeric-keyed
+mappings above ``list_limit`` when ``raise_on_limit_exceeded=False`` (whereas on
+pre-tokenized ``Mapping`` inputs, ``qs.decode({'a': '1,2,3,4'}, DecodeOptions(comma=True, list_limit=3))``
+keeps ``{'a': ['1', '2', '3', '4']}`` in soft mode, matching Node.js ``qs``;
+``raise_on_limit_exceeded=True`` raises ``ValueError`` in both modes). A value
+assigned through ``[]=`` counts as one outer list element, so
+``a[]=b,c&a[]=d`` decodes to ``{'a': [['b', 'c'], 'd']}``, whereas flat
+``a=b,c&a=d`` decodes to ``{'a': ['b', 'c', 'd']}``. Without raising, an
+inner comma-separated group assigned through ``[]=`` may exceed ``list_limit``
+and stays nested; with ``raise_on_limit_exceeded=True``, each oversized inner
+group raises too. ``list_limit`` is enforced per list rather than globally
+across the entire query string (under ``raise_on_limit_exceeded=True``, each
+outer and nested list is checked independently against ``list_limit``, whereas
+soft mode retains oversized ``[]=`` inner comma groups and overflow mappings);
+scalars and explicitly allowed empty lists (``a[]=`` with
+``allow_empty_lists=True``) remain accepted even when ``list_limit <= 0``.
 When duplicate comma values extend an already-overflowed numeric-keyed mapping,
 an incoming list or tuple spreads into successive numeric keys. If a later comma
 group also exceeds ``list_limit``, it becomes an overflow mapping stored under
-one key instead. Bracketed comma groups remain one nested value apiece.
+one key instead. Bracketed comma groups in raw query strings remain one nested
+value apiece (whereas on pre-tokenized ``Mapping`` inputs, ``qs.decode({'a[]': 'b,c'}, DecodeOptions(comma=True))``
+returns ``{'a': ['b', 'c']}``, matching Node.js ``qs``).
 
 To disable ``list`` parsing entirely, set :py:attr:`parse_lists <qs_codec.models.decode_options.DecodeOptions.parse_lists>`
 to ``False``.
@@ -1080,14 +1112,15 @@ This also works for decoding of query strings:
        qs.DecodeOptions(decoder=custom_decoder)
    ) == {'a': 'こんにちは！'}
 
-RFC 3986 and RFC 1738 space encoding
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+RFC 3986, RFC 1738, and WHATWG encoding
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
 The default :py:attr:`format <qs_codec.models.encode_options.EncodeOptions.format>` is
 :py:attr:`RFC3986 <qs_codec.enums.format.Format.RFC3986>` which encodes
 ``' '`` to ``%20`` which is backward compatible. You can also set the
 :py:attr:`format <qs_codec.models.encode_options.EncodeOptions.format>` to
-:py:attr:`RFC1738 <qs_codec.enums.format.Format.RFC1738>` which encodes ``' '`` to ``+``.
+:py:attr:`RFC1738 <qs_codec.enums.format.Format.RFC1738>` (encodes ``' '`` to ``+`` and leaves ``(`` / ``)`` unencoded), or
+:py:attr:`WHATWG <qs_codec.enums.format.Format.WHATWG>` (matches WHATWG ``URLSearchParams`` in UTF-8: ``A-Za-z0-9-._*`` unencoded, ``' '`` to ``+``, ``~`` / ``(`` / ``)`` percent-encoded).
 
 .. code:: python
 
@@ -1102,3 +1135,54 @@ The default :py:attr:`format <qs_codec.models.encode_options.EncodeOptions.forma
        {'a': 'b c'},
        qs.EncodeOptions(format=qs.Format.RFC1738)
    ) == 'a=b+c'
+
+   assert qs.encode(
+       {'a': '~*() '},
+       qs.EncodeOptions(format=qs.Format.WHATWG)
+   ) == 'a=%7E*%28%29+'
+
+Security & compatibility notes (``qs`` v6.17.1)
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+- **Parser-differential guidance:** ``decode`` splits each ``key=value`` part on
+  the first ``]=`` before falling back to ``=`` (after normalizing ``%5B`` /
+  ``%5D`` to literal brackets), matching Node ``qs``. Inputs such as
+  ``a=b[c]=d``, ``q=%5B1%5D=2``, ``role=guest%5Bx%5Dy%5D=z``, or
+  ``role=guest%5D=admin`` therefore split at ``]=`` rather than the first ``=``.
+  Avoid parsing the same query string with both a flat parser (such as a proxy
+  or ``urllib.parse.parse_qs``) and ``qs_codec`` for security decisions; keep
+  ``parameter_limit``, ``depth`` (with ``strict_depth=True``), and ``list_limit``
+  (with ``raise_on_limit_exceeded=True``) bounded on untrusted input.
+- **Canonical index upper bound (intentional divergence):** Canonical numeric
+  bracket, overflow, and conflict indices are strictly ASCII non-negative
+  integers in ``0..=9_007_199_254_740_991`` (``2^53 - 1``). Larger digit strings
+  (including ``2^53`` and 4,300+ digit keys) stay ordinary dictionary string
+  keys, avoiding IEEE-754 precision-loss overwrites and Python 3.11+ ``int``
+  string-digit conversion limits.
+- **Numeric entities (out-of-range and surrogates — intentional divergence):**
+  ``interpret_numeric_entities=True`` matches ASCII ``&#[0-9]+;``, decodes
+  Unicode scalar values in ``0..=0x10FFFF`` (including astral code points) and
+  combines adjacent UTF-16 surrogate pairs (e.g., ``&#55357;&#56832;`` → ``😀``)
+  into a single scalar character, while keeping unpaired surrogate entities
+  (``0xD800..=0xDFFF``) and values above ``0x10FFFF`` verbatim so decoded
+  strings remain valid UTF-8.
+- **Cyclic structured-input merge guard (post-v6.17.1 safety exception):**
+  When decoding structured mapping inputs (not query strings), ``Utils.merge``
+  tracks active ``(id(target), id(source))`` container pairs along the current
+  merge path (derived from upstream ``ljharb/qs`` commit ``6b64e77``) so
+  conflicting cyclic containers terminate cleanly instead of looping until OOM.
+- **Python-specific semantics:** ``decode_dot_in_keys=True`` requires
+  ``allow_dots=True``; sparse holes are represented internally via ``Undefined``;
+  JavaScript prototype-key dropping does not apply to Python dicts; when
+  decoding structured mappings whose key ends in ``[]`` with a canonical numeric
+  root under ``raise_on_limit_exceeded=True``, the existing ``list``/``tuple``
+  size or UTF-16 ``str`` code-unit length at that index counts toward
+  ``list_limit`` (independent of ``parse_lists``) without duck-typing dict
+  ``"length"`` keys or JS ``Array.prototype`` members (Decision D10); and under
+  ``strict_merge=False``, non-string scalar sources merging into an ordinary
+  (non-overflow) mapping that are not merge no-ops (merge no-ops are ``None``,
+  ``Undefined``, ``False``, ``0``, ``0.0``, ``NaN``, and ``""``; overflow
+  mappings append at the next numeric index) preserve the ``1.x``
+  ``[target, source]`` wrapping behavior while enforcing ``list_limit`` and
+  ``raise_on_limit_exceeded`` (degrading to ``OverflowDict`` in soft mode or
+  raising ``ValueError`` in strict mode).
