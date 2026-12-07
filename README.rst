@@ -565,9 +565,11 @@ assigned through ``[]=`` counts as one outer list element, so
 inner comma-separated group assigned through ``[]=`` may exceed ``list_limit``
 and stays nested; with ``raise_on_limit_exceeded=True``, each oversized inner
 group raises too. ``list_limit`` is enforced per list rather than globally
-across the entire query string (so combined with ``parameter_limit``, total
-items across distinct keys can reach ``parameter_limit * list_limit``); scalars
-and explicitly allowed empty lists (``a[]=`` with ``allow_empty_lists=True``)
+across the entire query string (under strict enforcement with
+``raise_on_limit_exceeded=True``, total list elements across distinct keys
+remain bounded by ``parameter_limit * list_limit``, whereas soft mode retains
+oversized ``[]=`` inner comma groups and overflow mappings); scalars and
+explicitly allowed empty lists (``a[]=`` with ``allow_empty_lists=True``)
 remain accepted even when ``list_limit <= 0``.
 When duplicate comma values extend an already-overflowed numeric-keyed mapping,
 an incoming list or tuple spreads into successive numeric keys. If a later comma
@@ -1269,15 +1271,18 @@ Security & compatibility notes (``qs`` v6.17.1)
   conflicting cyclic containers terminate cleanly instead of looping until OOM.
 - **Python-specific semantics:** ``decode_dot_in_keys=True`` requires
   ``allow_dots=True``; sparse holes are represented internally via ``Undefined``;
-  JavaScript prototype-key dropping does not apply to Python dicts; numeric-root
-  ``current_list_length`` checks on structured mappings measure ``list``/``tuple``
-  lengths and UTF-16 ``str`` code-unit lengths (independent of ``parse_lists``)
-  without duck-typing dict ``"length"`` keys or JS ``Array.prototype`` members
-  (Decision D10); and under ``strict_merge=False``, non-string scalar sources
-  merging into a mapping preserve the ``1.x`` ``[target, source]`` wrapping
-  behavior while enforcing ``list_limit`` and ``raise_on_limit_exceeded``
-  (degrading to ``OverflowDict`` in soft mode or raising ``ValueError`` in
-  strict mode).
+  JavaScript prototype-key dropping does not apply to Python dicts; when
+  decoding structured mappings whose key ends in ``[]`` with a canonical numeric
+  root under ``raise_on_limit_exceeded=True``, the existing ``list``/``tuple``
+  size or UTF-16 ``str`` code-unit length at that index counts toward
+  ``list_limit`` (independent of ``parse_lists``) without duck-typing dict
+  ``"length"`` keys or JS ``Array.prototype`` members (Decision D10); and under
+  ``strict_merge=False``, truthy non-string scalar sources merging into a
+  mapping (excluding falsy merge no-ops such as ``None``, ``False``, ``0``,
+  ``0.0``, ``NaN``, ``""``, and ``Undefined``) preserve the ``1.x``
+  ``[target, source]`` wrapping behavior while enforcing ``list_limit`` and
+  ``raise_on_limit_exceeded`` (degrading to ``OverflowDict`` in soft mode or
+  raising ``ValueError`` in strict mode).
 
 --------------
 
