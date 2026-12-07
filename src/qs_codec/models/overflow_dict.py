@@ -1,4 +1,28 @@
-"""Overflow and conflict marker containers for list limit and strict-merge handling."""
+"""Overflow and conflict marker containers for list limit and strict-merge handling.
+
+Canonical Numeric Index Domain (Decision D9)
+--------------------------------------------
+Canonical bracket, overflow, and conflict indices are strictly non-negative ASCII
+decimal strings without leading zeros in ``0..=MAX_SAFE_ARRAY_INDEX``
+(``0..=2^53 - 1``, i.e., ``9_007_199_254_740_991``):
+
+- **Why ``2^53 - 1``?** JavaScript ``Number`` loses unit precision at ``2^53``
+  (``9007199254740992 + 1 === 9007199254740992``), causing upstream Node ``qs``
+  to silently overwrite index ``2^53`` on overflow append/shift. Capping canonical
+  parsing at ``2^53 - 1`` aligns all sibling ports (``qs_rust``, ``qs-kotlin``,
+  ``qs.dart``, ``qs.py``) on the exact lossless IEEE-754 integer domain while
+  keeping numeric-looking keys ``>= 2^53`` as ordinary dictionary string keys.
+- **Bounded parsing:** :func:`parse_canonical_index` checks string type, ASCII
+  digits, and length ``<= 16`` before calling :func:`int`, and
+  :func:`parse_bounded_decimal_index` bounds digit width to the active overflow
+  ``max_index`` width so arbitrarily long digit keys (e.g., 4,300+ digits) never
+  trigger Python 3.11+ ``int`` string-conversion digit limits.
+- **Generated-index provenance & monotonic shifting:** Overflow appends and
+  scalar-first shifts skip any occupied explicit string key without overwriting
+  user data and lazily record generated indices ``> MAX_SAFE_ARRAY_INDEX`` in
+  ``OverflowDict._generated_indices`` (pruned on mutation/deletion) so subsequent
+  shifts move generated slots monotonically while leaving explicit keys untouched.
+"""
 
 from __future__ import annotations
 

@@ -50,7 +50,13 @@ class DecodeOptions:
     This limit also applies cumulatively to list growth from duplicate keys, mixed list
     notation, and comma-split values when ``comma=True``. A result exactly at the limit remains
     a list. Above the limit, decoding either uses a numeric-keyed mapping or raises ``ValueError``
-    when ``raise_on_limit_exceeded=True``.
+    when ``raise_on_limit_exceeded=True``. For ``comma=True`` when ``raise_on_limit_exceeded=False``,
+    soft overflow conversion applies to raw query-string values assigned to non-``[]=`` keys
+    (e.g., ``decode("a=1,2,3,4", DecodeOptions(comma=True, list_limit=3))`` →
+    ``{"a": {"0": "1", "1": "2", "2": "3", "3": "4"}}``), whereas pre-tokenized mapping inputs
+    (e.g., ``decode({"a": "1,2,3,4"}, DecodeOptions(comma=True, list_limit=3))``) keep
+    ``{"a": ["1", "2", "3", "4"]}`` (matching Node ``qs``); ``raise_on_limit_exceeded=True``
+    raises ``ValueError`` in both modes.
 
     For bracket-array assignments such as ``foo[]=1,2,3``, each comma-split payload is wrapped as one
     outer list element (``a[]=b,c&a[]=d`` yields ``{"a": [["b", "c"], "d"]}``, whereas flat
@@ -166,8 +172,11 @@ class DecodeOptions:
     """Wrap object/scalar conflicts in a list.
 
     When ``True`` (default), input such as ``a[b]=c&a=d`` decodes to ``{"a": [{"b": "c"}, "d"]}``.
-    When ``False``, the decoder restores the legacy behavior and adds non-empty string scalars as object keys,
-    e.g. ``{"a": {"b": "c", "d": True}}``.
+    When ``False``, the decoder restores the legacy behavior: non-empty ``str`` scalars are added
+    as mapping keys (e.g., ``{"a": {"b": "c", "d": True}}``), while non-string scalar sources
+    (such as ``int`` or ``float`` on structured mapping inputs) wrap into ``[target, source]``
+    and still enforce ``list_limit`` / ``raise_on_limit_exceeded`` (degrading to an ``OverflowDict``
+    in soft mode or raising ``ValueError`` in strict mode).
     """
 
     def __post_init__(self) -> None:

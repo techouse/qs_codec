@@ -553,7 +553,12 @@ default, or raises ``ValueError`` when ``raise_on_limit_exceeded=True``.
        qs.DecodeOptions(list_limit=1),
    ) == {'a': {'0': 'x', '1': 'y'}}
 
-With ``comma=True``, a flat comma value is subject to the same limit. A value
+With ``comma=True``, raw query-string comma values on non-``[]=`` keys (both
+flat ``a=1,2,3,4`` and nested ``a[b]=1,2,3,4``) promote to numeric-keyed
+mappings above ``list_limit`` when ``raise_on_limit_exceeded=False`` (whereas on
+pre-tokenized ``Mapping`` inputs, ``qs.decode({'a': '1,2,3,4'}, DecodeOptions(comma=True, list_limit=3))``
+keeps ``{'a': ['1', '2', '3', '4']}`` in soft mode, matching Node.js ``qs``;
+``raise_on_limit_exceeded=True`` raises ``ValueError`` in both modes). A value
 assigned through ``[]=`` counts as one outer list element, so
 ``a[]=b,c&a[]=d`` decodes to ``{'a': [['b', 'c'], 'd']}``, whereas flat
 ``a=b,c&a=d`` decodes to ``{'a': ['b', 'c', 'd']}``. Without raising, an
@@ -1264,7 +1269,15 @@ Security & compatibility notes (``qs`` v6.17.1)
   conflicting cyclic containers terminate cleanly instead of looping until OOM.
 - **Python-specific semantics:** ``decode_dot_in_keys=True`` requires
   ``allow_dots=True``; sparse holes are represented internally via ``Undefined``;
-  and JavaScript prototype-key dropping does not apply to Python dicts.
+  JavaScript prototype-key dropping does not apply to Python dicts; numeric-root
+  ``current_list_length`` checks on structured mappings measure ``list``/``tuple``
+  lengths and UTF-16 ``str`` code-unit lengths (independent of ``parse_lists``)
+  without duck-typing dict ``"length"`` keys or JS ``Array.prototype`` members
+  (Decision D10); and under ``strict_merge=False``, non-string scalar sources
+  merging into a mapping preserve the ``1.x`` ``[target, source]`` wrapping
+  behavior while enforcing ``list_limit`` and ``raise_on_limit_exceeded``
+  (degrading to ``OverflowDict`` in soft mode or raising ``ValueError`` in
+  strict mode).
 
 --------------
 

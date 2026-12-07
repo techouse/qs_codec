@@ -1509,6 +1509,42 @@ class TestOverflowProvenanceAndShift:
             big_key: "big",
         }
 
+        # Consecutive shifts move generated slots monotonically while skipping occupied explicit keys
+        ov_multi = OverflowDict(
+            {"9007199254740991": "x", "9007199254740992": "e1", "9007199254740993": "e2"},
+            max_index=9_007_199_254_740_991,
+        )
+        ov_multi = Utils.merge(ov_multi, "y")  # type: ignore[arg-type]
+        ov_multi = Utils.merge(ov_multi, "z")  # type: ignore[arg-type]
+        assert ov_multi == {
+            "9007199254740991": "x",
+            "9007199254740992": "e1",
+            "9007199254740993": "e2",
+            "9007199254740994": "y",
+            "9007199254740995": "z",
+        }
+        shift_1 = Utils.merge("s1", ov_multi)  # type: ignore[arg-type]
+        assert isinstance(shift_1, OverflowDict)
+        assert shift_1 == {
+            "0": "s1",
+            "9007199254740992": "e1",
+            "9007199254740993": "e2",
+            "9007199254740994": "x",
+            "9007199254740995": "y",
+            "9007199254740996": "z",
+        }
+        shift_2 = Utils.merge("s2", shift_1)  # type: ignore[arg-type]
+        assert isinstance(shift_2, OverflowDict)
+        assert shift_2 == {
+            "0": "s2",
+            "1": "s1",
+            "9007199254740992": "e1",
+            "9007199254740993": "e2",
+            "9007199254740995": "x",
+            "9007199254740996": "y",
+            "9007199254740997": "z",
+        }
+
     def test_overflow_dict_mutation_methods_prune_generated_indices(self) -> None:
         ov = OverflowDict(
             {"9007199254740991": "x", "9007199254740992": "y", "9007199254740993": "z"},
