@@ -64,10 +64,12 @@ class DecodeOptions:
     oversized inner comma group raises independently of the outer list limit. Otherwise it remains a
     nested group, while exceeding the outer list limit changes the result to a numeric-keyed mapping.
 
-    ``list_limit`` is enforced per list rather than globally across the whole query string; combined
-    with ``parameter_limit``, total decoded items across distinct keys can reach up to
-    ``parameter_limit * list_limit``. Canonical numeric indices are bounded to ``0..=2^53 - 1``
-    (``9_007_199_254_740_991``); larger digit strings remain ordinary dictionary keys.
+    ``list_limit`` is enforced per list rather than globally across the whole query string; under
+    strict enforcement (``raise_on_limit_exceeded=True``), total list elements across distinct keys
+    remain bounded by ``parameter_limit * list_limit`` (whereas soft mode retains oversized ``[]=``
+    inner comma groups and overflow mappings). Canonical numeric indices are bounded to
+    ``0..=2^53 - 1`` (``9_007_199_254_740_991``); larger digit strings remain ordinary dictionary
+    keys.
     """
 
     charset: Charset = Charset.UTF8
@@ -173,10 +175,12 @@ class DecodeOptions:
 
     When ``True`` (default), input such as ``a[b]=c&a=d`` decodes to ``{"a": [{"b": "c"}, "d"]}``.
     When ``False``, the decoder restores the legacy behavior: non-empty ``str`` scalars are added
-    as mapping keys (e.g., ``{"a": {"b": "c", "d": True}}``), while non-string scalar sources
-    (such as ``int`` or ``float`` on structured mapping inputs) wrap into ``[target, source]``
-    and still enforce ``list_limit`` / ``raise_on_limit_exceeded`` (degrading to an ``OverflowDict``
-    in soft mode or raising ``ValueError`` in strict mode).
+    as mapping keys (e.g., ``{"a": {"b": "c", "d": True}}``), while truthy non-string scalar
+    sources (such as non-zero ``int``/``float`` or ``True`` on structured mapping inputs; falsy
+    sources like ``None``, ``False``, ``0``, ``0.0``, ``NaN``, ``""``, and ``Undefined`` are
+    merge no-ops) wrap into ``[target, source]`` and still enforce ``list_limit`` /
+    ``raise_on_limit_exceeded`` (degrading to an ``OverflowDict`` in soft mode or raising
+    ``ValueError`` in strict mode).
     """
 
     def __post_init__(self) -> None:

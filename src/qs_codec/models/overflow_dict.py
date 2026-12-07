@@ -20,8 +20,9 @@ decimal strings without leading zeros in ``0..=MAX_SAFE_ARRAY_INDEX``
 - **Generated-index provenance & monotonic shifting:** Overflow appends and
   scalar-first shifts skip any occupied explicit string key without overwriting
   user data and lazily record generated indices ``> MAX_SAFE_ARRAY_INDEX`` in
-  ``OverflowDict._generated_indices`` (pruned on mutation/deletion) so subsequent
-  shifts move generated slots monotonically while leaving explicit keys untouched.
+  ``OverflowDict._generated_indices`` (pruned on key removal and clearing via
+  ``__delitem__``, ``pop``, ``popitem``, and ``clear``) so subsequent shifts
+  move generated slots monotonically while leaving explicit keys untouched.
 """
 
 from __future__ import annotations
