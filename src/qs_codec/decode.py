@@ -633,25 +633,20 @@ def _parse_object(
     parse_lists_enabled: bool = options.parse_lists if parse_lists is None else parse_lists
     current_list_length: int = 0
 
-    # If the chain ends with an empty list marker, compute current list length for limit checks.
-    # Best-effort note:
-    #   This is a conservative heuristic intended to help when we see patterns like `a[0][]=`,
-    #   so `_parse_array_value` can enforce the list limit for the final `[]` push. The segments
-    #   we receive in `chain` include bracket markers (e.g., `["a", "[0]", "[]"]`), so
-    #   `"".join(chain[:-1])` is rarely a pure integer (e.g., `"a[0]"` raises `ValueError`),
-    #   and we typically fall back to `0`. That’s fine: it remains safe and conservative.
-    #   We still:
-    #     • enforce per-list length for already-allocated containers during tokenization in
-    #       `_parse_query_string_values` (where we know the current length), and
-    #     • enforce index-based growth limits inside this function when converting bracketed
-    #       numeric segments into list indices.
-    #   Keeping this lightweight probe matches the other ports and avoids costly look-ahead into
-    #   parent structures while maintaining correct limit behavior.
+    # If the chain ends with an empty list marker `[]`, check whether the joined parent segments form a
+    # canonical non-negative numeric index into a list/tuple `val` (matching Node `qs` `lib/parse.js`,
+    # independent of `parse_lists`). Measure length for `list`/`tuple` (element count) and `str`
+    # (UTF-16 code units, so astral scalars like `"😀"` have length 2); non-sequence types such as
+    # `int`/`bool`/`None`/`dict` yield `0` (Decision D10: no JS duck-typed `.length` or prototype lookup).
     if bool(chain) and chain[-1] == "[]":
         parent_key: t.Optional[int] = parse_canonical_index("".join(chain[0:-1]))
 
-        if parent_key is not None and isinstance(val, (list, tuple)) and parent_key in dict(enumerate(val)):
-            current_list_length = len(val[parent_key])
+        if parent_key is not None and isinstance(val, (list, tuple)) and 0 <= parent_key < len(val):
+            entry: t.Any = val[parent_key]
+            if isinstance(entry, (list, tuple)):
+                current_list_length = len(entry)
+            elif isinstance(entry, str):
+                current_list_length = sum(2 if ord(ch) > 0xFFFF else 1 for ch in entry)
 
     leaf: t.Any = val if values_parsed else _parse_array_value(val, options, current_list_length)
 

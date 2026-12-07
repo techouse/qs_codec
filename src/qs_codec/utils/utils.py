@@ -436,7 +436,7 @@ class Utils:
                                 continue
 
                             _pop_merge_frame(stack, _active_pairs)
-                            last_result = [current_target, current_source]
+                            last_result = _limited_pair(current_target, current_source, frame.options)
                             continue
 
                         if not isinstance(current_target, (list, tuple)) and isinstance(current_source, (list, tuple)):

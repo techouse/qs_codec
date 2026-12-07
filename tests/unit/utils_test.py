@@ -719,6 +719,40 @@ class TestUtils:
         result = Utils.merge(target, source, DecodeOptions(strict_merge=False))  # type: ignore[arg-type]
 
         assert result == [{"a": "b"}, 1]
+        assert type(result) is list
+
+        # Enforce list_limit & raise_on_limit_exceeded on the wrapped pair
+        with pytest.raises(ValueError, match="List limit exceeded"):
+            Utils.merge(
+                {"a": "b"},
+                1,  # type: ignore[arg-type]
+                DecodeOptions(strict_merge=False, list_limit=1, raise_on_limit_exceeded=True),
+            )
+
+        soft_overflow = Utils.merge(
+            {"a": "b"},
+            1,  # type: ignore[arg-type]
+            DecodeOptions(strict_merge=False, list_limit=1, raise_on_limit_exceeded=False),
+        )
+        assert isinstance(soft_overflow, OverflowDict)
+        assert soft_overflow == {"0": {"a": "b"}, "1": 1}
+        assert soft_overflow.max_index == 1
+
+        # Third merge appends cleanly to both plain list and soft OverflowDict
+        third_list = Utils.merge(
+            result,
+            2,  # type: ignore[arg-type]
+            DecodeOptions(strict_merge=False, list_limit=3),
+        )
+        assert third_list == [{"a": "b"}, 1, 2]
+        third_overflow = Utils.merge(
+            soft_overflow,
+            2,  # type: ignore[arg-type]
+            DecodeOptions(strict_merge=False, list_limit=1),
+        )
+        assert isinstance(third_overflow, OverflowDict)
+        assert third_overflow == {"0": {"a": "b"}, "1": 1, "2": 2}
+        assert third_overflow.max_index == 2
 
     def test_merge_structured_lists_prefers_source_when_target_slot_is_undefined(self) -> None:
         options = DecodeOptions()
