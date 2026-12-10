@@ -1810,16 +1810,28 @@ class TestListLimit:
         overflow |= [("40", "w")]
         assert decode({"a": overflow, "[a]": "z"}) == {"a": {"21": "x", "30": "y", "40": "w", "41": "z"}}
 
-    def test_reused_overflow_append_checks_current_strict_limit(self) -> None:
+    @pytest.mark.parametrize("prepend", [False, True], ids=["append", "prepend"])
+    def test_reused_overflow_checks_current_strict_limit(self, prepend: bool) -> None:
         overflow = decode("a[21]=x")["a"]
-        source = {"a": overflow, "[a]": "y"}
+        source = {"a": "y", "[a]": overflow} if prepend else {"a": overflow, "[a]": "y"}
+        expected = {"0": "y", "22": "x"} if prepend else {"21": "x", "22": "y"}
 
         result = decode(source, DecodeOptions(list_limit=23, raise_on_limit_exceeded=True))
         assert isinstance(result["a"], OverflowDict)
-        assert result["a"] == {"21": "x", "22": "y"}
+        assert result["a"] == expected
         with pytest.raises(ValueError, match="List limit exceeded"):
             decode(source, DecodeOptions(list_limit=22, raise_on_limit_exceeded=True))
         assert overflow == {"21": "x"}
+
+    def test_reused_overflow_prepend_checks_occupied_indices_only(self) -> None:
+        overflow = OverflowDict({"label": "x"}, max_index=21)
+        source = {"a": "y", "[a]": overflow}
+
+        assert decode(source, DecodeOptions(list_limit=1, raise_on_limit_exceeded=True)) == {
+            "a": {"0": "y", "label": "x"}
+        }
+        with pytest.raises(ValueError, match="List limit exceeded"):
+            decode(source, DecodeOptions(list_limit=0, raise_on_limit_exceeded=True))
 
     def test_cleared_conflict_dict_restarts_at_zero(self) -> None:
         conflict = decode("a[z]=o&a=p&a[y]=q")["a"]
@@ -1836,6 +1848,11 @@ class TestListLimit:
         assert decode({"a": "prefix", "[a]": overflow}) == {
             "a": {"0": "prefix", "9007199254740992": ["y", "kept"], "9007199254740993": "x"}
         }
+        with pytest.raises(ValueError, match="List limit exceeded"):
+            decode(
+                {"a": "prefix", "[a]": overflow},
+                DecodeOptions(list_limit=9_007_199_254_740_993, raise_on_limit_exceeded=True),
+            )
 
     def test_comma_list_negative_limit_converts_to_overflow_dict(self) -> None:
         result = decode("a=1,2", DecodeOptions(comma=True, list_limit=-1))

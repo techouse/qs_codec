@@ -162,8 +162,8 @@ def _partition_overflow_shift_keys(
     return shiftable_entries, explicit_string_keys
 
 
-def _shift_overflow_source(target: t.Any, source_of: OverflowDict) -> OverflowDict:
-    """Shift an ``OverflowDict`` source after a scalar target, preserving explicit non-index keys."""
+def _shift_overflow_source(target: t.Any, source_of: OverflowDict, options: DecodeOptions) -> OverflowDict:
+    """Prepend a scalar to an overflow mapping and enforce the limit on the resulting indices."""
     shift: int = 0 if isinstance(target, Undefined) else 1
     source_items: t.List[t.Tuple[t.Any, t.Any]] = [
         (key, val) for key, val in source_of.items() if not isinstance(val, Undefined)
@@ -187,6 +187,10 @@ def _shift_overflow_source(target: t.Any, source_of: OverflowDict) -> OverflowDi
                 result_generated = set()
             result_generated.add(dest)
         result_max = max(result_max, dest)
+
+    # Destinations are increasing. With no shifted entries, only the new index 0 counts.
+    if shift and options.raise_on_limit_exceeded and max(last_assigned_dest, 0) >= options.list_limit:
+        raise ValueError(_list_limit_exceeded_message(options.list_limit))
 
     result_of: OverflowDict = OverflowDict(max_index=result_max)
     if shift == 1:
@@ -483,7 +487,7 @@ class Utils:
                         if Utils.is_overflow(current_source):
                             source_of: OverflowDict = t.cast(OverflowDict, current_source)
                             _pop_merge_frame(stack, active_pairs)
-                            last_result = _shift_overflow_source(current_target, source_of)
+                            last_result = _shift_overflow_source(current_target, source_of, frame.options)
                             continue
 
                         result_list: t.List[t.Any] = []
