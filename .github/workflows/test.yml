@@ -38,15 +38,17 @@ jobs:
   test:
     name: ${{ format('Test ({0})', matrix.py) }}
     needs: analyze
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.os || 'ubuntu-latest' }}
     strategy:
       fail-fast: false
       matrix:
         include:
           - toxenv: "python3.8"
             py: "3.8"
+            os: ubuntu-24.04
           - toxenv: "python3.9"
             py: "3.9"
+            os: ubuntu-24.04
           - toxenv: "python3.10"
             py: "3.10"
           - toxenv: "python3.11"
