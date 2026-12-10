@@ -199,6 +199,18 @@ def _shift_overflow_source(target: t.Any, source_of: OverflowDict) -> OverflowDi
     return result_of
 
 
+def _has_explicit_overflow_collision(
+    target: OverflowDict, source: t.Any, target_key: t.Any, source_key: t.Any, source_value: t.Any
+) -> bool:
+    """Identify generated slots that collide with a live explicit key."""
+    target_generated = target.generated_index_for_key(target_key) is not None
+    source_generated = isinstance(source, OverflowDict) and source.generated_index_for_key(source_key) is not None
+    if target_generated == source_generated:
+        return False
+    explicit_value = source_value if target_generated else target[target_key]
+    return not isinstance(explicit_value, Undefined)
+
+
 @dataclass
 class _MergeFrame:
     target: t.Any
@@ -208,6 +220,7 @@ class _MergeFrame:
     merge_target: t.Optional[t.MutableMapping[t.Any, t.Any]] = None
     merge_existing_keys: t.Set[t.Any] = field(default_factory=set)
     pending_updates: t.Dict[t.Any, t.Any] = field(default_factory=dict)
+    explicit_overflow_collisions: t.Optional[t.Set[t.Any]] = None
     source_items: t.List[t.Tuple[t.Any, t.Any]] = field(default_factory=list)
     entry_index: int = 0
     pending_key: t.Any = None
@@ -509,29 +522,34 @@ class Utils:
                     if frame.entry_index >= len(frame.source_items):
                         if frame.pending_updates:
                             merge_target.update(frame.pending_updates)
-                        if isinstance(merge_target, OverflowDict) and isinstance(frame.source, OverflowDict):
-                            source_of = t.cast(OverflowDict, frame.source)
-                            if source_of.max_index > merge_target.max_index:
-                                merge_target.max_index = source_of.max_index
-                            merge_target.merge_generated_from(source_of)
+                        if isinstance(merge_target, OverflowDict):
+                            if isinstance(frame.source, OverflowDict):
+                                if frame.source.max_index > merge_target.max_index:
+                                    merge_target.max_index = frame.source.max_index
+                                merge_target.merge_generated_from(frame.source)
+                            # An explicit key remains fixed after both sides' metadata have been merged.
+                            if frame.explicit_overflow_collisions is not None:
+                                for collision in frame.explicit_overflow_collisions:
+                                    merge_target.mark_explicit(collision)
                         _pop_merge_frame(stack, _active_pairs)
                         last_result = merge_target
                         continue
 
                     key, value = frame.source_items[frame.entry_index]
                     frame.entry_index += 1
-                    normalized_key = str(key)
+                    existing_key = key if key in frame.merge_existing_keys else str(key)
 
-                    if key in frame.merge_existing_keys:
-                        frame.pending_key = key
-                        frame.phase = "map_wait_child"
-                        stack.append(_MergeFrame(target=merge_target[key], source=value, options=frame.options))
-                        continue
-                    if normalized_key in frame.merge_existing_keys:
-                        frame.pending_key = normalized_key
+                    if existing_key in frame.merge_existing_keys:
+                        if isinstance(merge_target, OverflowDict) and _has_explicit_overflow_collision(
+                            merge_target, frame.source, existing_key, key, value
+                        ):
+                            if frame.explicit_overflow_collisions is None:
+                                frame.explicit_overflow_collisions = set()
+                            frame.explicit_overflow_collisions.add(existing_key)
+                        frame.pending_key = existing_key
                         frame.phase = "map_wait_child"
                         stack.append(
-                            _MergeFrame(target=merge_target[normalized_key], source=value, options=frame.options)
+                            _MergeFrame(target=merge_target[existing_key], source=value, options=frame.options)
                         )
                         continue
 

@@ -64,10 +64,10 @@ class DecodeOptions:
     oversized inner comma group raises independently of the outer list limit. Otherwise it remains a
     nested group, while exceeding the outer list limit changes the result to a numeric-keyed mapping.
 
-    ``list_limit`` is enforced per list rather than globally across the whole query string; nested
-    lists (such as ``[]`` comma groups) are each checked independently against ``list_limit`` when
-    ``raise_on_limit_exceeded=True``, whereas soft mode retains oversized ``[]=`` inner comma
-    groups and overflow mappings. Canonical numeric indices are bounded to ``0..=2^53 - 1``
+    ``list_limit`` applies independently to lists built or grown during decoding. With
+    ``raise_on_limit_exceeded=True``, it also applies to comma groups created during decoding,
+    including inner ``[]=`` groups. Lists already present in mapping input are not recursively
+    checked. Canonical numeric indices are bounded to ``0..=2^53 - 1``
     (``9_007_199_254_740_991``); larger digit strings remain ordinary dictionary keys.
     """
 
@@ -100,9 +100,10 @@ class DecodeOptions:
     """By default, when nesting ``dict``\\s ``qs_codec`` will only decode up to 5 children deep.
     This depth can be overridden by setting ``depth``.
 
-    Setting ``depth=0`` disables nested key splitting and keeps keys flat (including percent-encoded
-    brackets), except that a single outer wrapping bracket pair is stripped (e.g., ``[a]=b`` decodes
-    to ``{"a": "b"}``, while ``[a]b=foo`` and ``[abc=v`` remain literal keys).
+    Setting ``depth=0`` disables nested key splitting. Key decoding and normalization still run,
+    so ``a%5Bb%5D`` becomes the flat key ``a[b]``. A single outer wrapping bracket pair is still
+    stripped (e.g., ``[a]=b`` decodes to ``{"a": "b"}``, while ``[a]b=foo`` and ``[abc=v`` remain
+    literal keys).
     The depth limit helps mitigate abuse when ``qs_codec`` is used to parse user input,
     and it is recommended to keep it a reasonably small number."""
 
@@ -146,9 +147,10 @@ class DecodeOptions:
     raise_on_limit_exceeded: bool = False
     """Raise instead of degrading gracefully when parameter or list limits are exceeded.
 
-    When ``True``, the decoder raises ``ValueError`` for ``parameter_limit`` and per-list
-    ``list_limit`` violations (including colliding pairs and oversized comma groups; scalars and
-    explicitly allowed empty lists remain permitted when ``list_limit <= 0``).
+    When ``True``, the decoder raises ``ValueError`` for ``parameter_limit`` violations and when it
+    builds or grows a list beyond ``list_limit``, including colliding pairs and oversized comma
+    groups. Lists supplied in mapping input are not recursively checked. Scalars and explicitly
+    allowed empty lists remain permitted when ``list_limit <= 0``.
 
     When ``False`` (default), the decoder degrades gracefully: it slices the parameter list
     at ``parameter_limit`` and represents list overflows as numeric-keyed mappings. Depth-limit

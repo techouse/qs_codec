@@ -126,10 +126,10 @@ This depth can be overridden by setting the :py:attr:`depth <qs_codec.models.dec
        qs.DecodeOptions(depth=1),
    ) == {'a': {'b': {'[c][d][e][f][g][h][i]': 'j'}}}
 
-Setting ``depth=0`` keeps keys flat without splitting bracket notation
-(including percent-encoded brackets), except that a single outer wrapping
-bracket pair is stripped (e.g., ``[a]=b`` decodes to ``{'a': 'b'}``, while
-``[a]b=foo`` and ``[abc=v`` stay literal):
+Setting ``depth=0`` stops bracket notation from creating nested keys. The
+usual key decoding and normalization still run, so ``a%5Bb%5D`` becomes the
+flat key ``a[b]``. A single outer bracket pair is still stripped, so ``[a]=b``
+decodes to ``{'a': 'b'}``, while ``[a]b=foo`` and ``[abc=v`` stay literal.
 
 .. code:: python
 
@@ -470,11 +470,9 @@ assigned through ``[]=`` counts as one outer list element, so
 ``a=b,c&a=d`` decodes to ``{'a': ['b', 'c', 'd']}``. Without raising, an
 inner comma-separated group assigned through ``[]=`` may exceed ``list_limit``
 and stays nested; with ``raise_on_limit_exceeded=True``, each oversized inner
-group raises too. ``list_limit`` is enforced per list rather than globally
-across the entire query string (under ``raise_on_limit_exceeded=True``, each
-outer and nested list is checked independently against ``list_limit``, whereas
-soft mode retains oversized ``[]=`` inner comma groups and overflow mappings);
-scalars and explicitly allowed empty lists (``a[]=`` with
+group raises too. ``list_limit`` applies independently to the lists the decoder
+builds or grows. Lists already present in mapping input are not recursively
+checked. Scalars and explicitly allowed empty lists (``a[]=`` with
 ``allow_empty_lists=True``) remain accepted even when ``list_limit <= 0``.
 When duplicate comma values extend an already-overflowed numeric-keyed mapping,
 an incoming list or tuple spreads into successive numeric keys. If a later comma

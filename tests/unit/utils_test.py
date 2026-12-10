@@ -1,4 +1,5 @@
 import copy
+import pickle
 import re
 import sys
 import typing as t
@@ -1515,6 +1516,42 @@ class TestOverflowProvenanceAndShift:
             "9007199254740994": "y",
         }
 
+    @pytest.mark.parametrize("generated_first", [True, False])
+    def test_explicit_key_pins_overflow_collision_in_either_order(self, generated_first: bool) -> None:
+        index = MAX_SAFE_ARRAY_INDEX + 1
+        key = str(index)
+        generated = OverflowDict({key: "generated"}, max_index=index, generated_indices={index})
+        explicit = {key: "explicit"}
+        target, source = (generated, explicit) if generated_first else (explicit, generated)
+        expected = [target[key], source[key]]
+        merged = Utils.merge(target, source)
+
+        assert isinstance(merged, OverflowDict)
+        assert merged.generated_indices is None
+        assert Utils.merge("prefix", merged) == {"0": "prefix", key: expected}  # type: ignore[arg-type]
+
+    @pytest.mark.parametrize("other_is_generated", [True, False])
+    @pytest.mark.parametrize("generated_first", [True, False])
+    def test_implicit_overflow_collisions_leave_key_shiftable(
+        self, other_is_generated: bool, generated_first: bool
+    ) -> None:
+        index = MAX_SAFE_ARRAY_INDEX + 1
+        key = str(index)
+        generated = OverflowDict({key: "generated"}, max_index=index, generated_indices={index})
+        other = (
+            OverflowDict({key: "also generated"}, max_index=index, generated_indices={index})
+            if other_is_generated
+            else {key: Undefined()}
+        )
+        target, source = (generated, other) if generated_first else (other, generated)
+        merged = Utils.merge(target, source)
+
+        assert isinstance(merged, OverflowDict)
+        shifted = Utils.merge("prefix", merged)  # type: ignore[arg-type]
+        assert isinstance(shifted, OverflowDict)
+        assert shifted == {"0": "prefix", str(index + 1): merged[key]}
+        assert shifted.generated_indices == {index + 1}
+
     def test_seeded_compact_reinsert_shift_provenance_invalidation(self) -> None:
         ov = OverflowDict(
             {"9007199254740991": "x", "9007199254740992": Undefined()},
@@ -1638,6 +1675,55 @@ class TestOverflowProvenanceAndShift:
         cd_deep = copy.deepcopy(cd)
         assert isinstance(cd_copy, ConflictDict) and cd_copy.max_index == 7
         assert isinstance(cd_deep, ConflictDict) and cd_deep.max_index == 7
+
+    @pytest.mark.parametrize("marker", [OverflowDict, ConflictDict])
+    def test_dict_marker_tracks_in_place_union_and_setdefault(
+        self, marker: t.Type[t.Union[OverflowDict, ConflictDict]]
+    ) -> None:
+        mapping = marker({"21": "x"})
+        alias = mapping
+        assert mapping.setdefault("30", "y") == "y"
+        assert mapping.max_index == 30
+        assert mapping.setdefault("30", "ignored") == "y"
+        assert mapping.setdefault("31", Undefined()) == Undefined()
+        assert mapping.max_index == 30
+        mapping |= {"35": "z", "no-index": "plain"}
+        assert mapping is alias
+        assert mapping.max_index == 35
+        assert mapping["no-index"] == "plain"
+
+    @pytest.mark.parametrize("protocol", range(pickle.HIGHEST_PROTOCOL + 1))
+    def test_dict_markers_preserve_pickle_state(self, protocol: int) -> None:
+        index = MAX_SAFE_ARRAY_INDEX + 1
+        overflow = OverflowDict({"21": "x", str(index): "generated"}, max_index=index + 1, generated_indices={index})
+        restored = pickle.loads(pickle.dumps(overflow, protocol=protocol))
+        assert type(restored) is OverflowDict
+        assert restored == overflow
+        assert restored.max_index == index + 1
+        assert restored.generated_indices == {index}
+        appended = Utils.combine(restored, "tail")
+        assert isinstance(appended, OverflowDict)
+        assert appended[str(index + 2)] == "tail"
+
+        conflict = ConflictDict({"21": "x"}, max_index=30)
+        restored = pickle.loads(pickle.dumps(conflict, protocol=protocol))
+        assert type(restored) is ConflictDict
+        assert restored == conflict
+        assert restored.max_index == 30
+
+    @pytest.mark.parametrize("marker", [OverflowDict, ConflictDict])
+    def test_dict_marker_loads_older_pickle_without_metadata(
+        self, marker: t.Type[t.Union[OverflowDict, ConflictDict]]
+    ) -> None:
+        original = dict.__new__(marker)
+        dict.update(original, {"21": "x", "plain": "key", "25": Undefined()})
+        restored = pickle.loads(pickle.dumps(original, protocol=0))
+
+        assert type(restored) is marker
+        assert restored == original
+        assert restored.max_index == 21
+        if isinstance(restored, OverflowDict):
+            assert restored.generated_indices is None
 
     def test_merge_skips_falsy_primitive_sources_while_preserving_empty_containers(self) -> None:
         for falsy in (None, Undefined(), "", False, 0, 0.0, float("nan")):

@@ -77,11 +77,78 @@ def parse_bounded_decimal_index(key: t.Any, max_digits: int) -> t.Optional[int]:
     return int(key, 10)
 
 
-class OverflowDict(_DictBase):
-    """A mutable marker for list overflows when ``list_limit`` is exceeded."""
+_IndexedDictT = t.TypeVar("_IndexedDictT", bound="_IndexedDict")
 
-    _max_index: int
-    _generated_indices: t.Optional[t.Set[int]]
+
+class _IndexedDict(_DictBase):
+    """Track the highest canonical index across ordinary dictionary writes."""
+
+    # Pickle can populate the dictionary before it restores instance attributes.
+    _max_index: t.Optional[int] = None
+
+    def __init__(self, *args: t.Any, max_index: t.Optional[int] = None, **kwargs: t.Any) -> None:
+        """Initialize the cursor from the entries unless supplied by the caller."""
+        super().__init__(*args, **kwargs)
+        self._max_index = self._find_max_index() if max_index is None else max_index
+
+    def _find_max_index(self) -> int:
+        highest = -1
+        for key, value in self.items():
+            if not isinstance(value, Undefined):
+                index = parse_canonical_index(key)
+                if index is not None and index > highest:
+                    highest = index
+        return highest
+
+    @property
+    def max_index(self) -> int:
+        """Return the highest tracked numeric index."""
+        if self._max_index is None:
+            self._max_index = self._find_max_index()
+        return self._max_index
+
+    @max_index.setter
+    def max_index(self, value: int) -> None:
+        self._max_index = value
+
+    def _track_index(self, key: t.Any, value: t.Any) -> None:
+        if not isinstance(value, Undefined):
+            index = parse_canonical_index(key)
+            if index is not None and index > self.max_index:
+                self._max_index = index
+
+    def __setitem__(self, key: t.Any, value: t.Any) -> None:
+        """Set an entry and track its index."""
+        super().__setitem__(key, value)
+        self._track_index(key, value)
+
+    def setdefault(self, key: t.Any, default: t.Any = None, /) -> t.Any:
+        """Set a missing entry and track its index."""
+        value = super().setdefault(key, default)
+        self._track_index(key, value)
+        return value
+
+    def update(self, *args: t.Any, **kwargs: t.Any) -> None:
+        """Update the entries and track their indices."""
+        pending: t.Dict[t.Any, t.Any] = {}
+        pending.update(*args, **kwargs)
+        super().update(pending)
+        for key, value in pending.items():
+            self._track_index(key, value)
+
+    # Like dict.update(), |= accepts mappings and iterables of pairs. Mypy cannot
+    # compare this signature with the inherited overloads of dict.__or__.
+    def __ior__(self: _IndexedDictT, other: t.Any, /) -> _IndexedDictT:  # type: ignore[misc]
+        """Update the entries in place and return this mapping."""
+        self.update(other)
+        return self
+
+
+class OverflowDict(_IndexedDict):
+    """A mutable marker for list overflows when the configured limit is exceeded."""
+
+    # Older pickles have no generated-index metadata.
+    _generated_indices: t.Optional[t.Set[int]] = None
 
     def __init__(
         self,
@@ -90,29 +157,9 @@ class OverflowDict(_DictBase):
         generated_indices: t.Optional[t.Set[int]] = None,
         **kwargs: t.Any,
     ) -> None:
-        """Create an ``OverflowDict`` tracking ``_max_index`` and lazy generated-index provenance."""
-        super().__init__(*args, **kwargs)
-        if max_index is not None:
-            self._max_index = max_index
-        else:
-            computed_max: int = -1
-            for key, value in self.items():
-                if not isinstance(value, Undefined):
-                    idx: t.Optional[int] = parse_canonical_index(key)
-                    if idx is not None and idx > computed_max:
-                        computed_max = idx
-            self._max_index = computed_max
+        """Create a mapping with a numeric cursor and optional generated indices."""
+        super().__init__(*args, max_index=max_index, **kwargs)
         self._generated_indices = set(generated_indices) if generated_indices else None
-
-    @property
-    def max_index(self) -> int:
-        """Return the highest tracked overflow numeric index."""
-        return self._max_index
-
-    @max_index.setter
-    def max_index(self, value: int) -> None:
-        """Update the highest tracked overflow numeric index."""
-        self._max_index = value
 
     @property
     def generated_indices(self) -> t.Optional[t.Set[int]]:
@@ -136,11 +183,11 @@ class OverflowDict(_DictBase):
         else:
             self._generated_indices.update(present)
 
-    def _prune_generated_key(self, key: t.Any) -> None:
-        """Remove ``key`` from ``_generated_indices`` if tracked, using bounded decimal parsing."""
+    def mark_explicit(self, key: t.Any) -> None:
+        """Stop treating ``key`` as a generated slot."""
         if not self._generated_indices:
             return
-        max_digits: int = len(str(self._max_index)) if self._max_index >= 0 else 1
+        max_digits: int = len(str(max(self.max_index, 0)))
         idx: t.Optional[int] = parse_bounded_decimal_index(key, max_digits)
         if idx is not None:
             self._generated_indices.discard(idx)
@@ -158,7 +205,7 @@ class OverflowDict(_DictBase):
         """Return the generated index for ``key`` if present in provenance, else ``None``."""
         if not self._generated_indices:
             return None
-        max_digits: int = len(str(self._max_index)) if self._max_index >= 0 else 1
+        max_digits: int = len(str(max(self.max_index, 0)))
         idx: t.Optional[int] = parse_bounded_decimal_index(key, max_digits)
         if idx is not None and idx in self._generated_indices:
             return idx
@@ -171,18 +218,10 @@ class OverflowDict(_DictBase):
         live: t.Set[int] = {idx for idx in self._generated_indices if str(idx) in self}
         return live if live else None
 
-    def __setitem__(self, key: t.Any, value: t.Any) -> None:
-        """Set item and advance ``_max_index`` when a canonical numeric key is stored."""
-        super().__setitem__(key, value)
-        if not isinstance(value, Undefined):
-            idx: t.Optional[int] = parse_canonical_index(key)
-            if idx is not None and idx > self._max_index:
-                self._max_index = idx
-
     def __delitem__(self, key: t.Any) -> None:
         """Delete item and prune any matching generated-index provenance."""
         super().__delitem__(key)
-        self._prune_generated_key(key)
+        self.mark_explicit(key)
 
     def pop(self, key: t.Any, default: t.Any = _POP_MISSING) -> t.Any:
         """Pop item and prune any matching generated-index provenance."""
@@ -192,13 +231,13 @@ class OverflowDict(_DictBase):
         else:
             result = super().pop(key, default)
         if existed:
-            self._prune_generated_key(key)
+            self.mark_explicit(key)
         return result
 
     def popitem(self) -> t.Tuple[t.Any, t.Any]:
         """Pop the last item and prune any matching generated-index provenance."""
         key, value = super().popitem()
-        self._prune_generated_key(key)
+        self.mark_explicit(key)
         return key, value
 
     def clear(self) -> None:
@@ -207,22 +246,11 @@ class OverflowDict(_DictBase):
         self._max_index = -1
         self._generated_indices = None
 
-    def update(self, *args: t.Any, **kwargs: t.Any) -> None:
-        """Update mapping and advance ``_max_index`` for canonical numeric keys."""
-        temp: t.Dict[t.Any, t.Any] = {}
-        temp.update(*args, **kwargs)
-        super().update(temp)
-        for key, value in temp.items():
-            if not isinstance(value, Undefined):
-                idx: t.Optional[int] = parse_canonical_index(key)
-                if idx is not None and idx > self._max_index:
-                    self._max_index = idx
-
     def copy(self) -> "OverflowDict":
         """Return an ``OverflowDict`` copy preserving overflow metadata."""
         return self.__class__(
             super().copy(),
-            max_index=self._max_index,
+            max_index=self.max_index,
             generated_indices=self.live_generated_indices(),
         )
 
@@ -232,7 +260,7 @@ class OverflowDict(_DictBase):
 
     def __deepcopy__(self, memo: t.Dict[int, t.Any]) -> "OverflowDict":
         """Return an ``OverflowDict`` deepcopy preserving overflow metadata."""
-        copied: OverflowDict = self.__class__(max_index=self._max_index)
+        copied: OverflowDict = self.__class__(max_index=self.max_index)
         memo[id(self)] = copied
         for key, value in self.items():
             dict.__setitem__(copied, copy.deepcopy(key, memo), copy.deepcopy(value, memo))
@@ -258,57 +286,12 @@ class ConflictList(_ListBase):
         return self.copy()
 
 
-class ConflictDict(_DictBase):
-    """Internal dict marker for ``strict_merge`` conflicts carrying ``_max_index``."""
-
-    _max_index: int
-
-    def __init__(self, *args: t.Any, max_index: t.Optional[int] = None, **kwargs: t.Any) -> None:
-        """Create a ``ConflictDict`` tracking the highest conflict numeric index."""
-        super().__init__(*args, **kwargs)
-        if max_index is not None:
-            self._max_index = max_index
-        else:
-            computed_max: int = -1
-            for key, value in self.items():
-                if not isinstance(value, Undefined):
-                    idx: t.Optional[int] = parse_canonical_index(key)
-                    if idx is not None and idx > computed_max:
-                        computed_max = idx
-            self._max_index = computed_max
-
-    @property
-    def max_index(self) -> int:
-        """Return the highest tracked conflict numeric index."""
-        return self._max_index
-
-    @max_index.setter
-    def max_index(self, value: int) -> None:
-        """Update the highest tracked conflict numeric index."""
-        self._max_index = value
-
-    def __setitem__(self, key: t.Any, value: t.Any) -> None:
-        """Set item and advance ``_max_index`` for canonical numeric keys."""
-        super().__setitem__(key, value)
-        if not isinstance(value, Undefined):
-            idx: t.Optional[int] = parse_canonical_index(key)
-            if idx is not None and idx > self._max_index:
-                self._max_index = idx
-
-    def update(self, *args: t.Any, **kwargs: t.Any) -> None:
-        """Update mapping and advance ``_max_index`` for canonical numeric keys."""
-        temp: t.Dict[t.Any, t.Any] = {}
-        temp.update(*args, **kwargs)
-        super().update(temp)
-        for key, value in temp.items():
-            if not isinstance(value, Undefined):
-                idx: t.Optional[int] = parse_canonical_index(key)
-                if idx is not None and idx > self._max_index:
-                    self._max_index = idx
+class ConflictDict(_IndexedDict):
+    """Internal dict marker for strict-merge conflicts with a numeric cursor."""
 
     def copy(self) -> "ConflictDict":
         """Return a ``ConflictDict`` copy preserving ``_max_index``."""
-        return ConflictDict(super().copy(), max_index=self._max_index)
+        return ConflictDict(super().copy(), max_index=self.max_index)
 
     def __copy__(self) -> "ConflictDict":
         """Return a ``ConflictDict`` copy preserving ``_max_index``."""
@@ -316,7 +299,7 @@ class ConflictDict(_DictBase):
 
     def __deepcopy__(self, memo: t.Dict[int, t.Any]) -> "ConflictDict":
         """Return a ``ConflictDict`` deepcopy preserving ``_max_index``."""
-        copied: ConflictDict = ConflictDict(max_index=self._max_index)
+        copied: ConflictDict = ConflictDict(max_index=self.max_index)
         memo[id(self)] = copied
         for key, value in self.items():
             dict.__setitem__(copied, copy.deepcopy(key, memo), copy.deepcopy(value, memo))
