@@ -13,7 +13,7 @@
 
 ### Upgrade Notes (`1.6.x` → `1.7.0`)
 
-- **Backward-compatible `1.x` minor release:** All documented `1.x` public APIs and typing guarantees remain intact.
+- **Decoded container types and identity.** `decode()` now copies containers from mapping inputs and custom decoder values. The copy normalizes nested mapping types and list subclasses to plain `dict` and `list`, except for the library's overflow and conflict markers. Shared references and cycles are preserved within the copy.
 - **Stricter limit enforcement in legacy `strict_merge=False` mode:** When merging a non-string scalar source (other than merge no-ops) into an ordinary mapping under `strict_merge=False` and `list_limit <= 1`, `1.7.0` now enforces `list_limit` (raising `ValueError` when `raise_on_limit_exceeded=True`, or degrading to `OverflowDict` in soft mode) instead of bypassing the limit.
 
 ## 1.6.3

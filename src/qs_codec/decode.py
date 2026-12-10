@@ -161,7 +161,9 @@ def decode(
     - Empty/falsey ``value`` returns an empty dict.
     - ``parse_lists`` is honored directly throughout decoding. ``list_limit`` is enforced while constructing and
       merging lists without changing the configured list-parsing mode.
-    - Containers returned by a custom decoder are copied before merging nested keys or compacting the result.
+    - Containers in mapping inputs and custom decoder values are copied before merging or compacting.
+      The copy converts nested mappings and list subclasses to plain ``dict`` and ``list``, preserving the
+      library's overflow and conflict markers and any shared references and cycles within the copy.
     """
     obj: t.Dict[str, t.Any] = {}
 
