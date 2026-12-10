@@ -769,10 +769,10 @@ class Utils:
         non-empty combined result will be converted to :class:`OverflowDict`.
         When :attr:`DecodeOptions.raise_on_limit_exceeded` is ``True``, an
         over-limit result raises ``ValueError`` instead of being converted.
+        For an existing overflow mapping, each new index is checked against
+        the current limit before appending.
         """
         if Utils.is_overflow(a):
-            if options is not None and options.raise_on_limit_exceeded:
-                raise ValueError(_list_limit_exceeded_message(options.list_limit))
             # Copy on write; append top-level values after the highest tracked overflow index, skipping occupied slots.
             orig_a: OverflowDict = t.cast(OverflowDict, a)
             a_copy: OverflowDict = orig_a.__class__(
@@ -784,6 +784,8 @@ class Utils:
             for value in b if isinstance(b, (list, tuple)) else (b,):
                 if not isinstance(value, Undefined):
                     next_idx, next_str = _next_free_index(a_copy, a_copy.max_index)
+                    if options is not None and options.raise_on_limit_exceeded and next_idx >= options.list_limit:
+                        raise ValueError(_list_limit_exceeded_message(options.list_limit))
                     dict.__setitem__(a_copy, next_str, _copy_overflow_append_value(value))
                     a_copy.max_index = next_idx
                     if next_idx > MAX_SAFE_ARRAY_INDEX:

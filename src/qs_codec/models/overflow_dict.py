@@ -136,11 +136,23 @@ class _IndexedDict(_DictBase):
         for key, value in pending.items():
             self._track_index(key, value)
 
+    def clear(self) -> None:
+        """Clear all entries and reset the numeric cursor."""
+        super().clear()
+        self._max_index = -1
+
     # Like dict.update(), |= accepts mappings and iterables of pairs. Mypy cannot
     # compare this signature with the inherited overloads of dict.__or__.
     def __ior__(self: _IndexedDictT, other: t.Any, /) -> _IndexedDictT:  # type: ignore[misc]
         """Update the entries in place and return this mapping."""
-        self.update(other)
+        try:
+            keys = other.keys
+        except AttributeError:
+            for key, value in other:
+                self[key] = value
+        else:
+            for key in keys():
+                self[key] = other[key]
         return self
 
 
@@ -243,7 +255,6 @@ class OverflowDict(_IndexedDict):
     def clear(self) -> None:
         """Clear all items and reset overflow provenance."""
         super().clear()
-        self._max_index = -1
         self._generated_indices = None
 
     def copy(self) -> "OverflowDict":
