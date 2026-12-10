@@ -1784,6 +1784,30 @@ class TestListLimit:
         with pytest.raises(ValueError):
             decode({"a": "1,2,3,4"}, DecodeOptions(comma=True, list_limit=3, raise_on_limit_exceeded=True))
 
+    def test_strict_list_limit_does_not_recursively_check_mapping_values(self) -> None:
+        source = {"a": [["x", "y"]]}
+        options = DecodeOptions(comma=True, list_limit=1, raise_on_limit_exceeded=True)
+
+        assert decode(source, options) == {"a": [["x", "y"]]}
+        with pytest.raises(ValueError):
+            decode("a[]=x,y", options)
+
+    def test_overflow_append_after_dictionary_writes(self) -> None:
+        overflow = decode("a[21]=x")["a"]
+        assert isinstance(overflow, OverflowDict)
+        assert overflow.setdefault("30", "y") == "y"
+        assert decode({"a": overflow, "[a]": "z"}) == {"a": {"21": "x", "30": "y", "31": "z"}}
+
+        overflow |= [("40", "w")]
+        assert decode({"a": overflow, "[a]": "z"}) == {"a": {"21": "x", "30": "y", "40": "w", "41": "z"}}
+
+    def test_explicit_overflow_collision_survives_a_later_shift(self) -> None:
+        overflow = decode("a[9007199254740991]=x&a=y&a[9007199254740992]=kept")["a"]
+        assert isinstance(overflow, OverflowDict)
+        assert decode({"a": "prefix", "[a]": overflow}) == {
+            "a": {"0": "prefix", "9007199254740992": ["y", "kept"], "9007199254740993": "x"}
+        }
+
     def test_comma_list_negative_limit_converts_to_overflow_dict(self) -> None:
         result = decode("a=1,2", DecodeOptions(comma=True, list_limit=-1))
 
