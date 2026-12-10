@@ -6,6 +6,7 @@ from types import MappingProxyType
 
 import pytest
 
+from qs_codec.constants.decode_constants import MAX_SAFE_ARRAY_INDEX
 from qs_codec.enums.charset import Charset
 from qs_codec.enums.format import Format
 from qs_codec.models.decode_options import DecodeOptions
@@ -1390,6 +1391,58 @@ class TestDecodeUtilsHelpers:
 
 
 class TestOverflowProvenanceAndShift:
+    def test_combine_reads_generated_slots_in_index_order(self) -> None:
+        generated = MAX_SAFE_ARRAY_INDEX + 1
+        source = OverflowDict(
+            {str(generated + 1): "explicit", str(generated): "generated", "2": "canonical"},
+            max_index=generated,
+            generated_indices={generated},
+        )
+        assert Utils.combine("prefix", source) == ["prefix", "canonical", "generated"]
+
+    def test_overflow_merge_unions_generated_slots_and_advances_the_cursor(self) -> None:
+        first = MAX_SAFE_ARRAY_INDEX + 1
+        second = first + 2
+        target = OverflowDict({str(first): "left"}, max_index=first, generated_indices={first})
+        source = OverflowDict(
+            {str(second): "right", "2": "canonical"},
+            max_index=second,
+            generated_indices={second},
+        )
+        merged = Utils.merge(target, source)
+        assert isinstance(merged, OverflowDict)
+        assert merged == {str(first): "left", str(second): "right", "2": "canonical"}
+        assert merged.generated_indices == {first, second}
+        assert merged.max_index == second
+        appended = Utils.combine(merged, "tail")
+        assert isinstance(appended, OverflowDict)
+        assert appended[str(second + 1)] == "tail"
+        assert appended.generated_indices == {first, second, second + 1}
+
+    def test_copying_provenance_skips_absent_keys(self) -> None:
+        generated = MAX_SAFE_ARRAY_INDEX + 1
+        source = OverflowDict({str(generated): "source"}, max_index=generated, generated_indices={generated})
+        target = OverflowDict({"explicit": "keep"})
+        target.merge_generated_from(source)
+        assert target.generated_indices is None
+        assert target.pop("explicit") == "keep"
+        assert target == {}
+
+    def test_shift_drops_holes_without_reserving_their_keys(self) -> None:
+        generated = MAX_SAFE_ARRAY_INDEX + 1
+        hole = str(generated + 1)
+        source = OverflowDict(
+            {hole: Undefined(), str(generated): "generated", "0": "canonical", "named": "explicit"},
+            max_index=generated + 1,
+            generated_indices={generated},
+        )
+        result = Utils.merge("prefix", source)  # type: ignore[arg-type]
+        assert isinstance(result, OverflowDict)
+        assert list(result.items()) == [("0", "prefix"), (hole, "generated"), ("1", "canonical"), ("named", "explicit")]
+        assert result.generated_indices == {generated + 1}
+        assert result.max_index == generated + 2
+        assert isinstance(source[hole], Undefined)
+
     def test_parse_canonical_and_bounded_index_helpers(self) -> None:
         assert parse_canonical_index("0") == 0
         assert parse_canonical_index("42") == 42

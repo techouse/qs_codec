@@ -140,16 +140,16 @@ def _enforce_list_target_limit(values: t.List[t.Any], options: DecodeOptions) ->
     )
 
 
-def _shift_overflow_source(target: t.Any, source_of: OverflowDict) -> OverflowDict:
-    """Shift an ``OverflowDict`` source after a scalar target, preserving explicit non-index keys."""
-    shift: int = 0 if isinstance(target, Undefined) else 1
-    source_items: t.List[t.Tuple[t.Any, t.Any]] = list(source_of.items())
+def _partition_overflow_shift_keys(
+    source_of: OverflowDict,
+    source_items: t.Sequence[t.Tuple[t.Any, t.Any]],
+    shift: int,
+) -> t.Tuple[t.List[t.Tuple[int, int]], t.Set[str]]:
+    """Order numeric slots for shifting and collect string keys reserved in the result."""
     shiftable_entries: t.List[t.Tuple[int, int]] = []
     explicit_string_keys: t.Set[str] = {"0"} if shift == 1 else set()
 
-    for entry_pos, (key, val) in enumerate(source_items):
-        if isinstance(val, Undefined):
-            continue
+    for entry_pos, (key, _) in enumerate(source_items):
         old_idx: t.Optional[int] = parse_canonical_index(key)
         if old_idx is None:
             old_idx = source_of.generated_index_for_key(key)
@@ -159,18 +159,23 @@ def _shift_overflow_source(target: t.Any, source_of: OverflowDict) -> OverflowDi
             explicit_string_keys.add(key)
 
     shiftable_entries.sort()
+    return shiftable_entries, explicit_string_keys
+
+
+def _shift_overflow_source(target: t.Any, source_of: OverflowDict) -> OverflowDict:
+    """Shift an ``OverflowDict`` source after a scalar target, preserving explicit non-index keys."""
+    shift: int = 0 if isinstance(target, Undefined) else 1
+    source_items: t.List[t.Tuple[t.Any, t.Any]] = [
+        (key, val) for key, val in source_of.items() if not isinstance(val, Undefined)
+    ]
+    shiftable_entries, explicit_string_keys = _partition_overflow_shift_keys(source_of, source_items, shift)
     dest_key_by_entry_pos: t.Dict[int, str] = {}
     result_generated: t.Optional[t.Set[int]] = None
-    result_max: int = source_of.max_index + shift if source_of.max_index >= 0 else (0 if shift == 1 else -1)
-    last_assigned_dest: t.Optional[int] = None
+    result_max: int = max(source_of.max_index, -1) + shift
+    last_assigned_dest: int = -1
 
     for old_idx, entry_pos in shiftable_entries:
-        base: int = old_idx + shift
-        if last_assigned_dest is not None:
-            min_next: int = last_assigned_dest + 1
-            dest: int = base if base >= min_next else min_next
-        else:
-            dest = base
+        dest: int = max(old_idx + shift, last_assigned_dest + 1)
         dest_str: str = str(dest)
         while dest_str in explicit_string_keys:
             dest += 1
@@ -181,15 +186,12 @@ def _shift_overflow_source(target: t.Any, source_of: OverflowDict) -> OverflowDi
             if result_generated is None:
                 result_generated = set()
             result_generated.add(dest)
-        if dest > result_max:
-            result_max = dest
+        result_max = max(result_max, dest)
 
     result_of: OverflowDict = OverflowDict(max_index=result_max)
     if shift == 1:
         dict.__setitem__(result_of, "0", target)
     for entry_pos, (key, val) in enumerate(source_items):
-        if isinstance(val, Undefined):
-            continue
         dest_key: t.Any = dest_key_by_entry_pos.get(entry_pos, key)
         dict.__setitem__(result_of, dest_key, val)
     if result_generated:
@@ -373,8 +375,7 @@ class Utils:
                                     )
                                     if not isinstance(current_source, Undefined):
                                         dict.__setitem__(ov, str(next_idx), current_source)
-                                        if next_idx > MAX_SAFE_ARRAY_INDEX:
-                                            ov.mark_generated(next_idx)
+                                        ov.mark_generated(next_idx)
                                     _pop_merge_frame(stack, _active_pairs)
                                     last_result = ov
                                     continue

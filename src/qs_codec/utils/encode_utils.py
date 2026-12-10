@@ -144,11 +144,11 @@ class EncodeUtils:
         return str(value)
 
     @classmethod
-    def _safe_chars_for_format(cls, format: t.Optional[Format]) -> t.Tuple[bool, ...]:
-        """Return the ASCII safe-character lookup table for ``format``."""
-        if format == Format.RFC1738:
+    def _safe_chars_for_format(cls, encoding_format: t.Optional[Format]) -> t.Tuple[bool, ...]:
+        """Return the ASCII safe-character lookup table for the encoding format."""
+        if encoding_format == Format.RFC1738:
             return cls.RFC1738_SAFE_CHARS_ASCII
-        if format == Format.WHATWG:
+        if encoding_format == Format.WHATWG:
             return cls.WHATWG_SAFE_CHARS_ASCII
         return cls.SAFE_CHARS_ASCII
 
