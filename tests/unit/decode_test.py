@@ -18,6 +18,7 @@ from qs_codec.decode import (
 )
 from qs_codec.enums.decode_kind import DecodeKind
 from qs_codec.models.overflow_dict import CommaOverflowDict, ConflictDict, ConflictList, OverflowDict
+from qs_codec.models.undefined import UNDEFINED
 from qs_codec.utils.decode_utils import DecodeUtils
 from qs_codec.utils.utils import Utils
 
@@ -1801,6 +1802,26 @@ class TestListLimit:
         overflow |= [("40", "w")]
         assert decode({"a": overflow, "[a]": "z"}) == {"a": {"21": "x", "30": "y", "40": "w", "41": "z"}}
 
+    def test_reused_overflow_append_checks_current_strict_limit(self) -> None:
+        overflow = decode("a[21]=x")["a"]
+        source = {"a": overflow, "[a]": "y"}
+
+        result = decode(source, DecodeOptions(list_limit=23, raise_on_limit_exceeded=True))
+        assert isinstance(result["a"], OverflowDict)
+        assert result["a"] == {"21": "x", "22": "y"}
+        with pytest.raises(ValueError, match="List limit exceeded"):
+            decode(source, DecodeOptions(list_limit=22, raise_on_limit_exceeded=True))
+        assert overflow == {"21": "x"}
+
+    def test_cleared_conflict_dict_restarts_at_zero(self) -> None:
+        conflict = decode("a[z]=o&a=p&a[y]=q")["a"]
+        assert isinstance(conflict, ConflictDict)
+        conflict.clear()
+
+        result = decode({"a": conflict, "[a]": "r"}, DecodeOptions(list_limit=1, raise_on_limit_exceeded=True))
+        assert result == {"a": {"0": "r"}}
+        assert conflict == {} and conflict.max_index == -1
+
     def test_explicit_overflow_collision_survives_a_later_shift(self) -> None:
         overflow = decode("a[9007199254740991]=x&a=y&a[9007199254740992]=kept")["a"]
         assert isinstance(overflow, OverflowDict)
@@ -2853,16 +2874,7 @@ class TestDecisionD6CyclicMergeGuard:
         ],
     )
     def test_merge_preserves_recursive_list_from_custom_decoder(self, query: str, root: str) -> None:
-        iterations = 0
-
-        class RecursiveList(list):
-            def __iter__(self) -> t.Iterator[t.Any]:
-                nonlocal iterations
-                iterations += 1
-                assert iterations < 32, "merge repeatedly traversed the same list"
-                return super().__iter__()
-
-        recursive = RecursiveList()
+        recursive: t.List[t.Any] = []
         recursive.append(recursive)
 
         def decoder(token: t.Optional[str], *, kind: DecodeKind) -> t.Any:
@@ -2870,8 +2882,40 @@ class TestDecisionD6CyclicMergeGuard:
 
         result = decode(query, DecodeOptions(decoder=decoder))
 
-        assert result[root][0] is recursive
+        copied = result[root][0]
+        assert copied is not recursive
+        assert copied[0] is copied
         assert recursive[0] is recursive
+
+    def test_custom_decoder_lists_are_detached_before_merge(self) -> None:
+        left, right = ["L"], ["R"]
+        values = {"left": left, "right": right}
+
+        def decoder(token: str, *, kind: DecodeKind) -> t.Any:
+            return token if kind == DecodeKind.KEY else values[token]
+
+        options = DecodeOptions(decoder=decoder)
+        query = "items[0]=left&[items][0]=right&mirror=left"
+        first = decode(query, options)
+        second = decode(query, options)
+
+        assert first == second == {"items": [["L", "R"]], "mirror": ["L", "R"]}
+        assert first["items"][0] is first["mirror"]
+        assert second["mirror"] is not first["mirror"]
+        assert left == ["L"] and right == ["R"]
+
+    def test_flat_custom_decoder_result_is_detached_before_compaction(self) -> None:
+        retained: t.List[t.Any] = [UNDEFINED]
+        retained.append(retained)
+
+        def decoder(token: str, *, kind: DecodeKind) -> t.Any:
+            return token if kind == DecodeKind.KEY else retained
+
+        result = decode("a=value&b=value", DecodeOptions(decoder=decoder))
+
+        assert result["a"] is result["b"]
+        assert len(result["a"]) == 1 and result["a"][0] is result["a"]
+        assert retained[0] is UNDEFINED and retained[1] is retained
 
     def test_meeting_dict_cycles_terminate_and_do_not_mutate_callers(self) -> None:
         c1: t.Dict[str, t.Any] = {"x": "1"}

@@ -1692,6 +1692,24 @@ class TestOverflowProvenanceAndShift:
         assert mapping.max_index == 35
         assert mapping["no-index"] == "plain"
 
+    @pytest.mark.parametrize("marker", [OverflowDict, ConflictDict])
+    def test_dict_marker_in_place_union_exposes_writes_to_the_iterable(
+        self, marker: t.Type[t.Union[OverflowDict, ConflictDict]]
+    ) -> None:
+        mapping = marker()
+        alias = mapping
+
+        def pairs() -> t.Iterator[t.Tuple[str, str]]:
+            yield "30", "first"
+            assert alias.max_index == 30
+            yield "31", alias["30"]
+
+        mapping |= pairs()
+
+        assert mapping is alias
+        assert mapping == {"30": "first", "31": "first"}
+        assert mapping.max_index == 31
+
     @pytest.mark.parametrize("protocol", range(pickle.HIGHEST_PROTOCOL + 1))
     def test_dict_markers_preserve_pickle_state(self, protocol: int) -> None:
         index = MAX_SAFE_ARRAY_INDEX + 1

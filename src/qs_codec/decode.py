@@ -161,6 +161,7 @@ def decode(
     - Empty/falsey ``value`` returns an empty dict.
     - ``parse_lists`` is honored directly throughout decoding. ``list_limit`` is enforced while constructing and
       merging lists without changing the configured list-parsing mode.
+    - Containers returned by a custom decoder are copied before merging nested keys or compacting the result.
     """
     obj: t.Dict[str, t.Any] = {}
 
@@ -589,6 +590,11 @@ def _parse_query_string_values(value: str, options: DecodeOptions) -> t.Dict[str
         elif not existing or part_duplicates == Duplicates.LAST:
             obj[key] = val
 
+    # Copy all callback containers together to preserve aliases and cycles across tokens.
+    if decoder_fn is not DecodeUtils.decode and any(
+        isinstance(value, (Mapping, list, tuple)) for value in obj.values()
+    ):
+        return _copy_input(obj)
     return obj
 
 
