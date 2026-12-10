@@ -589,7 +589,8 @@ def _parse_query_string_values(value: str, options: DecodeOptions) -> t.Dict[str
 
         # Combine/overwrite according to the configured duplicates policy.
         if existing and part_duplicates == Duplicates.COMBINE:
-            obj[key] = Utils.combine(obj[key], val, options)
+            # The callback container graph is copied together after parsing.
+            obj[key] = Utils.combine(obj[key], val, options, _copy_appended_values=False)
         elif not existing or part_duplicates == Duplicates.LAST:
             obj[key] = val
 

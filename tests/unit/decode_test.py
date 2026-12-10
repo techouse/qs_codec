@@ -6,6 +6,7 @@ from contextlib import nullcontext as does_not_raise
 from datetime import datetime
 from importlib import import_module
 from sys import getsizeof
+from types import MappingProxyType
 
 import pytest
 
@@ -2928,6 +2929,29 @@ class TestDecisionD6CyclicMergeGuard:
         assert first["items"][0] is first["mirror"]
         assert second["mirror"] is not first["mirror"]
         assert left == ["L"] and right == ["R"]
+
+    @pytest.mark.parametrize("strict", [False, True])
+    def test_custom_decoder_appends_read_only_mapping_to_overflow(self, strict: bool) -> None:
+        backing: t.Dict[str, t.Any] = {"key": "value"}
+        read_only = MappingProxyType(backing)
+        backing["self"] = read_only
+        overflow = OverflowDict({"0": "seed"})
+        values = {"seed": overflow, "readonly": read_only}
+
+        def decoder(token: str, *, kind: DecodeKind) -> t.Any:
+            return token if kind == DecodeKind.KEY else values[token]
+
+        query = "a=seed&a=readonly&a=readonly&mirror=readonly"
+        result = decode(query, DecodeOptions(decoder=decoder, list_limit=3, raise_on_limit_exceeded=strict))
+
+        assert isinstance(result["a"], OverflowDict)
+        copied = result["a"]["1"]
+        assert type(copied) is dict and copied["key"] == "value"
+        assert copied is result["a"]["2"] is result["mirror"] is copied["self"]
+        assert overflow == {"0": "seed"} and backing["self"] is read_only
+        if strict:
+            with pytest.raises(ValueError, match="List limit exceeded"):
+                decode(query, DecodeOptions(decoder=decoder, list_limit=2, raise_on_limit_exceeded=True))
 
     def test_flat_custom_decoder_result_is_detached_before_compaction(self) -> None:
         retained: t.List[t.Any] = [UNDEFINED]
