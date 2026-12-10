@@ -233,11 +233,11 @@ class _MergeFrame:
 
 def _pop_merge_frame(
     stack: t.List[_MergeFrame],
-    active_pairs: t.Optional[t.Set[t.Tuple[int, int]]],
+    active_pairs: t.Set[t.Tuple[int, int]],
 ) -> None:
     """Pop the top merge frame and release any tracked active container pair."""
     popped: _MergeFrame = stack.pop()
-    if active_pairs is not None and popped.active_pair is not None:
+    if popped.active_pair is not None:
         active_pairs.discard(popped.active_pair)
 
 
@@ -298,6 +298,7 @@ class Utils:
             `source` is ``None``.
         """
         opts: DecodeOptions = options if options is not None else DecodeOptions()
+        active_pairs: t.Set[t.Tuple[int, int]] = _active_pairs if _active_pairs is not None else set()
         last_result: t.Any = None
 
         stack: t.List[_MergeFrame] = [_MergeFrame(target=target, source=source, options=opts)]
@@ -311,25 +312,22 @@ class Utils:
                     current_source: t.Any = frame.source
 
                     if _is_falsy_merge_source(current_source):
-                        _pop_merge_frame(stack, _active_pairs)
+                        _pop_merge_frame(stack, active_pairs)
                         last_result = current_target
                         continue
 
-                    # Post-v6.17.1 safety exception (upstream 6b64e77 / Decision D6):
-                    # structured-input-only active-pair identity guard preventing infinite loops
-                    # when two copied cyclic containers meet on the same merge path.
+                    # Track the active path so cyclic pairs terminate and shared siblings still merge.
                     if (
-                        _active_pairs is not None
-                        and frame.active_pair is None
+                        frame.active_pair is None
                         and isinstance(current_target, (ABCMapping, list, tuple))
                         and isinstance(current_source, (ABCMapping, list, tuple))
                     ):
                         pair: t.Tuple[int, int] = (id(current_target), id(current_source))
-                        if pair in _active_pairs:
+                        if pair in active_pairs:
                             stack.pop()
                             last_result = current_target
                             continue
-                        _active_pairs.add(pair)
+                        active_pairs.add(pair)
                         frame.active_pair = pair
 
                     if not isinstance(current_source, ABCMapping):
@@ -358,7 +356,7 @@ class Utils:
                                     }
                                 else:
                                     result = [el for el in target_by_index.values() if not isinstance(el, Undefined)]
-                                _pop_merge_frame(stack, _active_pairs)
+                                _pop_merge_frame(stack, active_pairs)
                                 last_result = (
                                     _enforce_list_limit(result, frame.options) if isinstance(result, list) else result
                                 )
@@ -389,7 +387,7 @@ class Utils:
                                     if not isinstance(current_source, Undefined):
                                         dict.__setitem__(ov, str(next_idx), current_source)
                                         ov.mark_generated(next_idx)
-                                    _pop_merge_frame(stack, _active_pairs)
+                                    _pop_merge_frame(stack, active_pairs)
                                     last_result = ov
                                     continue
 
@@ -397,7 +395,7 @@ class Utils:
                                 list(current_target) if isinstance(current_target, tuple) else current_target
                             )
                             mutable_target.append(current_source)
-                            _pop_merge_frame(stack, _active_pairs)
+                            _pop_merge_frame(stack, active_pairs)
                             last_result = mutable_target
                             continue
 
@@ -418,7 +416,7 @@ class Utils:
                                 continue
 
                             if Utils.is_overflow(current_target):
-                                _pop_merge_frame(stack, _active_pairs)
+                                _pop_merge_frame(stack, active_pairs)
                                 last_result = Utils.combine(current_target, current_source, frame.options)
                                 continue
 
@@ -430,13 +428,13 @@ class Utils:
                                     raise ValueError(_list_limit_exceeded_message(frame.options.list_limit))
                                 dict.__setitem__(current_target, next_conflict_str, current_source)
                                 current_target.max_index = next_conflict
-                                _pop_merge_frame(stack, _active_pairs)
+                                _pop_merge_frame(stack, active_pairs)
                                 last_result = current_target
                                 continue
 
                             if frame.options.strict_merge:
                                 conflict_pair = _limited_pair(dict(current_target), current_source, frame.options)
-                                _pop_merge_frame(stack, _active_pairs)
+                                _pop_merge_frame(stack, active_pairs)
                                 last_result = (
                                     ConflictList(conflict_pair) if isinstance(conflict_pair, list) else conflict_pair
                                 )
@@ -445,23 +443,23 @@ class Utils:
                             if isinstance(current_source, str):
                                 new_target = dict(current_target)
                                 new_target[current_source] = True
-                                _pop_merge_frame(stack, _active_pairs)
+                                _pop_merge_frame(stack, active_pairs)
                                 last_result = new_target
                                 continue
 
-                            _pop_merge_frame(stack, _active_pairs)
+                            _pop_merge_frame(stack, active_pairs)
                             last_result = _limited_pair(current_target, current_source, frame.options)
                             continue
 
                         if not isinstance(current_target, (list, tuple)) and isinstance(current_source, (list, tuple)):
-                            _pop_merge_frame(stack, _active_pairs)
+                            _pop_merge_frame(stack, active_pairs)
                             last_result = _enforce_list_limit(
                                 [current_target, *current_source],
                                 frame.options,
                             )
                             continue
 
-                        _pop_merge_frame(stack, _active_pairs)
+                        _pop_merge_frame(stack, active_pairs)
                         last_result = _limited_pair(current_target, current_source, frame.options)
                         continue
 
@@ -484,7 +482,7 @@ class Utils:
 
                         if Utils.is_overflow(current_source):
                             source_of: OverflowDict = t.cast(OverflowDict, current_source)
-                            _pop_merge_frame(stack, _active_pairs)
+                            _pop_merge_frame(stack, active_pairs)
                             last_result = _shift_overflow_source(current_target, source_of)
                             continue
 
@@ -493,7 +491,7 @@ class Utils:
                             result_list.append(current_target)
                         if not isinstance(current_source, Undefined):
                             result_list.append(current_source)
-                        _pop_merge_frame(stack, _active_pairs)
+                        _pop_merge_frame(stack, active_pairs)
                         last_result = _enforce_list_limit(result_list, frame.options)
                         continue
 
@@ -531,7 +529,7 @@ class Utils:
                             if frame.explicit_overflow_collisions is not None:
                                 for collision in frame.explicit_overflow_collisions:
                                     merge_target.mark_explicit(collision)
-                        _pop_merge_frame(stack, _active_pairs)
+                        _pop_merge_frame(stack, active_pairs)
                         last_result = merge_target
                         continue
 
@@ -568,7 +566,7 @@ class Utils:
                 if frame.phase == "list_iter":
                     if frame.list_index >= frame.list_max_len:
                         enforced = _enforce_list_target_limit(frame.list_merged, frame.options)
-                        _pop_merge_frame(stack, _active_pairs)
+                        _pop_merge_frame(stack, active_pairs)
                         if isinstance(frame.target, list) and isinstance(enforced, list):
                             frame.target[:] = enforced
                             last_result = frame.target
@@ -604,7 +602,7 @@ class Utils:
                 frame.phase = "list_iter"
         finally:
             if _active_pairs is not None:
-                _active_pairs.clear()
+                active_pairs.clear()
 
         return last_result
 
