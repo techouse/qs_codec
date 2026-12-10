@@ -4,6 +4,7 @@ import typing as t
 from collections.abc import Mapping as ABCMapping
 from contextlib import nullcontext as does_not_raise
 from datetime import datetime
+from importlib import import_module
 from sys import getsizeof
 
 import pytest
@@ -1775,6 +1776,13 @@ class TestListLimit:
 
         assert isinstance(result["a"], OverflowDict)
         assert result == {"a": {"0": "1", "1": "2", "2": "3", "3": "4"}}
+
+    def test_default_decoder_does_not_copy_parser_owned_lists(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        def unexpected_copy(_tokens: t.Mapping[str, t.Any]) -> t.NoReturn:
+            pytest.fail("the default decoder should not copy parser-owned lists")
+
+        monkeypatch.setattr(import_module("qs_codec.decode"), "_copy_input", unexpected_copy)
+        assert decode("a=1,2&a=3", DecodeOptions(comma=True)) == {"a": ["1", "2", "3"]}
 
     def test_mapping_comma_list_over_limit_remains_list_without_raise(self) -> None:
         result = decode({"a": "1,2,3,4"}, DecodeOptions(comma=True, list_limit=3))

@@ -502,7 +502,8 @@ def _parse_query_string_values(value: str, options: DecodeOptions) -> t.Dict[str
                 break
 
     # Local, non-optional decoder reference for type-checkers
-    decoder_fn: t.Callable[..., t.Optional[str]] = options.decoder or DecodeUtils.decode
+    default_decoder = DecodeUtils.decode
+    decoder_fn: t.Callable[..., t.Optional[str]] = options.decoder or default_decoder
     duplicates: Duplicates = options.duplicates
 
     # Iterate over parts and decode each key/value pair.
@@ -590,10 +591,13 @@ def _parse_query_string_values(value: str, options: DecodeOptions) -> t.Dict[str
         elif not existing or part_duplicates == Duplicates.LAST:
             obj[key] = val
 
-    # Copy all callback containers together to preserve aliases and cycles across tokens.
-    if decoder_fn is not DecodeUtils.decode and any(
+    # Classmethod lookups bind a new method object to the same underlying function.
+    decoder_function = getattr(decoder_fn, "__func__", decoder_fn)
+    default_function = getattr(default_decoder, "__func__", default_decoder)
+    if decoder_function is not default_function and any(
         isinstance(value, (Mapping, list, tuple)) for value in obj.values()
     ):
+        # Copy all callback containers together to preserve aliases and cycles across tokens.
         return _copy_input(obj)
     return obj
 
