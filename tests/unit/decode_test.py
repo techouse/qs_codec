@@ -2827,6 +2827,52 @@ class TestRuleAOverflowConflictSparseAndCopy:
 class TestDecisionD6CyclicMergeGuard:
     """Tests for the post-v6.17.1 safety exception (upstream 6b64e77 / Decision D6)."""
 
+    def test_cyclic_mapping_merges_use_the_original_tokens(self) -> None:
+        source: t.Dict[str, t.Any] = {}
+        source["root"] = source
+        source["root[added]"] = "new"
+        source["root[tail]"] = "merged"
+        source["tail"] = "original"
+
+        result = decode(source)
+
+        assert list(result) == ["root", "tail"]
+        assert result["tail"] == "original"
+        copied = result["root"]
+        assert copied is not source
+        assert copied["root"] is copied
+        assert copied["added"] == "new"
+        assert copied["tail"] == ["original", "merged"]
+        assert "added" not in source and source["tail"] == "original"
+
+    @pytest.mark.parametrize(
+        "query, root",
+        [
+            pytest.param("items[0]=left&[items][0]=right", "items", id="structured-merge"),
+            pytest.param("[]=left&[]=middle&1=right", "1", id="flat-key-merge"),
+        ],
+    )
+    def test_merge_preserves_recursive_list_from_custom_decoder(self, query: str, root: str) -> None:
+        iterations = 0
+
+        class RecursiveList(list):
+            def __iter__(self) -> t.Iterator[t.Any]:
+                nonlocal iterations
+                iterations += 1
+                assert iterations < 32, "merge repeatedly traversed the same list"
+                return super().__iter__()
+
+        recursive = RecursiveList()
+        recursive.append(recursive)
+
+        def decoder(token: t.Optional[str], *, kind: DecodeKind) -> t.Any:
+            return token if kind == DecodeKind.KEY else recursive
+
+        result = decode(query, DecodeOptions(decoder=decoder))
+
+        assert result[root][0] is recursive
+        assert recursive[0] is recursive
+
     def test_meeting_dict_cycles_terminate_and_do_not_mutate_callers(self) -> None:
         c1: t.Dict[str, t.Any] = {"x": "1"}
         c1["self"] = c1

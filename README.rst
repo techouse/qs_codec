@@ -1261,11 +1261,10 @@ Security & compatibility notes (``qs`` v6.17.1)
   into a single scalar character, while keeping unpaired surrogate entities
   (``0xD800..=0xDFFF``) and values above ``0x10FFFF`` verbatim so decoded
   strings remain valid UTF-8.
-- **Cyclic structured-input merge guard (post-v6.17.1 safety exception):**
-  When decoding structured mapping inputs (not query strings), ``Utils.merge``
-  tracks active ``(id(target), id(source))`` container pairs along the current
-  merge path (derived from upstream ``ljharb/qs`` commit ``6b64e77``) so
-  conflicting cyclic containers terminate cleanly instead of looping until OOM.
+- **Cyclic merge guard (post-v6.17.1 safety exception):**
+  ``Utils.merge`` tracks active container pairs along the current merge path
+  (derived from upstream ``ljharb/qs`` commit ``6b64e77``). This lets it merge
+  cyclic containers from structured mapping inputs or custom decoder values.
 - **Python-specific semantics:** ``decode_dot_in_keys=True`` requires
   ``allow_dots=True``; sparse holes are represented internally via ``Undefined``;
   JavaScript prototype-key dropping does not apply to Python dicts; when
