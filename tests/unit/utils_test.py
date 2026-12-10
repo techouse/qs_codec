@@ -1693,8 +1693,9 @@ class TestOverflowProvenanceAndShift:
         assert mapping["no-index"] == "plain"
 
     @pytest.mark.parametrize("marker", [OverflowDict, ConflictDict])
-    def test_dict_marker_in_place_union_exposes_writes_to_the_iterable(
-        self, marker: t.Type[t.Union[OverflowDict, ConflictDict]]
+    @pytest.mark.parametrize("in_place_union", [False, True], ids=["update", "in-place-union"])
+    def test_dict_marker_exposes_writes_to_the_iterable(
+        self, marker: t.Type[t.Union[OverflowDict, ConflictDict]], in_place_union: bool
     ) -> None:
         mapping = marker()
         alias = mapping
@@ -1704,11 +1705,25 @@ class TestOverflowProvenanceAndShift:
             assert alias.max_index == 30
             yield "31", alias["30"]
 
-        mapping |= pairs()
+        if in_place_union:
+            mapping |= pairs()
+        else:
+            assert mapping.update(pairs()) is None
 
         assert mapping is alias
         assert mapping == {"30": "first", "31": "first"}
         assert mapping.max_index == 31
+
+    @pytest.mark.parametrize("marker", [OverflowDict, ConflictDict])
+    def test_dict_marker_update_applies_keywords_after_positional_entries(
+        self, marker: t.Type[t.Union[OverflowDict, ConflictDict]]
+    ) -> None:
+        mapping = marker()
+        mapping.update({"20": "first"}, **{"20": "override", "22": "next"})
+        mapping.update(other="ordinary key")
+
+        assert mapping == {"20": "override", "22": "next", "other": "ordinary key"}
+        assert mapping.max_index == 22
 
     @pytest.mark.parametrize("protocol", range(pickle.HIGHEST_PROTOCOL + 1))
     def test_dict_markers_preserve_pickle_state(self, protocol: int) -> None:

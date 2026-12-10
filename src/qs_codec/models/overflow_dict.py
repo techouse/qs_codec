@@ -128,13 +128,18 @@ class _IndexedDict(_DictBase):
         self._track_index(key, value)
         return value
 
-    def update(self, *args: t.Any, **kwargs: t.Any) -> None:
-        """Update the entries and track their indices."""
-        pending: t.Dict[t.Any, t.Any] = {}
-        pending.update(*args, **kwargs)
-        super().update(pending)
-        for key, value in pending.items():
-            self._track_index(key, value)
+    def update(self, other: t.Any = (), /, **kwargs: t.Any) -> None:
+        """Apply entries and track their indices as they are read."""
+        try:
+            keys = other.keys
+        except AttributeError:
+            for key, value in other:
+                self[key] = value
+        else:
+            for key in keys():
+                self[key] = other[key]
+        for key, value in kwargs.items():
+            self[key] = value
 
     def clear(self) -> None:
         """Clear all entries and reset the numeric cursor."""
@@ -145,14 +150,7 @@ class _IndexedDict(_DictBase):
     # compare this signature with the inherited overloads of dict.__or__.
     def __ior__(self: _IndexedDictT, other: t.Any, /) -> _IndexedDictT:  # type: ignore[misc]
         """Update the entries in place and return this mapping."""
-        try:
-            keys = other.keys
-        except AttributeError:
-            for key, value in other:
-                self[key] = value
-        else:
-            for key in keys():
-                self[key] = other[key]
+        self.update(other)
         return self
 
 
