@@ -95,8 +95,10 @@ def _next_free_index(target: t.Mapping[t.Any, t.Any], start_max: int) -> t.Tuple
 
 def _copy_overflow_append_value(value: t.Any) -> t.Any:
     """Copy container values before storing them in an overflow append slot."""
-    if isinstance(value, (ABCMapping, list, tuple)):
+    if isinstance(value, (dict, list, tuple)):
         return copy.copy(value)
+    if isinstance(value, ABCMapping):
+        return dict(value)
     return value
 
 
@@ -754,6 +756,8 @@ class Utils:
         a: t.Union[t.List[t.Any], t.Tuple[t.Any], t.Any],
         b: t.Union[t.List[t.Any], t.Tuple[t.Any], t.Any],
         options: t.Optional[DecodeOptions] = None,
+        *,
+        _copy_appended_values: bool = True,
     ) -> t.Union[t.List[t.Any], t.Dict[str, t.Any]]:
         """
         Concatenate two values, treating non-sequences as singletons.
@@ -790,7 +794,8 @@ class Utils:
                     next_idx, next_str = _next_free_index(a_copy, a_copy.max_index)
                     if options is not None and options.raise_on_limit_exceeded and next_idx >= options.list_limit:
                         raise ValueError(_list_limit_exceeded_message(options.list_limit))
-                    dict.__setitem__(a_copy, next_str, _copy_overflow_append_value(value))
+                    stored_value = _copy_overflow_append_value(value) if _copy_appended_values else value
+                    dict.__setitem__(a_copy, next_str, stored_value)
                     a_copy.max_index = next_idx
                     if next_idx > MAX_SAFE_ARRAY_INDEX:
                         a_copy.mark_generated(next_idx)

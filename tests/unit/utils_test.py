@@ -1341,6 +1341,13 @@ class TestUtils:
         assert result == {"0": "x", "1": ["y", "z"]}
         assert result["1"] is not group
 
+    def test_combine_overflow_dict_copies_a_read_only_mapping_as_one_value(self) -> None:
+        result = Utils.combine(OverflowDict({"0": "x"}), MappingProxyType({"key": "value"}))
+
+        assert isinstance(result, OverflowDict)
+        assert type(result["1"]) is dict
+        assert result["1"] == {"key": "value"}
+
     def test_combine_skips_undefined_in_list_flattening(self) -> None:
         a = ["x", Undefined()]
         b = [Undefined(), "y"]
