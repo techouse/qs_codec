@@ -74,6 +74,13 @@ empty ``?`` delimiter.
 Decoding
 ~~~~~~~~
 
+``decode()`` copies containers from pre-tokenized mappings and custom decoder
+values before merging or compacting the result. During copying, nested mapping
+types such as ``OrderedDict`` and ``defaultdict`` become plain ``dict`` objects,
+and list subclasses become plain ``list`` objects. The library retains its own
+overflow and conflict markers and preserves shared references and cycles within
+the copy.
+
 dictionaries
 ^^^^^^^^^^^^
 
