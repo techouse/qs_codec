@@ -50,6 +50,24 @@ def format_float(value: float) -> str:
 def to_js_string(value: t.Any) -> str:
     """Stringify a scalar or key, formatting floats like JavaScript and anything else with ``str``.
 
-    A float-valued ``Enum`` member keeps its ``str`` form (``Amount.WHOLE``), as other ``Enum`` members do.
+    An ``Enum`` member that is itself a number (``IntEnum``, ``IntFlag``, or a ``float``/``int`` mix-in) is written as
+    that number, ``Amount.WHOLE = 2.0`` as ``2``, unless its class defines its own ``__str__``.
     """
-    return format_float(value) if isinstance(value, float) and not isinstance(value, Enum) else str(value)
+    if isinstance(value, Enum):
+        if not isinstance(value, (int, float)) or _defines_own_str(value):
+            return str(value)
+        # format_float and int.__repr__ read the stored number, whatever str() the Enum class gives it.
+        return format_float(value) if isinstance(value, float) else int.__repr__(value)
+    return format_float(value) if isinstance(value, float) else str(value)
+
+
+def _defines_own_str(value: Enum) -> bool:
+    """Whether ``__str__`` comes from the user's code rather than ``enum`` or a built-in type.
+
+    The default differs by Python version (``IntEnum`` members print as ``2`` on 3.11+, as ``Count.TWO`` before), so
+    only an override written by the user is kept.
+    """
+    for cls in type(value).__mro__:
+        if "__str__" in cls.__dict__:
+            return cls.__module__ not in ("enum", "builtins")
+    return False  # pragma: no cover - object defines __str__
