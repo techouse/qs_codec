@@ -2833,7 +2833,7 @@ class TestRuleCEncodeParity:
         assert encode({"a": sample}, EncodeOptions(format=Format.WHATWG)) == "a=*%7E%28%29%40%2F_+%2B%C3%A9%F0%9F%98%80"
         assert (
             encode({"a": sample}, EncodeOptions(format=Format.WHATWG, charset=Charset.LATIN1))
-            == "a=*%7E%28%29@/_+%2B%E9%26%2355357%3B%26%2356832%3B"
+            == "a=*%7E%28%29@/_+%2B%E9%26%23128512%3B"
         )
         # Format distinctions on ~, *, ()
         assert encode({"a": "~*() "}, EncodeOptions(format=Format.RFC3986)) == "a=~%2A%28%29%20"

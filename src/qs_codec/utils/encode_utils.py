@@ -41,7 +41,8 @@ class EncodeUtils:
     RFC1738_SAFE_CHARS_ASCII: t.Tuple[bool, ...] = tuple(map(RFC1738_SAFE_CHARS.__contains__, range(0x80)))
     WHATWG_SAFE_CHARS_ASCII: t.Tuple[bool, ...] = tuple(map(WHATWG_SAFE_CHARS.__contains__, range(0x80)))
 
-    _RE_UXXXX = re.compile(r"%u([0-9a-fA-F]{4})")
+    # `escape` writes a surrogate pair as two `%uXXXX` units; browsers write one numeric entity per code point.
+    _RE_LATIN1_ESCAPE_UNIT = re.compile(r"%u(D[89AB][0-9A-F]{2})%u(D[C-F][0-9A-F]{2})|%u([0-9A-F]{4})", re.IGNORECASE)
 
     @classmethod
     def escape(
@@ -110,6 +111,8 @@ class EncodeUtils:
 
         - Accepts numbers, `Decimal`, `Enum`, `str`, `bool`, and `bytes`. Any other type (including `None`) yields an empty string, matching the Node `qs` behavior.
         - For `Charset.LATIN1`, the output mirrors the JS `%uXXXX` + numeric entity trick so the result can be safely transported as latin-1.
+          Each code point outside Latin-1 becomes one numeric entity (`😀` is `%26%23128512%3B`), a lone surrogate becomes U+FFFD
+          (`%26%2365533%3B`), and `format` is ignored: `(` and `)` are always written as `%28` and `%29`, as Node `qs` 6.17.2 does.
         - Otherwise, values are encoded as UTF-8 using `_encode_string`.
         """
         if value is None or not isinstance(value, (int, float, Decimal, Enum, str, bool, bytes)):
@@ -121,11 +124,24 @@ class EncodeUtils:
             return ""
 
         if charset == Charset.LATIN1:
-            u_escape_pattern: t.Pattern[str] = cls._RE_UXXXX
-            escaped: str = cls.escape(string, format)
-            return u_escape_pattern.sub(lambda m: f"%26%23{int(m.group(1), 16)}%3B", escaped).replace("+", "%2B")
+            # `format` does not apply to Latin-1 output: `escape` leaves `(` and `)` unreserved only for RFC 1738, but
+            # the Latin-1 path writes them as `%28`/`%29` in every format.
+            escaped: str = cls.escape(string)
+            return cls._RE_LATIN1_ESCAPE_UNIT.sub(cls._latin1_entity, escaped).replace("+", "%2B")
 
         return cls._encode_string(string, format)
+
+    @staticmethod
+    def _latin1_entity(match: t.Match[str]) -> str:
+        """Write one `%uXXXX` unit, or one high+low surrogate pair, as a single URL-encoded numeric entity."""
+        high: t.Optional[str] = match.group(1)
+        if high is not None:
+            code_point: int = 0x10000 + ((int(high, 16) - 0xD800) << 10) + (int(match.group(2), 16) - 0xDC00)
+        else:
+            code_point = int(match.group(3), 16)
+            if 0xD800 <= code_point <= 0xDFFF:
+                code_point = 0xFFFD
+        return f"%26%23{code_point}%3B"
 
     @staticmethod
     def _convert_value_to_string(value: t.Any) -> str:

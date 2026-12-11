@@ -377,15 +377,16 @@ class TestUtils:
             ("foo.bar", "foo.bar", None),
             ("foo bar", "foo%20bar", None),
             ("foo(bar)", "foo%28bar%29", None),
-            ("foo(bar)", "foo(bar)", Format.RFC1738),
+            # Latin-1 output ignores the format: `(` and `)` are always percent-encoded (Node qs 6.17.2)
+            ("foo(bar)", "foo%28bar%29", Format.RFC1738),
             ("foo(bar)", "foo%28bar%29", Format.WHATWG),
             ([1, 2], "", None),
             ({"a": "b"}, "", None),
             (("a", "b"), "", None),
             (1, "1", None),
             (1.0, "1", None),
-            ("💩", "%26%2355357%3B%26%2356489%3B", None),
-            ("abc 123 💩", "abc%20123%20%26%2355357%3B%26%2356489%3B", None),
+            ("💩", "%26%23128169%3B", None),
+            ("abc 123 💩", "abc%20123%20%26%23128169%3B", None),
         ],
     )
     def test_encode_latin1(self, decoded: t.Any, encoded: str, format: t.Optional[Format]) -> None:
@@ -1160,7 +1161,7 @@ class TestUtils:
         assert EncodeUtils.encode(prefix + "😀") == prefix + "%F0%9F%98%80"
         assert EncodeUtils.encode(prefix + "\ud83d\ude00") == prefix + "%F0%9F%98%80"
         # Latin-1 surrogate entity path untouched
-        assert EncodeUtils.encode("\ud800", charset=Charset.LATIN1) == "%26%2355296%3B"
+        assert EncodeUtils.encode("\ud800", charset=Charset.LATIN1) == "%26%2365533%3B"
 
     def test_encode_string(self):
         assert EncodeUtils._encode_string("💩", Format.RFC3986) == "%F0%9F%92%A9"
