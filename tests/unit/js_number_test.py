@@ -53,6 +53,10 @@ class TestFormatFloat:
 
         assert format_float(MyFloat(1e20)) == "100000000000000000000"
 
+    def test_accepts_ints(self) -> None:
+        assert format_float(5) == "5"
+        assert format_float(-(10**21)) == "-1e+21"
+
     def test_to_js_string_only_changes_floats(self) -> None:
         assert to_js_string(1e20) == "100000000000000000000"
         assert to_js_string(10**20) == "100000000000000000000"

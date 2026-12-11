@@ -18,8 +18,9 @@ def format_float(value: float) -> str:
     if value == 0:
         return "0"
 
-    # float.__repr__ also covers float subclasses whose own repr differs (e.g. numpy scalars).
-    mantissa, _, exp_text = float.__repr__(abs(value)).partition("e")
+    # float() turns an int (allowed by the float annotation) or a float subclass whose own repr differs (e.g. numpy
+    # scalars) into a plain float, whose repr gives the shortest round-trip digits.
+    mantissa, _, exp_text = repr(float(abs(value))).partition("e")
     integer_part, _, fraction = mantissa.partition(".")
     all_digits: str = integer_part + fraction
     significant: str = all_digits.lstrip("0")
