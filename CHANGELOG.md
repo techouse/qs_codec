@@ -1,7 +1,7 @@
 ## 1.7.1
 
 * [FIX] write `float` values like JavaScript `String(x)`, as Node `qs` does: `1e20` as `100000000000000000000`, `1e-6` as `0.000001`, `1e21` as `1e+21`, `1e-7` as `1e-7`, `2.0` as `2`, `-0.0` as `0`, and `nan`/`inf` as `NaN`/`Infinity`; this applies to values, comma lists and nested keys
-* [FIX] write `Enum` members that are numbers (`IntEnum`, `IntFlag`, and `float`/`int` mix-ins) as their number on every Python version (`Amount.WHOLE = 2.0` as `2`, `IntEnum` as `2` on Python 3.8-3.10 too); a class's own `__str__` still wins, and other `Enum` members keep `str()`
+* [FIX] write `Enum` members that are numbers (`IntEnum`, `IntFlag`, and `float`/`int` mix-ins) as their number on every Python version (`Amount.WHOLE = 2.0` as `2`, `IntEnum` as `2` on Python 3.8-3.10 too); a class's own `__str__` still wins, and other `Enum` members keep their current form (`str` mix-ins write their value, or `str()` with `encode=False`; plain enums write `str()`)
 
 ### Upgrade Notes (`1.7.0` → `1.7.1`)
 

@@ -939,7 +939,9 @@ The `delimiter <https://techouse.github.io/qs_codec/qs_codec.models.html#qs_code
 ``1e-6 <= |x| < 1e21``, otherwise a lower-case exponent with a sign, and no trailing ``.0``. ``nan``, ``inf`` and
 ``-0.0`` become ``NaN``, ``Infinity`` and ``0``. ``int`` and ``Decimal`` values use ``str()``. An ``Enum`` member
 that is itself a number (``IntEnum``, ``IntFlag``, or a ``float``/``int`` mix-in) is written as that number on every
-Python version, unless its class defines ``__str__``; other ``Enum`` members use ``str()``.
+Python version, unless its class defines ``__str__``. A ``str`` mix-in member (``class Letter(str, Enum)``) is
+already a string, so the default encoder writes its value (``a``), while ``encode=False`` writes ``str()``
+(``Letter.A``); other ``Enum`` members use ``str()``.
 
 .. code:: python
 
