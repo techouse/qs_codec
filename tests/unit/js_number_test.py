@@ -1,5 +1,6 @@
 """Floats are written like JavaScript ``String(x)``. Expected values come from Node (``String(x)`` and qs 6.17.1)."""
 
+import functools
 import typing as t
 from collections import UserDict
 from enum import Enum, IntEnum, IntFlag
@@ -181,6 +182,19 @@ class TestEncodeFloats:
 
         assert encode({"a": Amount.WHOLE, "b": Count.TWO}, EncodeOptions(encode=False)) == "a=whole&b=#2"
         assert encode({"a": {"b": Amount.WHOLE}}, EncodeOptions(encode=False)) == "a[b]=whole"
+
+    def test_keeps_a_custom_enum_str_wrapped_with_enums_metadata(self) -> None:
+        # functools.wraps copies Enum.__str__'s __module__ ("enum") and name onto the override.
+        class Count(IntEnum):
+            TWO = 2
+
+            @functools.wraps(Enum.__str__)
+            def __str__(self) -> str:
+                return "custom-two"
+
+        assert Count.__str__.__module__ == "enum"
+        assert to_js_string(Count.TWO) == "custom-two"
+        assert encode({"a": Count.TWO}, EncodeOptions(encode=False)) == "a=custom-two"
 
     def test_keeps_other_enum_members_as_str(self) -> None:
         class Color(Enum):

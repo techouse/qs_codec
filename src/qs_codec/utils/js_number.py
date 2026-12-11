@@ -1,5 +1,6 @@
 """Format floats like JavaScript ``String(x)`` (ECMAScript ``Number::toString``)."""
 
+import enum
 import math
 import typing as t
 from enum import Enum
@@ -61,7 +62,18 @@ def to_js_string(value: t.Any) -> str:
     return format_float(value) if isinstance(value, float) else str(value)
 
 
-_BUILT_IN_STR: t.Tuple[t.Any, ...] = (object.__str__, int.__str__, int.__repr__, float.__str__, float.__repr__)
+# The __str__ methods that come with Python: the built-in types' own, those the enum classes define (Enum.__str__,
+# Flag.__str__ and others, depending on the version) and enum.global_str. They are compared by identity, so a user's
+# override counts as its own even when functools.wraps gives it enum's name and module.
+_DEFAULT_STR: t.FrozenSet[t.Any] = frozenset(
+    (object.__str__, int.__str__, int.__repr__, float.__str__, float.__repr__)
+    + tuple(
+        vars(cls)["__str__"]
+        for cls in vars(enum).values()
+        if isinstance(cls, type) and cls.__module__ == "enum" and "__str__" in vars(cls)
+    )
+    + ((enum.global_str,) if hasattr(enum, "global_str") else ())
+)
 
 
 def _defines_own_str(value: Enum) -> bool:
@@ -71,5 +83,4 @@ def _defines_own_str(value: Enum) -> bool:
     only an override written by the user is kept. The method itself is checked, not the class holding it: ``enum``
     copies ``Enum.__str__`` into an enum class whose data type defines ``__str__``, as PyPy's ``float`` and ``int`` do.
     """
-    method = type(value).__str__
-    return method not in _BUILT_IN_STR and getattr(method, "__module__", None) != "enum"
+    return type(value).__str__ not in _DEFAULT_STR
