@@ -2,6 +2,7 @@
 
 import typing as t
 from collections import UserDict
+from enum import Enum
 
 import pytest
 
@@ -113,6 +114,20 @@ class TestEncodeFloats:
         # (Top-level keys must be strings; other top-level keys are skipped.)
         assert (
             encode({"a": {1e20: "x", 2.5: "y"}}, EncodeOptions(encode=False)) == "a[100000000000000000000]=x&a[2.5]=y"
+        )
+
+    def test_keeps_float_enum_members_as_enums(self) -> None:
+        class Amount(float, Enum):
+            WHOLE = 2.0
+
+        assert to_js_string(Amount.WHOLE) == "Amount.WHOLE"
+        # The single-key chain fast path and the generic traversal agree.
+        assert encode({"a": {"b": Amount.WHOLE}}, EncodeOptions(encode=False)) == "a[b]=Amount.WHOLE"
+        assert encode({"a": {"b": Amount.WHOLE, "c": 1}}, EncodeOptions(encode=False)) == "a[b]=Amount.WHOLE&a[c]=1"
+        assert encode({"a": UserDict({"b": Amount.WHOLE})}) == "a%5Bb%5D=Amount.WHOLE"
+        assert (
+            encode({"a": [Amount.WHOLE, 2.0]}, EncodeOptions(list_format=ListFormat.COMMA, encode=False))
+            == "a=Amount.WHOLE,2"
         )
 
     def test_formats_float_keys_in_nested_user_dicts(self) -> None:
