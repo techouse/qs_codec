@@ -57,6 +57,9 @@ class TestFormatFloat:
 
     def test_ignores_float_subclass_arithmetic(self) -> None:
         class OddFloat(float):
+            def __float__(self) -> float:
+                return 1.0
+
             def __abs__(self) -> float:
                 return 1.0
 

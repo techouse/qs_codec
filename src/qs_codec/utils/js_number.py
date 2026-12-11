@@ -12,9 +12,10 @@ def format_float(value: float) -> str:
     notation without a trailing ``.0``; others use a lower-case exponent with an explicit sign (``1e+21``, ``1e-7``).
     ``-0.0`` becomes ``"0"``, and ``nan``/``inf`` become ``"NaN"``/``"Infinity"``.
     """
-    # Work on a plain float: this accepts ints (allowed by the float annotation) and keeps a float subclass's own
-    # repr, abs or comparisons (e.g. numpy scalars) out of the result. Its repr gives the shortest round-trip digits.
-    number = float(value)
+    # Work on a plain float: float.__float__ reads a float subclass's stored value without calling its own
+    # __float__, repr, abs or comparisons (e.g. numpy scalars), and float() accepts ints, which the annotation
+    # allows. A plain float's repr gives the shortest round-trip digits.
+    number = float.__float__(value) if isinstance(value, float) else float(value)
     if math.isnan(number):
         return "NaN"
     if math.isinf(number):
