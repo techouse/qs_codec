@@ -840,6 +840,19 @@ The :py:attr:`delimiter <qs_codec.models.encode_options.EncodeOptions.delimiter>
        qs.EncodeOptions(delimiter=';')
    ) == 'a=b;c=d'
 
+``float`` values are written like JavaScript ``String(x)``: the shortest digits that round-trip, plain notation from
+``1e-7`` up to ``1e21``, otherwise a lower-case exponent with a sign, and no trailing ``.0``. ``nan``, ``inf`` and
+``-0.0`` become ``NaN``, ``Infinity`` and ``0``. ``int`` and ``Decimal`` values use ``str()``.
+
+.. code:: python
+
+   import qs_codec as qs
+
+   assert qs.encode(
+       {'a': 1e20, 'b': 1e21, 'c': 1e-7, 'd': 2.0},
+       qs.EncodeOptions(encode=False)
+   ) == 'a=100000000000000000000&b=1e+21&c=1e-7&d=2'
+
 If you only want to override the serialization of `datetime <https://docs.python.org/3/library/datetime.html#datetime-objects>`_
 objects, you can provide a ``Callable`` in the
 :py:attr:`serialize_date <qs_codec.models.encode_options.EncodeOptions.serialize_date>` option:

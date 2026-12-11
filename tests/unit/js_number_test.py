@@ -1,0 +1,105 @@
+"""Floats are written like JavaScript ``String(x)``. Expected values come from Node (``String(x)`` and qs 6.17.1)."""
+
+import typing as t
+
+import pytest
+
+from qs_codec import EncodeOptions, ListFormat, encode
+from qs_codec.utils.encode_utils import EncodeUtils
+from qs_codec.utils.js_number import format_float, to_js_string
+
+
+class TestFormatFloat:
+    @pytest.mark.parametrize(
+        "value, expected",
+        [
+            (1e7, "10000000"),
+            (1e16, "10000000000000000"),
+            (1e20, "100000000000000000000"),
+            (1e21, "1e+21"),
+            (-1e21, "-1e+21"),
+            (1e100, "1e+100"),
+            (1.5e300, "1.5e+300"),
+            (1.7976931348623157e308, "1.7976931348623157e+308"),
+            (12345678901234567890.0, "12345678901234567000"),
+            (18446744073709551616.0, "18446744073709552000"),
+            (1e-6, "0.000001"),
+            (0.000001234, "0.000001234"),
+            (1e-7, "1e-7"),
+            (1.2345e-7, "1.2345e-7"),
+            (-1.5e-7, "-1.5e-7"),
+            (5e-324, "5e-324"),
+            (2.0, "2"),
+            (100.0, "100"),
+            (0.1, "0.1"),
+            (0.1 + 0.2, "0.30000000000000004"),
+            (1 / 3, "0.3333333333333333"),
+            (4.35, "4.35"),
+            (123.456, "123.456"),
+            (0.0, "0"),
+            (-0.0, "0"),
+            (float("nan"), "NaN"),
+            (float("inf"), "Infinity"),
+            (float("-inf"), "-Infinity"),
+        ],
+    )
+    def test_formats_like_javascript(self, value: float, expected: str) -> None:
+        assert format_float(value) == expected
+
+    def test_formats_float_subclasses_by_value(self) -> None:
+        class MyFloat(float):
+            def __repr__(self) -> str:
+                return "MyFloat()"
+
+        assert format_float(MyFloat(1e20)) == "100000000000000000000"
+
+    def test_to_js_string_only_changes_floats(self) -> None:
+        assert to_js_string(1e20) == "100000000000000000000"
+        assert to_js_string(10**20) == "100000000000000000000"
+        assert to_js_string("1e20") == "1e20"
+
+
+class TestEncodeFloats:
+    @pytest.mark.parametrize(
+        "value, encoded, unencoded",
+        [
+            (1e20, "a=100000000000000000000", "a=100000000000000000000"),
+            (1e21, "a=1e%2B21", "a=1e+21"),
+            (1.5e300, "a=1.5e%2B300", "a=1.5e+300"),
+            (1e-6, "a=0.000001", "a=0.000001"),
+            (1e-7, "a=1e-7", "a=1e-7"),
+            (-1.5e-7, "a=-1.5e-7", "a=-1.5e-7"),
+            (2.0, "a=2", "a=2"),
+            (-0.0, "a=0", "a=0"),
+            (float("nan"), "a=NaN", "a=NaN"),
+            (float("-inf"), "a=-Infinity", "a=-Infinity"),
+        ],
+    )
+    def test_encodes_like_qs(self, value: float, encoded: str, unencoded: str) -> None:
+        assert encode({"a": value}) == encoded
+        assert encode({"a": value}, EncodeOptions(encode=False)) == unencoded
+
+    def test_encodes_nested_and_list_values_like_qs(self) -> None:
+        data: t.Dict[str, t.Any] = {"a": {"b": 1e20}, "c": [1e-7, 2.5]}
+        expected = "a[b]=100000000000000000000&c[0]=1e-7&c[1]=2.5"
+        assert encode(data, EncodeOptions(encode=False)) == expected
+        assert encode(data, EncodeOptions(encode_values_only=True)) == expected
+
+    def test_encodes_comma_lists_like_qs(self) -> None:
+        data = {"a": [1e20, 1e-7, 2.5]}
+        assert (
+            encode(data, EncodeOptions(list_format=ListFormat.COMMA, encode=False))
+            == "a=100000000000000000000,1e-7,2.5"
+        )
+        assert encode(data, EncodeOptions(list_format=ListFormat.COMMA)) == "a=100000000000000000000%2C1e-7%2C2.5"
+
+    def test_formats_float_keys_like_javascript_property_keys(self) -> None:
+        # JavaScript turns a numeric property key into String(key): { a: { [1e20]: 'x', [2.5]: 'y' } }.
+        # (Top-level keys must be strings; other top-level keys are skipped.)
+        assert (
+            encode({"a": {1e20: "x", 2.5: "y"}}, EncodeOptions(encode=False)) == "a[100000000000000000000]=x&a[2.5]=y"
+        )
+
+    def test_default_encoder_formats_floats(self) -> None:
+        assert EncodeUtils.encode(1e21) == "1e%2B21"
+        assert EncodeUtils.encode(2.0) == "2"

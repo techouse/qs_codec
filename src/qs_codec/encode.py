@@ -38,6 +38,7 @@ from .models.encode_options import EncodeOptions
 from .models.key_path_node import KeyPathNode
 from .models.undefined import UNDEFINED, Undefined
 from .models.weak_wrapper import WeakWrapper
+from .utils.js_number import to_js_string
 from .utils.utils import Utils
 
 
@@ -420,7 +421,7 @@ def _try_encode_linear_chain_plain_dict(
 
             _push_current_node(cycle_state, current_id, current_depth, step, current_depth == root_level)
             raw_key, current = next(iter(current_dict.items()))
-            path_parts.extend(("[", str(raw_key), "]"))
+            path_parts.extend(("[", to_js_string(raw_key), "]"))
             current_depth += 1
             continue
 
@@ -444,7 +445,7 @@ def _try_encode_linear_chain_plain_dict(
 
         if current_type in (str, int, float):
             path = formatter_fn("".join(path_parts))
-            return [f"{path}={formatter_fn(str(current))}"]
+            return [f"{path}={formatter_fn(to_js_string(current))}"]
 
         if isinstance(current, (Decimal, Enum)):
             path = formatter_fn("".join(path_parts))
@@ -538,7 +539,7 @@ def _try_encode_linear_chain(
             continue
 
         if current_type in (str, int, float):
-            value_str = str(current)
+            value_str = to_js_string(current)
             path = prefix_value + "".join(path_segments)
             return [f"{formatter_fn(path)}={formatter_fn(value_str)}"]
 
@@ -857,7 +858,7 @@ def _encode(
                     if isinstance(obj, bool):
                         value_str = "true" if obj else "false"
                     else:
-                        value_str = str(obj)
+                        value_str = to_js_string(obj)
                     result_token = f"{frame.formatter(key_text)}={frame.formatter(value_str)}"
 
                 stack.pop()
@@ -1011,7 +1012,7 @@ def _encode(
             if frame.skip_nulls and _value is None:
                 continue
 
-            key_text = str(_key)
+            key_text = to_js_string(_key)
             encoded_key: str = (
                 key_text.replace(".", "%2E") if frame.allow_dots and frame.encode_dot_in_keys else key_text
             )
