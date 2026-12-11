@@ -61,13 +61,15 @@ def to_js_string(value: t.Any) -> str:
     return format_float(value) if isinstance(value, float) else str(value)
 
 
+_BUILT_IN_STR: t.Tuple[t.Any, ...] = (object.__str__, int.__str__, int.__repr__, float.__str__, float.__repr__)
+
+
 def _defines_own_str(value: Enum) -> bool:
-    """Whether ``__str__`` comes from the user's code rather than ``enum`` or a built-in type.
+    """Whether the member's ``__str__`` is the user's own rather than one from ``enum`` or a built-in type.
 
     The default differs by Python version (``IntEnum`` members print as ``2`` on 3.11+, as ``Count.TWO`` before), so
-    only an override written by the user is kept.
+    only an override written by the user is kept. The method itself is checked, not the class holding it: ``enum``
+    copies ``Enum.__str__`` into an enum class whose data type defines ``__str__``, as PyPy's ``float`` and ``int`` do.
     """
-    for cls in type(value).__mro__:
-        if "__str__" in cls.__dict__:
-            return cls.__module__ not in ("enum", "builtins")
-    return False  # pragma: no cover - object defines __str__
+    method = type(value).__str__
+    return method not in _BUILT_IN_STR and getattr(method, "__module__", None) != "enum"

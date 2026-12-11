@@ -137,6 +137,15 @@ class TestEncodeFloats:
         assert encode({"a": {Amount.WHOLE: "x"}}, EncodeOptions(encode=False)) == "a[2]=x"
         assert encode({"a": Amount.BIG}) == "a=100000000000000000000"
 
+    def test_treats_a_copied_enum_str_as_the_default(self) -> None:
+        # On PyPy, whose float and int define __str__, enum copies Enum.__str__ into the class itself.
+        class Amount(float, Enum):
+            WHOLE = 2.0
+            __str__ = Enum.__str__
+
+        assert str(Amount.WHOLE) == "Amount.WHOLE"
+        assert to_js_string(Amount.WHOLE) == "2"
+
     def test_writes_int_enum_members_as_numbers_on_every_python(self) -> None:
         # str() of an IntEnum or IntFlag member is "2" on Python 3.11+ but "Count.TWO" before; an int mix-in is
         # always "Count.TWO". All of them are written as the number.
