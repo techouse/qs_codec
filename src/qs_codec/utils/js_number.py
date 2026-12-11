@@ -72,7 +72,7 @@ _DEFAULT_STR: t.FrozenSet[t.Any] = frozenset(
         for cls in vars(enum).values()
         if isinstance(cls, type) and cls.__module__ == "enum" and "__str__" in vars(cls)
     )
-    + ((enum.global_str,) if hasattr(enum, "global_str") else ())
+    + tuple(method for method in (getattr(enum, "global_str", None),) if method is not None)  # Python 3.11+
 )
 
 
