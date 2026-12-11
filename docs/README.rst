@@ -841,7 +841,7 @@ The :py:attr:`delimiter <qs_codec.models.encode_options.EncodeOptions.delimiter>
    ) == 'a=b;c=d'
 
 ``float`` values are written like JavaScript ``String(x)``: the shortest digits that round-trip, plain notation from
-``1e-7`` up to ``1e21``, otherwise a lower-case exponent with a sign, and no trailing ``.0``. ``nan``, ``inf`` and
+``1e-6`` up to ``1e21``, otherwise a lower-case exponent with a sign, and no trailing ``.0``. ``nan``, ``inf`` and
 ``-0.0`` become ``NaN``, ``Infinity`` and ``0``. ``int`` and ``Decimal`` values use ``str()``.
 
 .. code:: python
