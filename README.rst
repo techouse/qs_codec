@@ -1283,13 +1283,13 @@ Security & compatibility notes (``qs`` v6.17.1)
   (including ``2^53`` and 4,300+ digit keys) stay ordinary dictionary string
   keys, avoiding IEEE-754 precision-loss overwrites and Python 3.11+ ``int``
   string-digit conversion limits.
-- **Numeric entities (out-of-range and surrogates — intentional divergence):**
-  ``interpret_numeric_entities=True`` matches ASCII ``&#[0-9]+;``, decodes
-  Unicode scalar values in ``0..=0x10FFFF`` (including astral code points) and
+- **Numeric entities:**
+  ``interpret_numeric_entities=True`` matches ASCII ``&#[0-9]+;`` and, as Node ``qs`` 6.17.2 does,
+  decodes Unicode scalar values in ``0..=0x10FFFF`` (including astral code points) and
   combines adjacent UTF-16 surrogate pairs (e.g., ``&#55357;&#56832;`` → ``😀``)
-  into a single scalar character, while keeping unpaired surrogate entities
-  (``0xD800..=0xDFFF``) and values above ``0x10FFFF`` verbatim so decoded
-  strings remain valid UTF-8.
+  into a single scalar character. A lone surrogate half (``0xD800..=0xDFFF``) and any value above
+  ``0x10FFFF`` become ``U+FFFD``, however many digits it has (parsing is bounded, so a 5,000-digit
+  entity is cheap), so decoded strings remain valid UTF-8.
 - **Cyclic merge guard (post-v6.17.1 safety exception):**
   ``Utils.merge`` tracks active container pairs along the current merge path
   (derived from upstream ``ljharb/qs`` commit ``6b64e77``). This lets it merge

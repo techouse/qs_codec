@@ -30,6 +30,10 @@ from .models.undefined import UNDEFINED
 from .utils.decode_utils import DecodeUtils
 from .utils.utils import Utils
 
+# Percent escapes are case-insensitive, so the sentinels are compared lower-cased.
+_CHARSET_SENTINEL: str = Sentinel.CHARSET.encoded.lower()
+_ISO_SENTINEL: str = Sentinel.ISO.encoded.lower()
+
 
 def _list_limit_exceeded_message(limit: int) -> str:
     return f"List limit exceeded: Only {limit} element{'' if limit == 1 else 's'} allowed in a list."
@@ -306,11 +310,19 @@ def _scan_structured_keys(temp_obj: Mapping[str, t.Any], options: DecodeOptions)
     )
 
 
-_NUMERIC_ENTITY_RE: t.Pattern[str] = re.compile(r"&#([0-9]+);")
+# The lookahead reads the next entity, if one follows directly, without consuming it, so a high surrogate half can
+# see whether a low half comes right after it.
+_NUMERIC_ENTITY_RE: t.Pattern[str] = re.compile(r"&#([0-9]+);(?=(?:&#([0-9]+);)?)")
+
+_REPLACEMENT_CHARACTER: str = "\ufffd"
 
 
 def _parse_numeric_entity_code_point(digits_raw: str) -> t.Optional[int]:
-    """Parse an ASCII decimal numeric entity into ``0..=0x10FFFF`` before ``int()`` conversion."""
+    """Parse an ASCII decimal numeric entity into ``0..=0x10FFFF`` before ``int()`` conversion.
+
+    More than seven digits (after leading zeros) is above ``0x10FFFF`` whatever the digits are, so the digit run is
+    never converted: a 5,000-digit entity costs one comparison, not a big-integer parse.
+    """
     digits: str = digits_raw.lstrip("0") or "0"
     if len(digits) > 7:
         return None
@@ -322,61 +334,37 @@ def _interpret_numeric_entities(value: str) -> str:
     """Convert HTML numeric entities (e.g., ``&#169;``) to their character equivalents.
 
     Only used when ``options.interpret_numeric_entities`` is True and the effective charset
-    is Latin-1; matches ASCII digits ``[0-9]+``, decodes Unicode scalar values in ``0..=0x10FFFF``
-    (including astral code points) and adjacent UTF-16 surrogate pairs (e.g.,
-    ``&#55357;&#56832;`` -> ``😀``), and leaves unpaired surrogates (``0xD800..=0xDFFF``) and
-    values above ``0x10FFFF`` verbatim so decoded strings remain valid UTF-8 scalar sequences.
+    is Latin-1; matches ASCII digits ``[0-9]+`` and follows Node ``qs`` 6.17.2:
+
+    - a code point in ``0..=0x10FFFF`` becomes that character (including astral ones such as ``&#128512;``),
+    - a high surrogate half directly followed by a low surrogate half (``&#55357;&#56832;``, which older ``qs`` wrote
+      for an astral character in ISO-8859-1 mode) becomes the one character they spell,
+    - any other surrogate half (``&#55296;``..``&#57343;``) and any value above ``0x10FFFF``, however many digits it
+      has, becomes ``U+FFFD``, as HTML does.
     """
     if "&#" not in value:
         return value
 
-    match_iter: t.Iterator[t.Match[str]] = _NUMERIC_ENTITY_RE.finditer(value)
-    match: t.Optional[t.Match[str]] = next(match_iter, None)
-    if match is None:
-        return value
+    skip_low_surrogate: t.List[bool] = [False]
 
-    out: t.List[str] = []
-    cursor: int = 0
-    pending: t.Optional[t.Match[str]] = None
-
-    while match is not None:
-        if match.start() > cursor:
-            out.append(value[cursor : match.start()])
-
+    def replace(match: t.Match[str]) -> str:
+        if skip_low_surrogate[0]:
+            # the low half was consumed together with the high half before it
+            skip_low_surrogate[0] = False
+            return ""
         code_point: t.Optional[int] = _parse_numeric_entity_code_point(match.group(1))
         if code_point is None:
-            out.append(match.group(0))
-            cursor = match.end()
-        elif 0xD800 <= code_point <= 0xDBFF:
-            nxt: t.Optional[t.Match[str]] = next(match_iter, None)
-            if nxt is not None and nxt.start() == match.end():
-                low_cp: t.Optional[int] = _parse_numeric_entity_code_point(nxt.group(1))
-                if low_cp is not None and 0xDC00 <= low_cp <= 0xDFFF:
-                    astral: int = 0x10000 + ((code_point - 0xD800) << 10) + (low_cp - 0xDC00)
-                    out.append(chr(astral))
-                    cursor = nxt.end()
-                    match = next(match_iter, None)
-                    continue
-            out.append(match.group(0))
-            cursor = match.end()
-            pending = nxt
-        elif 0xDC00 <= code_point <= 0xDFFF:
-            out.append(match.group(0))
-            cursor = match.end()
-        else:
-            out.append(chr(code_point))
-            cursor = match.end()
+            return _REPLACEMENT_CHARACTER
+        if 0xD800 <= code_point <= 0xDFFF:
+            next_digits: t.Optional[str] = match.group(2)
+            low: t.Optional[int] = _parse_numeric_entity_code_point(next_digits) if next_digits else None
+            if code_point <= 0xDBFF and low is not None and 0xDC00 <= low <= 0xDFFF:
+                skip_low_surrogate[0] = True
+                return chr(0x10000 + ((code_point - 0xD800) << 10) + (low - 0xDC00))
+            return _REPLACEMENT_CHARACTER
+        return chr(code_point)
 
-        if pending is not None:
-            match = pending
-            pending = None
-        else:
-            match = next(match_iter, None)
-
-    if cursor < len(value):
-        out.append(value[cursor:])
-
-    return "".join(out)
+    return _NUMERIC_ENTITY_RE.sub(replace, value)
 
 
 def _is_truthy_for_entity_interpretation(value: t.Any) -> bool:
@@ -448,6 +436,7 @@ def _parse_query_string_values(value: str, options: DecodeOptions) -> t.Dict[str
     obj: t.Dict[str, t.Any] = {}
 
     clean_str: str = value.replace("?", "", 1) if options.ignore_query_prefix else value
+    raw_str: str = clean_str
     # Normalize %5B/%5D to literal brackets before splitting (case-insensitive).
     # Note: this operates on the entire query string (keys *and* values). That’s
     # intentional: it keeps the splitter simple, and value tokens are subsequently
@@ -461,31 +450,34 @@ def _parse_query_string_values(value: str, options: DecodeOptions) -> t.Dict[str
     if limit is not None and limit <= 0:
         raise ValueError("Parameter limit must be a positive integer.")
 
-    parts: t.List[str]
-    if limit is None:
-        # Unlimited parameters: split fully
-        if isinstance(options.delimiter, re.Pattern):
-            parts = re.split(options.delimiter, clean_str)
-        else:
-            parts = clean_str.split(options.delimiter)
-    else:
+    def split_parts(text: str) -> t.List[str]:
+        if limit is None:
+            # Unlimited parameters: split fully
+            if isinstance(options.delimiter, re.Pattern):
+                return re.split(options.delimiter, text)
+            return text.split(options.delimiter)
         if options.raise_on_limit_exceeded:
             # Split to at most limit+1 parts so we can detect overflow
             if isinstance(options.delimiter, re.Pattern):
-                parts = re.split(options.delimiter, clean_str, maxsplit=limit)
-            else:
-                parts = clean_str.split(options.delimiter, limit)
-            if len(parts) > limit:
-                raise ValueError(
-                    f"Parameter limit exceeded: Only {limit} parameter{'s' if limit != 1 else ''} allowed."
-                )
-        else:
-            # Silent degrade: split fully, then take the first `limit` parts
-            if isinstance(options.delimiter, re.Pattern):
-                parts = re.split(options.delimiter, clean_str)
-            else:
-                parts = clean_str.split(options.delimiter)
-            parts = parts[:limit]
+                return re.split(options.delimiter, text, maxsplit=limit)
+            return text.split(options.delimiter, limit)
+        # Silent degrade: split fully, then take the first `limit` parts
+        if isinstance(options.delimiter, re.Pattern):
+            return re.split(options.delimiter, text)[:limit]
+        return text.split(options.delimiter)[:limit]
+
+    parts: t.List[str] = split_parts(clean_str)
+    if limit is not None and options.raise_on_limit_exceeded and len(parts) > limit:
+        raise ValueError(f"Parameter limit exceeded: Only {limit} parameter{'s' if limit != 1 else ''} allowed.")
+
+    # Only a literal `]=` still ends the key after the first `=`; the raw string is split only for a part that needs it.
+    raw_parts: t.Optional[t.List[str]] = None
+
+    def has_literal_bracket_equals(index: int) -> bool:
+        nonlocal raw_parts
+        if raw_parts is None:
+            raw_parts = split_parts(raw_str)
+        return len(raw_parts) != len(parts) or "]=" in raw_parts[index]
 
     skip_index: int = -1  # Keep track of where the utf8 sentinel was found
     i: int
@@ -496,9 +488,11 @@ def _parse_query_string_values(value: str, options: DecodeOptions) -> t.Dict[str
     if options.charset_sentinel:
         for i, _part in enumerate(parts):
             if _part.startswith("utf8="):
-                if _part == Sentinel.CHARSET.encoded:
+                # percent escapes are case-insensitive, so the sentinel matches in either hex case
+                sentinel: str = _part.lower()
+                if sentinel == _CHARSET_SENTINEL:
                     charset = Charset.UTF8
-                elif _part == Sentinel.ISO.encoded:
+                elif sentinel == _ISO_SENTINEL:
                     charset = Charset.LATIN1
                 skip_index = i
                 break
@@ -515,10 +509,21 @@ def _parse_query_string_values(value: str, options: DecodeOptions) -> t.Dict[str
 
         if not part:
             continue
+        # `]=` lets a bracket group contain `=` (`a[>=]=23`), but only a group that opens before the first `=`.
+        equals_pos: int = part.find("=")
         bracket_equals_pos: int = part.find("]=")
-        pos: int = part.find("=") if bracket_equals_pos == -1 else (bracket_equals_pos + 1)
-        # `[]` belongs to the key, so anchor strictly at the key/value split point (not in values or bare keys).
-        bracket_array_assignment: bool = pos > 1 and part[pos - 2 : pos] == "[]"
+        pos: int = (
+            equals_pos
+            if (
+                bracket_equals_pos == -1
+                or bracket_equals_pos + 1 == equals_pos
+                or (part.rfind("[", 0, equals_pos) == -1 and not has_literal_bracket_equals(i))
+            )
+            else bracket_equals_pos + 1
+        )
+        # `[]` belongs to the key, so anchor strictly at the key/value split point (the end of a bare key), not in values.
+        key_end: int = len(part) if pos == -1 else pos
+        bracket_array_assignment: bool = key_end > 1 and part[key_end - 2 : key_end] == "[]"
 
         # Decode key and value with a key-aware decoder; skip pairs whose key decodes to None
         raw_key: str = ""
@@ -529,6 +534,9 @@ def _parse_query_string_values(value: str, options: DecodeOptions) -> t.Dict[str
             key: str = key_decoded
             if not key:
                 continue
+            if options.decode_dot_in_keys and "%2e" in key:
+                # these escapes are decoded case-insensitively later, so give each one a single spelling for `duplicates`
+                key = key.replace("%2e", "%2E")
             val: t.Any = None if options.strict_null_handling else ""
         else:
             raw_key = part[:pos]
@@ -538,6 +546,9 @@ def _parse_query_string_values(value: str, options: DecodeOptions) -> t.Dict[str
             key = key_decoded
             if not key:
                 continue
+            if options.decode_dot_in_keys and "%2e" in key:
+                # these escapes are decoded case-insensitively later, so give each one a single spelling for `duplicates`
+                key = key.replace("%2e", "%2E")
             current_len: int = (
                 len(obj[key])
                 if key in obj

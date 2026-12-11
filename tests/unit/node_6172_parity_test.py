@@ -8,7 +8,7 @@ from datetime import datetime
 
 import pytest
 
-from qs_codec import Charset, DecodeOptions, EncodeOptions, Format, ListFormat, decode, encode
+from qs_codec import Charset, DecodeKind, DecodeOptions, Duplicates, EncodeOptions, Format, ListFormat, decode, encode
 
 
 class TestLatin1Encoding:
@@ -159,3 +159,200 @@ class TestFilterEntries:
     def test_none_entries_in_a_filter_list_are_skipped_at_every_level(self) -> None:
         assert encode({"a": {"b": 1, "c": 2}}, EncodeOptions(filter=["a", None, "b", None])) == "a%5Bb%5D=1"
         assert encode({"a": [1, 2, 3]}, EncodeOptions(filter=["a", 0, None, 2])) == "a%5B0%5D=1&a%5B2%5D=3"
+
+
+L1 = Charset.LATIN1
+UTF8 = Charset.UTF8
+
+
+class TestCharsetSentinelHexCase:
+    """``utf8`` sentinel in either hex case (upstream ``1bd5491a``)."""
+
+    @pytest.mark.parametrize("sentinel", ["utf8=%e2%9c%93", "utf8=%E2%9C%93", "utf8=%E2%9c%93", "utf8=%e2%9C%93"])
+    def test_utf8_sentinel_overrides_iso_charset(self, sentinel: str) -> None:
+        options = DecodeOptions(charset_sentinel=True, charset=L1)
+        assert decode(f"{sentinel}&a=%C3%B8", options) == {"a": "ø"}
+
+    @pytest.mark.parametrize("sentinel", ["utf8=%26%2310003%3b", "utf8=%26%2310003%3B"])
+    def test_iso_sentinel_overrides_utf8_charset(self, sentinel: str) -> None:
+        options = DecodeOptions(charset_sentinel=True, charset=UTF8)
+        assert decode(f"{sentinel}&a=%F8", options) == {"a": "ø"}
+
+    def test_unknown_sentinel_value_is_dropped_and_charset_is_kept(self) -> None:
+        options = DecodeOptions(charset_sentinel=True, charset=UTF8)
+        assert decode("utf8=%e2%9c%94&a=b", options) == {"a": "b"}
+
+
+class TestNumericEntities:
+    """Numeric entities decode to U+FFFD above U+10FFFF and for a lone surrogate half (Decision A)."""
+
+    @pytest.mark.parametrize(
+        "query, expected",
+        [
+            ("%26%2355296%3B", "�"),
+            ("%26%2356319%3B", "�"),
+            ("%26%2356320%3B", "�"),
+            ("%26%2357343%3B", "�"),
+            ("a%26%2355357%3Bz", "a�z"),
+            ("%26%2355357%3B%26%2356832%3B", "😀"),
+            ("x%26%2355357%3Bx%26%2356832%3By", "x�x�y"),
+            ("%26%2356832%3B%26%2355357%3B", "��"),
+            ("%26%2356320%3B%26%2356320%3B", "��"),
+            ("%26%2355357%3B%26%2355357%3B%26%2356832%3B", "�😀"),
+            ("%26%2355357%3B%26%2356832%3B%26%2356832%3B", "😀�"),
+            ("%26%2355357%3B%26%2365%3B", "�A"),
+            ("%26%231114112%3B", "�"),
+            ("%26%231114172%3B", "�"),
+            ("%26%234294967356%3B", "�"),
+            ("%26%2399999999999999999999%3B", "�"),
+            ("%26%230%3B%26%231114111%3B", "\x00\U0010ffff"),
+            ("%26%2300000000000000000000128512%3B", "😀"),
+        ],
+    )
+    def test_decoding(self, query: str, expected: str) -> None:
+        options = DecodeOptions(charset=L1, interpret_numeric_entities=True)
+        assert decode(f"x={query}", options) == {"x": expected}
+
+    def test_a_very_long_digit_run_is_one_replacement_character_and_cheap(self) -> None:
+        options = DecodeOptions(charset=L1, interpret_numeric_entities=True)
+        assert decode(f"x=%26%23{'9' * 5000}%3B", options) == {"x": "�"}
+        assert decode(f"x=a%26%23{'9' * 5000}%3Bb", options) == {"x": "a�b"}
+
+    def test_comma_items_and_charset_sentinel(self) -> None:
+        options = DecodeOptions(charset=L1, interpret_numeric_entities=True, comma=True)
+        assert decode("x=%26%2355357%3B,%26%2356832%3B", options) == {"x": ["�", "�"]}
+        sentinel = DecodeOptions(charset_sentinel=True, interpret_numeric_entities=True)
+        assert decode("utf8=%26%2310003%3B&x=%26%2355296%3B", sentinel) == {"x": "�"}
+
+    def test_the_latin1_encoder_output_round_trips(self) -> None:
+        options = DecodeOptions(charset=L1, interpret_numeric_entities=True)
+        for text in ("😀", "a😀b", "\U0010ffff", "x\ud800y"):
+            wire = encode({"a": text}, EncodeOptions(charset=L1))
+            expected = text.replace("\ud800", "�")
+            assert decode(wire, options) == {"a": expected}
+
+    def test_the_older_two_entity_output_still_round_trips(self) -> None:
+        options = DecodeOptions(charset=L1, interpret_numeric_entities=True)
+        assert decode("a=%26%2355357%3B%26%2356832%3B", options) == {"a": "😀"}
+
+
+class TestSplitOnFirstEquals:
+    """The key ends at the first ``=`` unless a bracket group opens before it (upstream ``b9e02ed3``)."""
+
+    @pytest.mark.parametrize(
+        "query, expected",
+        [
+            ("q=%5B1%5D=2", {"q": "[1]=2"}),
+            ("role=guest%5Bx%5Dy%5D=z", {"role": "guest[x]y]=z"}),
+            ("role=guest%5D=admin", {"role": "guest]=admin"}),
+            ("q=x%5B%5D=1", {"q": "x[]=1"}),
+            ("next=/search?filter%5Bname%5D=x", {"next": "/search?filter[name]=x"}),
+            ("a=%5Bx%5D=1&b=%5By%5D=2", {"a": "[x]=1", "b": "[y]=2"}),
+            ("a[b]=1&c=%5B=2", {"a": {"b": "1"}, "c": "[=2"}),
+        ],
+    )
+    def test_encoded_brackets_after_the_first_equals_belong_to_the_value(
+        self, query: str, expected: t.Dict[str, t.Any]
+    ) -> None:
+        assert decode(query) == expected
+
+    @pytest.mark.parametrize(
+        "query, expected",
+        [
+            ("a[>=]=23", {"a": {">=": "23"}}),
+            ("a%5B%3E=%5D=23", {"a": {">=": "23"}}),
+            ("a%5Bk=v]=w", {"a": {"k=v": "w"}}),
+            ("a=b[c]=d", {"a=b": {"c": "d"}}),
+            ("a=1&a%5B>=]=2", {"a": ["1", {">=": "2"}]}),
+        ],
+    )
+    def test_a_bracket_group_that_opens_before_the_first_equals_still_holds_an_equals(
+        self, query: str, expected: t.Dict[str, t.Any]
+    ) -> None:
+        assert decode(query) == expected
+
+    def test_a_literal_bracket_equals_in_the_raw_part_splits_at_it(self) -> None:
+        assert decode("a=b]=c") == {"a=b]": "c"}
+
+    def test_the_part_limit_and_a_regex_delimiter_use_the_same_split_for_the_raw_text(self) -> None:
+        import re
+
+        options = DecodeOptions(delimiter=re.compile("[;&]"), parameter_limit=2)
+        assert decode("q=%5B1%5D=2;a%5Bk=v]=w;ignored=1", options) == {"q": "[1]=2", "a": {"k=v": "w"}}
+
+
+class TestEmptyBracketKeyWithoutEquals:
+    """A ``[]`` key with no ``=`` always combines (upstream ``f35f2e41``)."""
+
+    @pytest.mark.parametrize("duplicates", [Duplicates.FIRST, Duplicates.LAST, Duplicates.COMBINE])
+    def test_bare_empty_bracket_key_combines(self, duplicates: Duplicates) -> None:
+        assert decode("b[]=1&b[]", DecodeOptions(duplicates=duplicates)) == {"b": ["1", ""]}
+        assert decode("[]=1&[]", DecodeOptions(duplicates=duplicates)) == {"0": "1", "1": ""}
+
+    def test_strict_null_handling_keeps_the_null(self) -> None:
+        options = DecodeOptions(duplicates=Duplicates.LAST, strict_null_handling=True)
+        assert decode("b[]=1&b[]", options) == {"b": ["1", None]}
+        assert decode("b[]&b[]=1", options) == {"b": [None, "1"]}
+
+    def test_a_plain_duplicate_still_follows_duplicates(self) -> None:
+        assert decode("b=1&b", DecodeOptions(duplicates=Duplicates.FIRST)) == {"b": "1"}
+        assert decode("b=1&b", DecodeOptions(duplicates=Duplicates.LAST)) == {"b": ""}
+
+
+class TestDecodedKeyEscapeCase:
+    """``%2e`` and ``%2E`` that ``decode_dot_in_keys`` decodes are the same key (upstream ``3e9e39e4``)."""
+
+    @pytest.mark.parametrize(
+        "duplicates, expected",
+        [(Duplicates.LAST, {"a.b": "y"}), (Duplicates.FIRST, {"a.b": "x"}), (Duplicates.COMBINE, {"a.b": ["x", "y"]})],
+    )
+    def test_top_level_key(self, duplicates: Duplicates, expected: t.Dict[str, t.Any]) -> None:
+        options = DecodeOptions(decode_dot_in_keys=True, duplicates=duplicates)
+        assert decode("a%252eb=x&a%252Eb=y", options) == expected
+
+    def test_dotted_and_bracketed_keys(self) -> None:
+        first = DecodeOptions(allow_dots=True, decode_dot_in_keys=True, duplicates=Duplicates.FIRST)
+        assert decode("a.b%252ec=x&a.b%252Ec=y", first) == {"a": {"b.c": "x"}}
+        assert decode("a[b%252ec]=x&a[b%252Ec]=y", first) == {"a": {"b.c": "x"}}
+
+    def test_a_bare_key_and_a_valued_key_are_the_same_key(self) -> None:
+        options = DecodeOptions(decode_dot_in_keys=True, duplicates=Duplicates.LAST)
+        assert decode("a%252eb&a%252Eb=y", options) == {"a.b": "y"}
+
+    def test_escapes_are_left_alone_without_decode_dot_in_keys(self) -> None:
+        assert decode("a%252eb=x&a%252Eb=y") == {"a%2eb": "x", "a%2Eb": "y"}
+
+
+class TestPlusAndDotKeys:
+    """``+`` decodes to a space in keys and values; a dot before ``[`` or at the end stays in the key."""
+
+    def test_plus_is_a_space_in_keys_and_values(self) -> None:
+        assert decode("a+b=c+d&e=f+%2B+g") == {"a b": "c d", "e": "f + g"}
+
+    def test_dot_before_a_bracket_group_is_literal(self) -> None:
+        assert decode("a.[b]=x", DecodeOptions(allow_dots=True)) == {"a.": {"b": "x"}}
+        assert decode("a.[b]=x", DecodeOptions(allow_dots=True, decode_dot_in_keys=True)) == {"a.": {"b": "x"}}
+
+    def test_dots_that_are_not_followed_by_a_name_stay_in_the_key(self) -> None:
+        assert decode("a.=x&b..c=y", DecodeOptions(allow_dots=True)) == {"a.": "x", "b.": {"c": "y"}}
+
+    def test_without_allow_dots_the_key_is_unchanged(self) -> None:
+        assert decode("a.[b]=x") == {"a.": {"b": "x"}}
+
+
+class TestDecoderReturningNone:
+    """A decoder that drops a key must not leak the previous pair's value (upstream ``b0a2efb7``, #657)."""
+
+    def test_dropped_keys_do_not_reuse_a_stale_value(self) -> None:
+        def decoder(
+            string: t.Optional[str], charset: t.Optional[Charset], *, kind: DecodeKind = DecodeKind.VALUE
+        ) -> t.Any:
+            if kind == DecodeKind.KEY and string in ("drop", "also-drop"):
+                return None
+            return string
+
+        options = DecodeOptions(decoder=decoder)
+        assert decode("a=1&drop=2&b=3", options) == {"a": "1", "b": "3"}
+        assert decode("a=1&drop&b", options) == {"a": "1", "b": ""}
+        assert decode("a=1&drop&also-drop=x", options) == {"a": "1"}
+        assert decode("drop=1&a", options) == {"a": ""}

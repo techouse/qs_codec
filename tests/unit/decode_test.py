@@ -2347,7 +2347,8 @@ class TestCSharpParityEncodedDotBehavior:
 
     def test_mixed_case_top_level_encoded_dot_then_bracket_with_allowdots_true(self) -> None:
         opt = DecodeOptions(allow_dots=True, decode_dot_in_keys=True)
-        assert decode("a%2E[b]=x", opt) == {"a": {"b": "x"}}
+        # a dot before a bracket group stays in the key (Node qs 6.17.2): the decoder turns `%2E` into a literal dot
+        assert decode("a%2E[b]=x", opt) == {"a.": {"b": "x"}}
 
     def test_top_level_lowercase_encoded_dot_splits_when_allowdots_true_decodedot_false(self) -> None:
         opt = DecodeOptions(allow_dots=True, decode_dot_in_keys=False)
@@ -2368,11 +2369,11 @@ class TestCSharpParityEncodedDotBehavior:
 
     def test_top_level_encoded_dot_before_bracket_lowercase_with_allowdots_true(self) -> None:
         opt = DecodeOptions(allow_dots=True, decode_dot_in_keys=True)
-        assert decode("a%2e[b]=x", opt) == {"a": {"b": "x"}}
+        assert decode("a%2e[b]=x", opt) == {"a.": {"b": "x"}}
 
     def test_plain_dot_before_bracket_with_allowdots_true(self) -> None:
         opt = DecodeOptions(allow_dots=True, decode_dot_in_keys=True)
-        assert decode("a.[b]=x", opt) == {"a": {"b": "x"}}
+        assert decode("a.[b]=x", opt) == {"a.": {"b": "x"}}
 
     def test_kind_aware_decoder_receives_key_for_top_level_and_bracketed_keys(self) -> None:
         calls: t.List[t.Tuple[t.Optional[str], DecodeKind]] = []
@@ -3049,9 +3050,9 @@ class TestRulesBAndDDecodeParity:
         assert decode("a[b]=1&a[b]=2[]=3", DecodeOptions(duplicates=Duplicates.FIRST)) == {"a": {"b": "1"}}
         assert decode("a[b]=1&a[b]=2[]=3", DecodeOptions(duplicates=Duplicates.LAST)) == {"a": {"b": "2[]=3"}}
         assert decode("a[b]=1,2[]=3", DecodeOptions(comma=True)) == {"a": {"b": ["1", "2[]=3"]}}
-        # Bare `a[]` without `=` is NOT an empty-bracket assignment in v6.17.1
-        assert decode("a[]&a[]", DecodeOptions(duplicates=Duplicates.FIRST)) == {"a": [""]}
-        assert decode("a[]&a[]", DecodeOptions(duplicates=Duplicates.LAST)) == {"a": [""]}
+        # Bare `a[]` without `=` combines regardless of `duplicates` (Node qs 6.17.2)
+        assert decode("a[]&a[]", DecodeOptions(duplicates=Duplicates.FIRST)) == {"a": ["", ""]}
+        assert decode("a[]&a[]", DecodeOptions(duplicates=Duplicates.LAST)) == {"a": ["", ""]}
         # Mixed percent-encoded empty brackets at split point combine regardless of duplicates/parse_lists
         assert decode("a%5B]=1&a[%5d=2", DecodeOptions(duplicates=Duplicates.FIRST)) == {"a": ["1", "2"]}
         assert decode("a%5B]=1&a[%5d=2", DecodeOptions(parse_lists=False, duplicates=Duplicates.FIRST)) == {
@@ -3079,9 +3080,10 @@ class TestRulesBAndDDecodeParity:
 
     def test_u12_bracket_equals_split_and_comma_semantics(self) -> None:
         assert decode("a=b[c]=d") == {"a=b": {"c": "d"}}
-        assert decode("q=%5B1%5D=2") == {"q=": ["2"]}
-        assert decode("role=guest%5Bx%5Dy%5D=z") == {"role=guest": {"x": "z"}}
-        assert decode("role=guest%5D=admin") == {"role=guest]": "admin"}
+        # an encoded bracket after the first `=` belongs to the value (Node qs 6.17.2)
+        assert decode("q=%5B1%5D=2") == {"q": "[1]=2"}
+        assert decode("role=guest%5Bx%5Dy%5D=z") == {"role": "guest[x]y]=z"}
+        assert decode("role=guest%5D=admin") == {"role": "guest]=admin"}
         assert decode("a[]=b,c&a[]=d", DecodeOptions(comma=True)) == {"a": [["b", "c"], "d"]}
         assert decode("a=b,c&a=d", DecodeOptions(comma=True)) == {"a": ["b", "c", "d"]}
 
@@ -3187,24 +3189,24 @@ class TestRulesBAndDDecodeParity:
         assert decode("a=%26%230%3B&b=%26%230000%3B", opts) == {"a": "\x00", "b": "\x00"}
         assert decode("a=%26%2300000000009786%3B", opts) == {"a": "☺"}
         assert decode(f"a=%26%23{'0' * 5000}65%3B", opts) == {"a": "A"}
-        # Out-of-range > 0x10FFFF kept literal (Decision D4) without 4300-digit ValueError
-        assert decode("a=%26%231114112%3B", opts) == {"a": "&#1114112;"}
-        assert decode("a=%26%239999999%3B", opts) == {"a": "&#9999999;"}
+        # Out-of-range > 0x10FFFF is U+FFFD (Decision A, as Node qs 6.17.2), without a 4300-digit ValueError
+        assert decode("a=%26%231114112%3B", opts) == {"a": "\ufffd"}
+        assert decode("a=%26%239999999%3B", opts) == {"a": "\ufffd"}
         huge = "9" * 5000
-        assert decode(f"a=%26%23{huge}%3B", opts) == {"a": f"&#{huge};"}
+        assert decode(f"a=%26%23{huge}%3B", opts) == {"a": "\ufffd"}
         # Non-ASCII Unicode digits (Arabic-Indic) are not matched
         arabic_entity = "&#\u0669\u0667\u0668\u0666;"
         assert decode("a=%26%23\u0669\u0667\u0668\u0666%3B", opts) == {"a": arabic_entity}
-        # UTF-16 unpaired surrogates (0xD800..=0xDFFF) stay literal (Decision D4),
+        # UTF-16 unpaired surrogates (0xD800..=0xDFFF) become U+FFFD (Decision A),
         # while adjacent valid high+low surrogate pairs combine into one Unicode astral scalar
         # (matching Latin-1 encoder output -> UTF-8 round-trip) and adjacent valid BMP scalars decode.
         assert decode("a=%26%2355295%3B&b=%26%2355296%3B&c=%26%2357343%3B&d=%26%2357344%3B", opts) == {
             "a": "\ud7ff",
-            "b": "&#55296;",
-            "c": "&#57343;",
+            "b": "\ufffd",
+            "c": "\ufffd",
             "d": "\ue000",
         }
-        assert decode("a=%26%2355296%3B", opts)["a"].encode("utf-8") == b"&#55296;"
+        assert decode("a=%26%2355296%3B", opts)["a"].encode("utf-8") == b"\xef\xbf\xbd"
         assert decode(
             "a=%26%2355296%3B%26%2356320%3B"
             "&b=%26%2355357%3B%26%2356832%3B"
@@ -3220,9 +3222,9 @@ class TestRulesBAndDDecodeParity:
             "b": "😀",
             "c": "\U0010ffff",
             "d": "pre😀post",
-            "e": "&#55357;😀",
-            "f": "&#55357;x&#56832;",
-            "g": "&#56832;&#55357;",
+            "e": "\ufffd😀",
+            "f": "\ufffdx\ufffd",
+            "g": "\ufffd\ufffd",
             "h": "plain&#notnum;",
         }
         # Latin-1 -> interpret_numeric_entities -> UTF-8 transcoding round-trip across all formats

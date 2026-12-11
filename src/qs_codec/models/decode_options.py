@@ -126,9 +126,9 @@ class DecodeOptions:
     """Set to ``True`` to interpret ASCII decimal HTML numeric entities (``&#...;``) in Latin-1 mode.
 
     Decodes Unicode scalar values in ``0..=0x10FFFF`` (including astral characters) and adjacent
-    UTF-16 surrogate pairs (e.g., ``&#55357;&#56832;`` → ``😀``), while preserving unpaired
-    surrogate entities (``0xD800..=0xDFFF``) and out-of-range values above ``0x10FFFF`` verbatim
-    and keeping comma-split lists intact."""
+    UTF-16 surrogate pairs (e.g., ``&#55357;&#56832;`` → ``😀``). A lone surrogate half
+    (``0xD800..=0xDFFF``) and any value above ``0x10FFFF`` become ``U+FFFD``, as in Node ``qs`` 6.17.2.
+    Comma-split lists stay intact."""
 
     parse_lists: bool = True
     """To disable ``list`` parsing entirely, set ``parse_lists`` to ``False``."""

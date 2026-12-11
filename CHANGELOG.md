@@ -6,11 +6,21 @@
 * [FIX] encode `(` and `)` as `%28`/`%29` in ISO-8859-1 mode in every `format` (`RFC1738` used to leave them as they were)
 * [FIX] write a character above `U+FFFF` as one numeric entity of its code point in ISO-8859-1 mode (`😀` is `%26%23128512%3B`, not two surrogate-half entities), and a lone surrogate as `U+FFFD`
 
+* [FIX] decode a numeric entity above `U+10FFFF` (`&#1114112;`, or any run of digits that large) and a lone surrogate half (`&#55357;` on its own, `0xD800`..`0xDFFF`) to `U+FFFD` instead of leaving the entity as it is; a high half directly followed by a low half still combines into one character, and parsing stays bounded
+* [FIX] `charset_sentinel`: recognize the `utf8` sentinel when its percent escapes are lower-case (`utf8=%e2%9c%93`, `utf8=%26%2310003%3b`)
+* [FIX] split a `key=value` pair at the first `=` when encoded brackets come after it (`q=%5B1%5D=2` is `{'q': '[1]=2'}`, not `{'q=': ['2']}`); only a bracket group that opens before the first `=` (`a[>=]=23`) can hold one
+* [FIX] a bare `[]` key with no `=` always combines, whatever `duplicates` is (`b[]=1&b[]` is `{'b': ['1', '']}`)
+* [FIX] `duplicates`: keys that differ only in the hex case of a `%2e`/`%2E` that `decode_dot_in_keys` decodes are the same key
+* [FIX] `allow_dots`: a dot directly before a bracket group stays in the key (`a.[b]=x` is `{'a.': {'b': 'x'}}`, not `{'a': {'b': 'x'}}`), as in Node `qs`
+
 ### Upgrade Notes (`1.7.1` → next release)
 
 - **Comma lists on the wire.** `ListFormat.COMMA` no longer writes `%2C` between items. A consumer that splits on the literal `%2C` must split on `,` instead (then percent-decode each item); `decode(..., DecodeOptions(comma=True))` already does that. There is no switch to keep the old output. If you need it, join the items yourself and encode the `str`.
 - **Custom encoders with comma lists.** A custom `encoder` is called once per item (and once for the key), not once with the joined text.
-- **ISO-8859-1.** Output for characters above `U+FFFF` changes from two surrogate-half entities to one entity (`%26%2355357%3B%26%2356832%3B` becomes `%26%23128512%3B`); the decoder still reads both, see the decode notes below.
+- **ISO-8859-1.** Output for characters above `U+FFFF` changes from two surrogate-half entities to one entity (`%26%2355357%3B%26%2356832%3B` becomes `%26%23128512%3B`); the decoder still reads both.
+- **Numeric entities.** `interpret_numeric_entities` now turns an entity above `U+10FFFF` or a lone surrogate half into `U+FFFD`; it used to leave the `&#…;` text in the value. Test for `'\ufffd'` if you relied on seeing the entity.
+- **Keys with `=`.** `a=%5B1%5D=2`-style input now keeps the encoded brackets in the value. A pair whose key really has `]=` after a `[` opened before the first `=` is unchanged.
+- **`allow_dots` and `a.[b]`.** The dot stays in the key (`'a.'`), so `{'a': {'b': …}}` becomes `{'a.': {'b': …}}`.
 
 ## 1.7.1
 

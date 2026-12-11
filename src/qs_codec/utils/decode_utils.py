@@ -5,7 +5,7 @@ This mirrors the semantics of the Node `qs` library:
 - Decoding handles both UTF-8 and Latin-1 code paths.
 - Key splitting keeps bracket groups *balanced* and optionally treats dots as path separators when ``allow_dots=True``.
 - Top-level dot splitting uses a character-scanner that handles degenerate cases
-  (leading '.' starts a bracket segment; '.[' is skipped; double dots preserve
+  (leading '.' starts a bracket segment; '.[' keeps the dot as a literal; double dots preserve
   the first; trailing '.' is preserved) and never treats literal percent-encoded
   sequences (e.g., '%2E') as split points; only actual '.' characters at depth
   0 are split.
@@ -53,7 +53,7 @@ class DecodeUtils:
         - Only dots at depth == 0 split. Dots inside ``[]`` are preserved.
         - Degenerate cases:
           * leading ``.`` starts a bracket segment (``.a`` behaves like ``[a]``)
-          * ``.[`` is skipped so ``a.[b]`` behaves like ``a[b]``
+          * a ``.`` before ``[`` stays a literal dot, so ``a.[b]`` is the key ``a.`` with a ``b`` child (as in Node ``qs``)
           * ``a..b`` preserves the first dot → ``a.[b]``
           * trailing ``.`` is preserved and ignored by the splitter
 
@@ -86,7 +86,8 @@ class DecodeUtils:
                     has_next: bool = i + 1 < n
                     next_ch: str = s[i + 1] if has_next else "\0"
                     if next_ch == "[":
-                        # skip the dot so 'a.[b]' acts like 'a[b]'
+                        # a dot before a bracket group is literal: 'a.[b]' is the key 'a.' with a 'b' child
+                        buffer.append(".")
                         i += 1
                     elif next_ch == "]":
                         # preserve ambiguous '.]' as a literal to avoid constructing '[]]'
