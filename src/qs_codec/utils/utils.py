@@ -37,6 +37,7 @@ from ..models.overflow_dict import (
     parse_canonical_index,
 )
 from ..models.undefined import Undefined
+from .js_number import to_js_string
 
 
 def _list_limit_exceeded_message(limit: int) -> str:
@@ -882,4 +883,4 @@ class Utils:
             return ""
         if isinstance(e, bool):
             return "true" if e else "false"
-        return str(e)
+        return to_js_string(e)

@@ -300,7 +300,7 @@ class TestUtils:
             ({"a": "b"}, "", None),
             (("a", "b"), "", None),
             (1, "1", None),
-            (1.0, "1.0", None),
+            (1.0, "1", None),
             (True, "true", None),
             ("", "", None),
             ("(abc)", "%28abc%29", None),
@@ -346,7 +346,7 @@ class TestUtils:
             ({"a": "b"}, "", None),
             (("a", "b"), "", None),
             (1, "1", None),
-            (1.0, "1.0", None),
+            (1.0, "1", None),
         ],
     )
     def test_encode_utf8(self, decoded: t.Any, encoded: str, format: t.Optional[Format]) -> None:
@@ -383,7 +383,7 @@ class TestUtils:
             ({"a": "b"}, "", None),
             (("a", "b"), "", None),
             (1, "1", None),
-            (1.0, "1.0", None),
+            (1.0, "1", None),
             ("💩", "%26%2355357%3B%26%2356489%3B", None),
             ("abc 123 💩", "abc%20123%20%26%2355357%3B%26%2356489%3B", None),
         ],

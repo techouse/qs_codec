@@ -8,6 +8,7 @@ from enum import Enum
 
 from ..enums.charset import Charset
 from ..enums.format import Format
+from .js_number import to_js_string
 
 
 class EncodeUtils:
@@ -133,6 +134,7 @@ class EncodeUtils:
         - `bytes` are decoded as UTF-8.
         - `bool` values are lower-cased (`"true"` / `"false"`).
         - `str` passes through.
+        - `float` values are formatted like JavaScript `String(x)` (`1e20` -> `100000000000000000000`).
         - All other supported scalars use `str(value)`.
         """
         if isinstance(value, bytes):
@@ -141,7 +143,7 @@ class EncodeUtils:
             return str(value).lower()
         if isinstance(value, str):
             return value
-        return str(value)
+        return to_js_string(value)
 
     @classmethod
     def _safe_chars_for_format(cls, encoding_format: t.Optional[Format]) -> t.Tuple[bool, ...]:
