@@ -2,6 +2,7 @@
 
 import math
 import typing as t
+from enum import Enum
 
 
 def format_float(value: float) -> str:
@@ -46,5 +47,8 @@ def format_float(value: float) -> str:
 
 
 def to_js_string(value: t.Any) -> str:
-    """Stringify a scalar or key, formatting floats like JavaScript and anything else with ``str``."""
-    return format_float(value) if isinstance(value, float) else str(value)
+    """Stringify a scalar or key, formatting floats like JavaScript and anything else with ``str``.
+
+    A float-valued ``Enum`` member keeps its ``str`` form (``Amount.WHOLE``), as other ``Enum`` members do.
+    """
+    return format_float(value) if isinstance(value, float) and not isinstance(value, Enum) else str(value)
