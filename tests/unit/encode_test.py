@@ -339,12 +339,12 @@ class TestEncode:
                 id="list-brackets",
             ),
             pytest.param(
-                {"a": ["b", "c", "d"]}, EncodeOptions(list_format=ListFormat.COMMA), "a=b%2Cc%2Cd", id="list-comma"
+                {"a": ["b", "c", "d"]}, EncodeOptions(list_format=ListFormat.COMMA), "a=b,c,d", id="list-comma"
             ),
             pytest.param(
                 {"a": ["b", "c", "d"]},
                 EncodeOptions(list_format=ListFormat.COMMA, comma_round_trip=True),
-                "a=b%2Cc%2Cd",
+                "a=b,c,d",
                 id="list-comma-round-trip",
             ),
             pytest.param({"a": ["b", "c", "d"]}, None, "a%5B0%5D=b&a%5B1%5D=c&a%5B2%5D=d", id="default-list-format"),
@@ -488,7 +488,7 @@ class TestEncode:
             pytest.param(
                 {"a": [",", "", "c,d%"]},
                 EncodeOptions(encode=True, encode_values_only=False, list_format=ListFormat.COMMA),
-                "a=%2C%2C%2Cc%2Cd%25",
+                "a=%2C,,c%2Cd%25",
                 id="all-comma",
             ),
             pytest.param(
@@ -1268,7 +1268,7 @@ class TestEncode:
             pytest.param(
                 {"a": [datetime(2024, 1, 2), "x"]},
                 {"list_format": ListFormat.COMMA},
-                "a=2024-01-02%2Cx",
+                "a=2024-01-02,x",
                 id="comma-date",
             ),
         ],
@@ -1716,7 +1716,7 @@ class TestEncodesAListValueWithOneItemVsMultipleItems:
             pytest.param(
                 {"a": ["c,d", "e"]},
                 EncodeOptions(list_format=ListFormat.COMMA),
-                "a=c%2Cd%2Ce",
+                "a=c%2Cd,e",
                 id="default-comma-no-roundtrip",
             ),
             pytest.param(
@@ -1728,7 +1728,7 @@ class TestEncodesAListValueWithOneItemVsMultipleItems:
             pytest.param(
                 {"a": ["c,d", "e"]},
                 EncodeOptions(list_format=ListFormat.COMMA, comma_round_trip=True),
-                "a=c%2Cd%2Ce",
+                "a=c%2Cd,e",
                 id="default-comma-roundtrip",
             ),
         ],
@@ -2761,8 +2761,9 @@ class TestRuleCEncodeParity:
             ("b c", Charset.LATIN1, Format.WHATWG),
             ("d+e", Charset.LATIN1, Format.WHATWG),
         ]
-        # Default encode_values_only=False still encodes joined comma separators as %2C in v6.17.1
-        assert encode({"a": ["b", "c"]}, EncodeOptions(list_format=ListFormat.COMMA)) == "a=b%2Cc"
+        # Node qs 6.17.2 writes the separator as a literal comma even without encode_values_only; each item is encoded
+        assert encode({"a": ["b", "c"]}, EncodeOptions(list_format=ListFormat.COMMA)) == "a=b,c"
+        assert encode({"a": ["b,c", "d"]}, EncodeOptions(list_format=ListFormat.COMMA)) == "a=b%2Cc,d"
 
     def test_u10_encode_dot_in_keys_preserves_structural_separators_at_depth_3(self) -> None:
         data = {"a.b": {"c.d": {"e.f": "x"}}}

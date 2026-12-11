@@ -296,6 +296,53 @@ def _pop_current_node(state: CycleState, node_key: t.Any) -> None:
         del state.entries[key_id]
 
 
+def _comma_leaf_text(item: t.Any, serialize_date: t.Union[t.Callable[[datetime], t.Optional[str]], str]) -> str:
+    """Return the text a scalar contributes when a nested list is joined into a comma item."""
+    if item is None:
+        return ""
+    if isinstance(item, datetime):
+        return str(serialize_date(item)) if callable(serialize_date) else item.isoformat()
+    return Utils.normalize_comma_elem(item)
+
+
+def _join_nested_comma_item(
+    items: t.Union[t.List[t.Any], t.Tuple[t.Any, ...]],
+    serialize_date: t.Union[t.Callable[[datetime], t.Optional[str]], str],
+) -> str:
+    """Join a list nested in a comma list the way JavaScript ``Array.prototype.join`` does.
+
+    Nested lists are flattened into one comma-separated text, an empty list is an empty entry, a list that is
+    already being joined (a cycle) is an empty entry, and ``None`` is empty. Dates use ``serialize_date``.
+    """
+    parts: t.List[str] = []
+    stack: t.List[t.Iterator[t.Any]] = [iter(items)]
+    active: t.List[int] = [id(items)]
+    while stack:
+        for entry in stack[-1]:
+            if isinstance(entry, (list, tuple)):
+                if not entry or id(entry) in active:
+                    parts.append("")
+                    continue
+                active.append(id(entry))
+                stack.append(iter(entry))
+                break
+            parts.append(_comma_leaf_text(entry, serialize_date))
+        else:
+            stack.pop()
+            active.pop()
+    return ",".join(parts)
+
+
+def _comma_item_texts(
+    items: t.Iterable[t.Any],
+    serialize_date: t.Union[t.Callable[[datetime], t.Optional[str]], str],
+) -> t.List[t.Any]:
+    """Flatten nested lists in a comma list's items to joined text; ``None`` entries stay ``None``."""
+    return [
+        _join_nested_comma_item(item, serialize_date) if isinstance(item, (list, tuple)) else item for item in items
+    ]
+
+
 _INDICES_GENERATOR: t.Callable[[str, t.Optional[str]], str] = ListFormat.INDICES.generator
 _BRACKETS_GENERATOR: t.Callable[[str, t.Optional[str]], str] = ListFormat.BRACKETS.generator
 _REPEAT_GENERATOR: t.Callable[[str, t.Optional[str]], str] = ListFormat.REPEAT.generator
@@ -851,6 +898,8 @@ def _encode(
                     )
                     if isinstance(obj, bool):
                         value_part = "true" if obj else "false"
+                    elif frame.pre_encoded is not None and obj == frame.pre_encoded:
+                        value_part = frame.pre_encoded
                     else:
                         value_part = frame.encoder(obj, frame.charset, frame.format)
                     result_token = f"{frame.formatter(key_value)}={frame.formatter(value_part)}"
@@ -893,19 +942,25 @@ def _encode(
                     comma_items = [item for item in comma_items if item is not None]
                 comma_effective_length = len(comma_items)
 
-                if frame.encode_values_only and callable(frame.encoder):
-                    encoded_items = [
-                        None if item is None else frame.encoder(item, frame.charset, frame.format)
-                        for item in comma_items
-                    ]
-                    obj_keys_value: str = ",".join("" if e is None else str(e) for e in encoded_items)
+                # Each item is encoded on its own and the separator is a literal comma, as in Node qs 6.17.2.
+                # An entry that is a nested list joins into one item first, so its own commas are encoded.
+                comma_texts: t.List[t.Any] = _comma_item_texts(comma_items, frame.serialize_date)
+                if callable(frame.encoder):
+                    obj_keys_value: str = ",".join(
+                        "" if item is None else str(frame.encoder(item, frame.charset, frame.format))
+                        for item in comma_texts
+                    )
                 else:
-                    obj_keys_value = ",".join(Utils.normalize_comma_elem(e) for e in comma_items)
+                    obj_keys_value = ",".join(Utils.normalize_comma_elem(e) for e in comma_texts)
 
-                if comma_items:
-                    frame.obj_keys = [{"value": obj_keys_value if obj_keys_value else None}]
-                else:
+                if not comma_items:
                     frame.obj_keys = [{"value": UNDEFINED}]
+                elif comma_effective_length == 1 and comma_items[0] is None:
+                    frame.obj_keys = [{"value": None}]
+                else:
+                    # An array of only "" is the empty string, not null (`a=`, not a bare `a` or nothing).
+                    frame.obj_keys = [{"value": obj_keys_value}]
+                    frame.child_pre_encoded = obj_keys_value if callable(frame.encoder) else None
             elif filter_is_sequence:
                 filter_keys: t.Sequence[t.Union[str, int]] = t.cast(t.Sequence[t.Union[str, int]], filter_opt)
                 frame.obj_keys = list(filter_keys)
@@ -1069,6 +1124,7 @@ def _encode(
                     cycle_level=(
                         (frame.cycle_level + 1) if use_legacy_cycle_state and frame.cycle_level is not None else None
                     ),
+                    pre_encoded=frame.child_pre_encoded,
                 )
             )
             continue

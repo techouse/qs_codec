@@ -731,6 +731,11 @@ Set :py:attr:`comma_compact_nulls <qs_codec.models.encode_options.EncodeOptions.
 format when you'd like to drop ``None`` entries instead of keeping empty slots (e.g.
 ``[True, False, None, True]`` becomes ``true,false,true``).
 
+With ``COMMA``, each item is encoded on its own and the separator between items is a literal ``,``
+(``{'a': ['b,c', 'd']}`` becomes ``a=b%2Cc,d``), so a comma inside an item is still written as ``%2C``. A ``list`` nested in
+a comma list is joined into one item first, with its own commas written as ``%2C``. An array of only ``''`` writes ``a=``
+(it is not treated as ``None``). Decode such a query string with ``DecodeOptions(comma=True)``.
+
 :py:attr:`BRACKETS <qs_codec.enums.list_format.ListFormat.BRACKETS>` notation is used for encoding ``dict``\s by default:
 
 .. code:: python

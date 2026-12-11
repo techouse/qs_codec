@@ -1,7 +1,16 @@
 ## Unreleased
 
+* [FIX] `ListFormat.COMMA` encodes each item on its own and writes the separator as a literal comma, as Node `qs` 6.17.2 does: `{'a': ['b', 'c']}` is `a=b,c` instead of `a=b%2Cc`, and `{'a': ['c,d', 'e']}` is `a=c%2Cd,e`; this applies to every `format`, to both charsets, to custom `encoder`s (which now receive each item rather than the joined text) and with or without `encode_values_only`
+* [FIX] `ListFormat.COMMA`: a list of only `''` is the empty string (`a=`), not `None` (it used to write a bare `a` with `strict_null_handling`, or nothing); `['', '']` is `a=,`
+* [FIX] `ListFormat.COMMA`: a `list` nested in a comma list is joined into one item (`[[1, 2], 3]` is `a=1%2C2,3`, and `a=1,2,3` with `encode=False`) instead of being written with Python's `list` repr, and a `datetime` inside it is written with `serialize_date`
 * [FIX] encode `(` and `)` as `%28`/`%29` in ISO-8859-1 mode in every `format` (`RFC1738` used to leave them as they were)
 * [FIX] write a character above `U+FFFF` as one numeric entity of its code point in ISO-8859-1 mode (`😀` is `%26%23128512%3B`, not two surrogate-half entities), and a lone surrogate as `U+FFFD`
+
+### Upgrade Notes (`1.7.1` → next release)
+
+- **Comma lists on the wire.** `ListFormat.COMMA` no longer writes `%2C` between items. A consumer that splits on the literal `%2C` must split on `,` instead (then percent-decode each item); `decode(..., DecodeOptions(comma=True))` already does that. There is no switch to keep the old output. If you need it, join the items yourself and encode the `str`.
+- **Custom encoders with comma lists.** A custom `encoder` is called once per item (and once for the key), not once with the joined text.
+- **ISO-8859-1.** Output for characters above `U+FFFF` changes from two surrogate-half entities to one entity (`%26%2355357%3B%26%2356832%3B` becomes `%26%23128512%3B`); the decoder still reads both, see the decode notes below.
 
 ## 1.7.1
 
