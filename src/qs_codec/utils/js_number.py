@@ -7,7 +7,7 @@ import typing as t
 def format_float(value: float) -> str:
     """Return ``value`` formatted like JavaScript ``String(x)``.
 
-    The digits are the shortest that round-trip (Python's ``repr``). Numbers from ``1e-6`` up to ``1e21`` use plain
+    The digits are the shortest that round-trip (Python's ``repr``). Numbers with ``1e-6 <= |x| < 1e21`` use plain
     notation without a trailing ``.0``; others use a lower-case exponent with an explicit sign (``1e+21``, ``1e-7``).
     ``-0.0`` becomes ``"0"``, and ``nan``/``inf`` become ``"NaN"``/``"Infinity"``.
     """
