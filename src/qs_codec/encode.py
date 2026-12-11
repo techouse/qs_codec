@@ -568,7 +568,7 @@ def _try_encode_linear_chain(
             return None
 
         _push_current_node(cycle_state, current_id, current_depth, step, current_depth == root_level)
-        path_segments.append(f"[{raw_key!s}]")
+        path_segments.append(f"[{to_js_string(raw_key)}]")
         current_depth += 1
 
 

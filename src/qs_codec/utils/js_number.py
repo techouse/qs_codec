@@ -7,20 +7,21 @@ import typing as t
 def format_float(value: float) -> str:
     """Return ``value`` formatted like JavaScript ``String(x)``.
 
-    The digits are the shortest that round-trip (Python's ``repr``). Numbers from ``1e-7`` up to ``1e21`` use plain
+    The digits are the shortest that round-trip (Python's ``repr``). Numbers from ``1e-6`` up to ``1e21`` use plain
     notation without a trailing ``.0``; others use a lower-case exponent with an explicit sign (``1e+21``, ``1e-7``).
     ``-0.0`` becomes ``"0"``, and ``nan``/``inf`` become ``"NaN"``/``"Infinity"``.
     """
-    if math.isnan(value):
+    # Work on a plain float: this accepts ints (allowed by the float annotation) and keeps a float subclass's own
+    # repr, abs or comparisons (e.g. numpy scalars) out of the result. Its repr gives the shortest round-trip digits.
+    number = float(value)
+    if math.isnan(number):
         return "NaN"
-    if math.isinf(value):
-        return "Infinity" if value > 0 else "-Infinity"
-    if value == 0:
+    if math.isinf(number):
+        return "Infinity" if number > 0 else "-Infinity"
+    if number == 0:
         return "0"
 
-    # float() turns an int (allowed by the float annotation) or a float subclass whose own repr differs (e.g. numpy
-    # scalars) into a plain float, whose repr gives the shortest round-trip digits.
-    mantissa, _, exp_text = repr(float(abs(value))).partition("e")
+    mantissa, _, exp_text = repr(abs(number)).partition("e")
     integer_part, _, fraction = mantissa.partition(".")
     all_digits: str = integer_part + fraction
     significant: str = all_digits.lstrip("0")
@@ -41,7 +42,7 @@ def format_float(value: float) -> str:
         significand: str = digits if k == 1 else f"{digits[0]}.{digits[1:]}"
         text = f"{significand}e{'-' if power < 0 else '+'}{abs(power)}"
 
-    return f"-{text}" if value < 0 else text
+    return f"-{text}" if number < 0 else text
 
 
 def to_js_string(value: t.Any) -> str:

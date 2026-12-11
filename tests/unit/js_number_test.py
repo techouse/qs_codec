@@ -1,6 +1,7 @@
 """Floats are written like JavaScript ``String(x)``. Expected values come from Node (``String(x)`` and qs 6.17.1)."""
 
 import typing as t
+from collections import UserDict
 
 import pytest
 
@@ -53,6 +54,16 @@ class TestFormatFloat:
 
         assert format_float(MyFloat(1e20)) == "100000000000000000000"
 
+    def test_ignores_float_subclass_arithmetic(self) -> None:
+        class OddFloat(float):
+            def __abs__(self) -> float:
+                return 1.0
+
+            def __lt__(self, other: object) -> bool:
+                return True
+
+        assert format_float(OddFloat(1e20)) == "100000000000000000000"
+
     def test_accepts_ints(self) -> None:
         assert format_float(5) == "5"
         assert format_float(-(10**21)) == "-1e+21"
@@ -103,6 +114,11 @@ class TestEncodeFloats:
         assert (
             encode({"a": {1e20: "x", 2.5: "y"}}, EncodeOptions(encode=False)) == "a[100000000000000000000]=x&a[2.5]=y"
         )
+
+    def test_formats_float_keys_in_nested_user_dicts(self) -> None:
+        data = {"a": UserDict({"b": UserDict({1e20: "x"})})}
+        assert encode(data, EncodeOptions(encode=False)) == "a[b][100000000000000000000]=x"
+        assert encode(data) == "a%5Bb%5D%5B100000000000000000000%5D=x"
 
     def test_default_encoder_formats_floats(self) -> None:
         assert EncodeUtils.encode(1e21) == "1e%2B21"
