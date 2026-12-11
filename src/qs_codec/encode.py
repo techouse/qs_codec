@@ -449,7 +449,7 @@ def _try_encode_linear_chain_plain_dict(
 
         if isinstance(current, (Decimal, Enum)):
             path = formatter_fn("".join(path_parts))
-            return [f"{path}={formatter_fn(str(current))}"]
+            return [f"{path}={formatter_fn(to_js_string(current))}"]
 
         return None
 
@@ -544,7 +544,7 @@ def _try_encode_linear_chain(
             return [f"{formatter_fn(path)}={formatter_fn(value_str)}"]
 
         if isinstance(current, (Decimal, Enum)):
-            value_str = str(current)
+            value_str = to_js_string(current)
             path = prefix_value + "".join(path_segments)
             return [f"{formatter_fn(path)}={formatter_fn(value_str)}"]
 

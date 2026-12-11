@@ -1,8 +1,9 @@
 """Floats are written like JavaScript ``String(x)``. Expected values come from Node (``String(x)`` and qs 6.17.1)."""
 
+import functools
 import typing as t
 from collections import UserDict
-from enum import Enum
+from enum import Enum, IntEnum, IntFlag
 
 import pytest
 
@@ -119,18 +120,93 @@ class TestEncodeFloats:
             encode({"a": {1e20: "x", 2.5: "y"}}, EncodeOptions(encode=False)) == "a[100000000000000000000]=x&a[2.5]=y"
         )
 
-    def test_keeps_float_enum_members_as_enums(self) -> None:
+    def test_writes_number_enum_members_as_numbers(self) -> None:
+        class Amount(float, Enum):
+            WHOLE = 2.0
+            BIG = 1e20
+
+        assert to_js_string(Amount.WHOLE) == "2"
+        assert to_js_string(Amount.BIG) == "100000000000000000000"
+        # The single-key chain fast path, the generic traversal, UserDict chains, comma lists and keys agree.
+        assert encode({"a": {"b": Amount.WHOLE}}, EncodeOptions(encode=False)) == "a[b]=2"
+        assert encode({"a": {"b": Amount.WHOLE, "c": 1}}, EncodeOptions(encode=False)) == "a[b]=2&a[c]=1"
+        assert encode({"a": UserDict({"b": Amount.WHOLE})}) == "a%5Bb%5D=2"
+        assert (
+            encode({"a": [Amount.WHOLE, Amount.BIG]}, EncodeOptions(list_format=ListFormat.COMMA, encode=False))
+            == "a=2,100000000000000000000"
+        )
+        assert encode({"a": {Amount.WHOLE: "x"}}, EncodeOptions(encode=False)) == "a[2]=x"
+        assert encode({"a": Amount.BIG}) == "a=100000000000000000000"
+
+    def test_treats_a_copied_enum_str_as_the_default(self) -> None:
+        # On PyPy, whose float and int define __str__, enum copies Enum.__str__ into the class itself.
+        class Amount(float, Enum):
+            WHOLE = 2.0
+            __str__ = Enum.__str__
+
+        assert str(Amount.WHOLE) == "Amount.WHOLE"
+        assert to_js_string(Amount.WHOLE) == "2"
+
+    def test_writes_int_enum_members_as_numbers_on_every_python(self) -> None:
+        # str() of an IntEnum or IntFlag member is "2" on Python 3.11+ but "Count.TWO" before; an int mix-in is
+        # always "Count.TWO". All of them are written as the number.
+        class Count(IntEnum):
+            TWO = 2
+
+        class Plain(int, Enum):
+            TWO = 2
+
+        class Perm(IntFlag):
+            R = 1
+            W = 2
+
+        for member, expected in ((Count.TWO, "2"), (Plain.TWO, "2"), (Perm.R | Perm.W, "3")):
+            assert to_js_string(member) == expected
+            assert encode({"a": member}) == f"a={expected}"
+            assert encode({"a": {"b": member}}, EncodeOptions(encode=False)) == f"a[b]={expected}"
+            assert encode({"a": [member]}, EncodeOptions(list_format=ListFormat.COMMA)) == f"a={expected}"
+
+    def test_keeps_a_custom_enum_str(self) -> None:
         class Amount(float, Enum):
             WHOLE = 2.0
 
-        assert to_js_string(Amount.WHOLE) == "Amount.WHOLE"
-        # The single-key chain fast path and the generic traversal agree.
-        assert encode({"a": {"b": Amount.WHOLE}}, EncodeOptions(encode=False)) == "a[b]=Amount.WHOLE"
-        assert encode({"a": {"b": Amount.WHOLE, "c": 1}}, EncodeOptions(encode=False)) == "a[b]=Amount.WHOLE&a[c]=1"
-        assert encode({"a": UserDict({"b": Amount.WHOLE})}) == "a%5Bb%5D=Amount.WHOLE"
+            def __str__(self) -> str:
+                return self.name.lower()
+
+        class Base(IntEnum):
+            def __str__(self) -> str:
+                return f"#{int(self)}"
+
+        class Count(Base):
+            TWO = 2
+
+        assert encode({"a": Amount.WHOLE, "b": Count.TWO}, EncodeOptions(encode=False)) == "a=whole&b=#2"
+        assert encode({"a": {"b": Amount.WHOLE}}, EncodeOptions(encode=False)) == "a[b]=whole"
+
+    def test_keeps_a_custom_enum_str_wrapped_with_enums_metadata(self) -> None:
+        # functools.wraps copies Enum.__str__'s __module__ ("enum") and name onto the override.
+        class Count(IntEnum):
+            TWO = 2
+
+            @functools.wraps(Enum.__str__)
+            def __str__(self) -> str:
+                return "custom-two"
+
+        assert Count.__str__.__module__ == "enum"
+        assert to_js_string(Count.TWO) == "custom-two"
+        assert encode({"a": Count.TWO}, EncodeOptions(encode=False)) == "a=custom-two"
+
+    def test_keeps_other_enum_members_as_str(self) -> None:
+        class Color(Enum):
+            RED = 1
+
+        class Letter(str, Enum):
+            A = "a"
+
+        assert to_js_string(Color.RED) == "Color.RED"
+        assert to_js_string(Letter.A) == str(Letter.A)
         assert (
-            encode({"a": [Amount.WHOLE, 2.0]}, EncodeOptions(list_format=ListFormat.COMMA, encode=False))
-            == "a=Amount.WHOLE,2"
+            encode({"a": Color.RED, "b": {"c": Color.RED}}, EncodeOptions(encode=False)) == "a=Color.RED&b[c]=Color.RED"
         )
 
     def test_formats_float_keys_in_nested_user_dicts(self) -> None:

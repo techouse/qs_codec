@@ -135,6 +135,7 @@ class EncodeUtils:
         - `bool` values are lower-cased (`"true"` / `"false"`).
         - `str` passes through.
         - `float` values are formatted like JavaScript `String(x)` (`1e20` -> `100000000000000000000`).
+        - `Enum` members that are numbers are written as that number unless their class defines `__str__`.
         - All other supported scalars use `str(value)`.
         """
         if isinstance(value, bytes):
