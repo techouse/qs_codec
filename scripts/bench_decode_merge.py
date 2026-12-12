@@ -84,6 +84,15 @@ def comma_groups(n: int) -> str:
     return _query(f"a={i},{i + 1}" for i in range(n))
 
 
+def nested_far_pairs(n: int) -> str:
+    # two writes per list, at an index that grows with the input
+    return _query(f"a[{i}][{n * 8}]=x&a[{i}][{n * 8 - 1}]=y" for i in range(n // 2))
+
+
+def nested_far_after_push(n: int) -> str:
+    return _query(f"a[{i}][]=x&a[{i}][{n * 8}]=y" for i in range(n // 2))
+
+
 def flat_keys(n: int) -> str:
     return _query(f"k{i}=v" for i in range(n))
 
@@ -107,6 +116,8 @@ WORKLOADS: Tuple[Workload, ...] = (
     Workload("reversed", "a[n-1]&...&a[0] descending", reversed_indices, {"list_limit": HIGH_LIMIT}),
     Workload("sparse", "a[0]&a[3]&a[6]&... (holes)", sparse, {"list_limit": HIGH_LIMIT}),
     Workload("nested_lists", "a[i][j] (50 columns)", nested_lists, {"list_limit": HIGH_LIMIT}),
+    Workload("far_pairs", "a[i][8n]&a[i][8n-1] (two writes per list)", nested_far_pairs, {"list_limit": HIGH_LIMIT}),
+    Workload("far_after_push", "a[i][]&a[i][8n]", nested_far_after_push, {"list_limit": HIGH_LIMIT}),
     Workload("mixed", "a=&a[kN]= alternating scalar/container", mixed_scalar_container, {"list_limit": HIGH_LIMIT}),
     Workload("flat_keys", "k0=v&k1=v&... distinct top-level keys", flat_keys, {}),
     Workload("nested_keys", "a[k0]=v&a[k1]=v&... distinct keys under one parent", nested_keys, {}),
