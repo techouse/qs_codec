@@ -9,6 +9,7 @@ from datetime import datetime
 import pytest
 
 from qs_codec import Charset, DecodeKind, DecodeOptions, Duplicates, EncodeOptions, Format, ListFormat, decode, encode
+from qs_codec.models.overflow_dict import OverflowDict
 
 
 class TestLatin1Encoding:
@@ -356,3 +357,127 @@ class TestDecoderReturningNone:
         assert decode("a=1&drop&b", options) == {"a": "1", "b": ""}
         assert decode("a=1&drop&also-drop=x", options) == {"a": "1"}
         assert decode("drop=1&a", options) == {"a": ""}
+
+
+def _comma_decode(limit: int, **kwargs: t.Any) -> DecodeOptions:
+    return DecodeOptions(comma=True, list_limit=limit, **kwargs)
+
+
+class TestOverflowedListMerging:
+    """Values merged into a list that went past ``list_limit`` (upstream ``50ce9607``, ``39218d29``, ``8aa63ecc``)."""
+
+    def test_bracket_pushes_keep_filling_the_overflowed_list(self) -> None:
+        assert decode("a[]=1&a[]=2&a[]=3&a[]=4", DecodeOptions(list_limit=2)) == {
+            "a": {"0": "1", "1": "2", "2": "3", "3": "4"}
+        }
+
+    def test_bracket_value_joins_an_overflowed_comma_group(self) -> None:
+        assert decode("a=1,2,3&a[]=4", _comma_decode(2)) == {"a": {"0": "1", "1": "2", "2": "3", "3": "4"}}
+        assert decode("a[]=x&a=1,2,3", _comma_decode(2)) == {"a": {"0": "x", "1": "1", "2": "2", "3": "3"}}
+
+    def test_oversized_comma_group_is_spread_after_an_existing_value(self) -> None:
+        assert decode("a=x&a=y,z", _comma_decode(1)) == {"a": {"0": "x", "1": "y", "2": "z"}}
+        assert decode("a=1,2,3&a=4,5,6", _comma_decode(2)) == {"a": {str(i): str(i + 1) for i in range(6)}}
+
+    def test_comma_group_in_an_empty_bracket_stays_one_element(self) -> None:
+        assert decode("a[]=x&a[]=y,z", _comma_decode(0)) == {"a": {"0": "x", "1": ["y", "z"]}}
+
+    def test_object_input_comma_value_past_the_limit_is_an_overflow_mapping(self) -> None:
+        result = decode({"a": "y,z", "b": "x"}, _comma_decode(1))
+        assert result == {"a": {"0": "y", "1": "z"}, "b": "x"}
+        assert isinstance(result["a"], OverflowDict)
+        assert decode({"a[0]": "y,z,w"}, _comma_decode(2)) == {"a": [{"0": "y", "1": "z", "2": "w"}]}
+
+    def test_object_input_comma_value_past_the_strict_limit_raises(self) -> None:
+        with pytest.raises(ValueError, match="List limit exceeded"):
+            decode({"a": "y,z"}, _comma_decode(1, raise_on_limit_exceeded=True))
+
+
+class TestIndexPastTheLimit:
+    """An index past ``list_limit`` stays the key it was given (upstream ``ef0610ee``, ``125cb24c``)."""
+
+    def test_plain_value_before_an_index_past_the_limit(self) -> None:
+        assert decode("a=y&a[21]=x") == {"a": {"0": "y", "21": "x"}}
+        assert decode("a=1&a[5]=2", DecodeOptions(list_limit=2)) == {"a": {"0": "1", "5": "2"}}
+
+    def test_plain_value_after_an_index_past_the_limit(self) -> None:
+        assert decode("a[21]=x&a=y") == {"a": {"21": "x", "22": "y"}}
+
+    def test_pushes_after_a_sparse_overflow_use_the_next_free_index(self) -> None:
+        assert decode("a[0]=x&a[19]=y&a[]=z", DecodeOptions(list_limit=2)) == {"a": {"0": "x", "19": "y", "20": "z"}}
+        assert decode("a[5]=x&a[]=y&a[]=z", DecodeOptions(list_limit=3)) == {"a": {"0": "y", "1": "z", "5": "x"}}
+
+    def test_holes_do_not_count_toward_the_limit(self) -> None:
+        assert decode("a[1]=x&a=y", DecodeOptions(list_limit=2)) == {"a": ["x", "y"]}
+        assert decode("a=s&a[1]=x", DecodeOptions(list_limit=2, raise_on_limit_exceeded=True)) == {"a": ["s", "x"]}
+
+
+class TestFalsyValuesMerge:
+    """A falsy value that meets another value is kept (upstream ``c388d277``, #651)."""
+
+    @pytest.mark.parametrize(
+        "query, expected",
+        [
+            ("m[a]=1&m", {"m": [{"a": "1"}, ""]}),
+            ("m[a]=1&m=0", {"m": [{"a": "1"}, "0"]}),
+            ("m=&m[a]=1", {"m": ["", {"a": "1"}]}),
+            ("a=0&a[b]=1", {"a": ["0", {"b": "1"}]}),
+        ],
+    )
+    def test_query_string(self, query: str, expected: t.Mapping[str, t.Any]) -> None:
+        assert decode(query) == expected
+
+    def test_null_from_strict_null_handling_is_kept(self) -> None:
+        assert decode("m[a]=1&m", DecodeOptions(strict_null_handling=True)) == {"m": [{"a": "1"}, None]}
+
+    @pytest.mark.parametrize(
+        "source, expected",
+        [
+            ({"a[0]": "x", "a": 0}, {"a": ["x", 0]}),
+            ({"a[b]": 1, "a": "", "c": False}, {"a": [{"b": 1}, ""], "c": False}),
+        ],
+    )
+    def test_object_input(self, source: t.Mapping[str, t.Any], expected: t.Mapping[str, t.Any]) -> None:
+        assert decode(source) == expected
+
+    def test_legacy_non_strict_merge_still_ignores_a_falsy_scalar_for_a_mapping(self) -> None:
+        # Declared divergence (S3_84): with `strict_merge=False` only a non-empty string becomes a key of the mapping.
+        assert decode("a[b]=c&a=", DecodeOptions(strict_merge=False)) == {"a": {"b": "c"}}
+        assert decode("a[b]=c&a", DecodeOptions(strict_merge=False, strict_null_handling=True)) == {"a": {"b": "c"}}
+        assert decode("a[b]=c&a=d", DecodeOptions(strict_merge=False)) == {"a": {"b": "c", "d": True}}
+
+
+class TestStrictMergeConflicts:
+    """``strict_merge`` conflicts append in either order (upstream ``a1810d0d``)."""
+
+    def test_object_first(self) -> None:
+        assert decode("a[b]=1&a=x&a[c]=2") == {"a": {"0": {"b": "1"}, "1": "x", "c": "2"}}
+        assert decode("a[b]=1&a=x&[a]=3&a[c]=2") == {"a": {"0": {"b": "1"}, "1": "x", "2": "3", "c": "2"}}
+
+    def test_primitive_first(self) -> None:
+        assert decode("a=x&a[b]=1&a[c]=2&[a]=3") == {"a": {"0": "x", "1": {"b": "1"}, "2": "3", "c": "2"}}
+
+    def test_a_single_conflict_stays_a_list(self) -> None:
+        assert decode("a=x&a[b]=1") == {"a": ["x", {"b": "1"}]}
+
+    def test_strict_limit_applies_to_the_appended_conflicts(self) -> None:
+        with pytest.raises(ValueError, match="List limit exceeded"):
+            decode("a=p&a[z]=o&a[y]=q&[a]=r", DecodeOptions(list_limit=2, raise_on_limit_exceeded=True))
+
+
+class TestOpaqueAndCyclicObjectInput:
+    """Object input merges (upstream ``5f35b1a6``, ``32d0ea54``)."""
+
+    def test_opaque_value_sharing_a_key_with_a_bracket_key_is_kept_as_a_value(self) -> None:
+        moment = datetime(1970, 1, 1)
+        assert decode({"a": moment, "a[b]": "x"}) == {"a": [moment, {"b": "x"}]}
+        assert decode({"a[b]": "x", "a": moment}) == {"a": [{"b": "x"}, moment]}
+        assert decode({"a[0]": "x", "a": moment}) == {"a": ["x", moment]}
+        assert decode({"a": "x", "a[]": moment}) == {"a": ["x", moment]}
+
+    def test_cyclic_object_input_merge_terminates(self) -> None:
+        cyclic: t.Dict[str, t.Any] = {"x": 1}
+        cyclic["me"] = cyclic
+        result = decode({"a": cyclic, "a[y]": 2})
+        assert sorted(result["a"]) == ["me", "x", "y"]
+        assert result["a"]["x"] == 1 and result["a"]["y"] == 2

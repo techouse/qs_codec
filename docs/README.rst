@@ -470,8 +470,8 @@ With ``comma=True``, raw query-string comma values on non-``[]=`` keys (both
 flat ``a=1,2,3,4`` and nested ``a[b]=1,2,3,4``) promote to numeric-keyed
 mappings above ``list_limit`` when ``raise_on_limit_exceeded=False`` (whereas on
 pre-tokenized ``Mapping`` inputs, ``qs.decode({'a': '1,2,3,4'}, DecodeOptions(comma=True, list_limit=3))``
-keeps ``{'a': ['1', '2', '3', '4']}`` in soft mode, matching Node.js ``qs``;
-``raise_on_limit_exceeded=True`` raises ``ValueError`` in both modes). A value
+converts to ``{'a': {'0': '1', '1': '2', '2': '3', '3': '4'}}`` the same way, matching
+Node.js ``qs``; ``raise_on_limit_exceeded=True`` raises ``ValueError`` in both modes). A value
 assigned through ``[]=`` counts as one outer list element, so
 ``a[]=b,c&a[]=d`` decodes to ``{'a': [['b', 'c'], 'd']}``, whereas flat
 ``a=b,c&a=d`` decodes to ``{'a': ['b', 'c', 'd']}``. Without raising, an
@@ -481,10 +481,15 @@ group raises too. ``list_limit`` applies independently to the lists the decoder
 builds or grows. Lists already present in mapping input are not recursively
 checked. Scalars and explicitly allowed empty lists (``a[]=`` with
 ``allow_empty_lists=True``) remain accepted even when ``list_limit <= 0``.
-When duplicate comma values extend an already-overflowed numeric-keyed mapping,
-an incoming list or tuple spreads into successive numeric keys. If a later comma
-group also exceeds ``list_limit``, it becomes an overflow mapping stored under
-one key instead. Bracketed comma groups in raw query strings remain one nested
+A numeric-keyed overflow mapping stands for a list past the limit, so whatever
+joins it is appended after its highest index: a later value (``a[]=x``), a later
+comma group (``a=x&a=y,z``), and an oversized comma group appended to another
+one all spread into successive numeric keys of the same mapping. An index
+written past the limit (``a[21]=x``) stays the key it was given, whether a
+plain value comes before it (``a=y&a[21]=x`` is ``{'a': {'0': 'y', '21': 'x'}}``)
+or after it. Empty strings, ``0``, ``False`` and ``None`` are values like any
+other when they meet an existing value, so ``m[a]=1&m=`` decodes to
+``{'m': [{'a': '1'}, '']}``. Bracketed comma groups in raw query strings remain one nested
 value apiece (whereas on pre-tokenized ``Mapping`` inputs, ``qs.decode({'a[]': 'b,c'}, DecodeOptions(comma=True))``
 returns ``{'a': ['b', 'c']}``, matching Node.js ``qs``).
 
@@ -1207,8 +1212,9 @@ Security & compatibility notes (``qs`` v6.17.1)
   ``"length"`` keys or JS ``Array.prototype`` members (Decision D10); and under
   ``strict_merge=False``, non-string scalar sources merging into an ordinary
   (non-overflow) mapping that are not merge no-ops (merge no-ops are ``None``,
-  ``Undefined``, ``False``, ``0``, ``0.0``, ``NaN``, and ``""``; overflow
-  mappings append at the next numeric index) preserve the ``1.x``
+  ``False``, ``0``, ``0.0``, ``NaN``, and ``""``; with the default
+  ``strict_merge=True`` they are values to keep, as in Node.js ``qs`` 6.17.2;
+  overflow mappings append at the next numeric index) preserve the ``1.x``
   ``[target, source]`` wrapping behavior while enforcing ``list_limit`` and
   ``raise_on_limit_exceeded`` (degrading to ``OverflowDict`` in soft mode or
   raising ``ValueError`` in strict mode).

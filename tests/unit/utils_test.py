@@ -643,18 +643,18 @@ class TestUtils:
 
         result = Utils.merge(target, ["x"], DecodeOptions(list_limit=1))
 
-        assert result == {"0": {"0": "1", "1": "x"}, "1": "2"}
+        # A list merged into an overflow mapping merges position by position: `x` takes the taken index 0, so it
+        # is appended after the highest index (Node qs 6.17.2).
+        assert result == {"0": "1", "1": "2", "2": "x"}
         assert isinstance(result, OverflowDict)
-        assert isinstance(result["0"], OverflowDict)
 
     def test_merge_combines_list_target_with_overflow_source_by_index(self) -> None:
         source = OverflowDict({"0": "1", "1": "2"})
 
         result = Utils.merge(["x"], source, DecodeOptions(list_limit=1))
 
-        assert result == {"0": {"0": "x", "1": "1"}, "1": "2"}
+        assert result == {"0": "x", "1": "1", "2": "2"}
         assert isinstance(result, OverflowDict)
-        assert isinstance(result["0"], OverflowDict)
 
     def test_merge_combines_mapping_target_with_list_by_index(self) -> None:
         target = {"0": "1", "1": "2", "2": "z"}
@@ -916,9 +916,9 @@ class TestUtils:
         b = OverflowDict({"0": "y"})
         combined = Utils.combine(a, b)
         assert isinstance(combined, OverflowDict)
-        assert combined["0"] == "x"
-        assert combined["1"] == {"0": "y"}
-        assert len(combined) == 2
+        # an overflow mapping on the right is spread after the one on the left
+        assert combined == {"0": "x", "1": "y"}
+        assert combined.max_index == 1
 
     def test_compact_removes_undefined_entries_and_avoids_cycles(self) -> None:
         root: t.Dict[str, t.Any] = {
@@ -1219,11 +1219,11 @@ class TestUtils:
 
     def test_merge_source_is_overflow_dict_into_list(self) -> None:
         target = ["a"]
-        # source has key '0', which collides with target's index 0
+        # source has key '0', which collides with target's index 0: the second scalar goes after the highest index
         source = OverflowDict({"0": "b"})
         result = Utils.merge(target, source)  # type: ignore[arg-type]
         assert isinstance(result, OverflowDict)
-        assert result == {"0": ["a", "b"]}
+        assert result == {"0": "a", "1": "b"}
 
     def test_merge_overflow_dict_with_mapping_preserves_overflow(self) -> None:
         target = OverflowDict({"0": "a"})
@@ -1296,18 +1296,21 @@ class TestUtils:
         assert result == {"999": "a", "1000": "b"}
 
     def test_merge_scalar_target_with_sparse_overflow_dict_source(self) -> None:
-        # Merging OverflowDict source into a scalar target (which becomes a list)
-        # should preserve overflow semantics and shift numeric indices by 1.
+        # Merging an OverflowDict source without index 0 into a scalar target keeps the indices it was given
+        # and puts the scalar at 0 (a source with index 0 would shift by 1).
         target = "a"
         # Insert in reverse order to verify sorting
         source = OverflowDict({})
         source["10"] = "c"
         source["2"] = "b"
 
-        # Utils.merge should produce [target, *source_values_sorted]
         result = Utils.merge(target, source)  # type: ignore[arg-type]
         assert isinstance(result, OverflowDict)
-        assert result == {"0": "a", "3": "b", "11": "c"}
+        assert result == {"0": "a", "2": "b", "10": "c"}
+        assert result.max_index == 10
+
+        shifted = Utils.merge(target, OverflowDict({"0": "x", "10": "c"}))  # type: ignore[arg-type]
+        assert shifted == {"0": "a", "1": "x", "11": "c"}
 
     def test_combine_scalar_with_overflow_dict(self) -> None:
         # Test for coverage of Utils.combine lines 403-404
@@ -1315,9 +1318,10 @@ class TestUtils:
         a = "start"
         b = OverflowDict({"1": "y", "0": "x"})  # Unordered to verify sorting
 
-        # Should flatten 'b' into ["x", "y"] and prepend 'a' -> ["start", "x", "y"]
+        # 'b' is spread after 'a' in one overflow mapping
         result = Utils.combine(a, b)
-        assert result == ["start", "x", "y"]
+        assert isinstance(result, OverflowDict)
+        assert result == {"0": "start", "1": "x", "2": "y"}
 
     def test_combine_list_with_overflow_dict(self) -> None:
         # Test for coverage of Utils.combine lines 403-404
@@ -1325,9 +1329,10 @@ class TestUtils:
         a = ["start"]
         b = OverflowDict({"1": "y", "0": "x"})
 
-        # Should flatten 'b' into ["x", "y"] and extend 'a' -> ["start", "x", "y"]
+        # 'b' is spread after the items of 'a' in one overflow mapping
         result = Utils.combine(a, b)
-        assert result == ["start", "x", "y"]
+        assert isinstance(result, OverflowDict)
+        assert result == {"0": "start", "1": "x", "2": "y"}
 
     def test_combine_overflow_dict_appends_list_elements_without_mutating_source(self) -> None:
         a = OverflowDict({"0": "x"})
@@ -1371,21 +1376,21 @@ class TestUtils:
         assert result["skip"] == "keep"
         assert "1" in a  # Original should remain unchanged
 
-    def test_combine_overflow_dict_appends_overflow_source_as_single_value(self) -> None:
+    def test_combine_overflow_dict_spreads_overflow_source_after_its_highest_index(self) -> None:
         a = OverflowDict({"0": "x"})
         b = OverflowDict({"foo": "bar", "1": "y", "0": "z"})
         result = Utils.combine(a, b)
         assert isinstance(result, OverflowDict)
-        assert result == {"0": "x", "1": {"foo": "bar", "1": "y", "0": "z"}}
-        assert isinstance(result["1"], OverflowDict)
-        assert result["1"] is not b
+        assert result == {"0": "x", "1": "z", "2": "y", "foo": "bar"}
+        assert result.max_index == 2
+        assert result.named
 
     def test_merge_overflow_dict_source_preserves_non_numeric_keys(self) -> None:
         target = "a"
         source = OverflowDict({"foo": "skip", "1": "b"})
         result = Utils.merge(target, source)  # type: ignore[arg-type]
         assert isinstance(result, OverflowDict)
-        assert result == {"0": "a", "2": "b", "foo": "skip"}
+        assert result == {"0": "a", "1": "b", "foo": "skip"}
 
 
 class TestDecodeUtilsHelpers:
@@ -1407,7 +1412,16 @@ class TestOverflowProvenanceAndShift:
             max_index=generated,
             generated_indices={generated},
         )
-        assert Utils.combine("prefix", source) == ["prefix", "canonical", "generated"]
+        spread = Utils.combine("prefix", source)
+        assert isinstance(spread, OverflowDict)
+        # Slots go after the value on the left in index order; the explicit key keeps its place and is not overwritten.
+        assert spread == {
+            "0": "prefix",
+            "3": "canonical",
+            str(generated + 1): "explicit",
+            str(generated + 2): "generated",
+        }
+        assert spread.generated_indices == {generated + 2}
 
     def test_overflow_merge_unions_generated_slots_and_advances_the_cursor(self) -> None:
         first = MAX_SAFE_ARRAY_INDEX + 1
@@ -1485,11 +1499,12 @@ class TestOverflowProvenanceAndShift:
         assert result.generated_indices == {9_007_199_254_740_993}
 
     def test_direct_explicit_key_before_shift(self) -> None:
-        overflow = OverflowDict({"9007199254740991": "x", "9007199254740992": "kept"})
+        overflow = OverflowDict({"0": "z", "9007199254740991": "x", "9007199254740992": "kept"})
         result = Utils.merge("s", overflow)  # type: ignore[arg-type]
         assert isinstance(result, OverflowDict)
         assert result == {
             "0": "s",
+            "1": "z",
             "9007199254740992": "kept",
             "9007199254740993": "x",
         }
@@ -1497,15 +1512,16 @@ class TestOverflowProvenanceAndShift:
         assert result.generated_indices == {9_007_199_254_740_993}
 
     def test_direct_append_then_shift_preserves_order_without_swaps(self) -> None:
-        ov = Utils.merge(OverflowDict({"9007199254740991": "x"}), "y")  # type: ignore[arg-type]
+        ov = Utils.merge(OverflowDict({"0": "z", "9007199254740991": "x"}), "y")  # type: ignore[arg-type]
         assert isinstance(ov, OverflowDict)
-        assert ov == {"9007199254740991": "x", "9007199254740992": "y"}
+        assert ov == {"0": "z", "9007199254740991": "x", "9007199254740992": "y"}
         assert ov.generated_indices == {9_007_199_254_740_992}
 
         shifted = Utils.merge("s", ov)  # type: ignore[arg-type]
         assert isinstance(shifted, OverflowDict)
         assert shifted == {
             "0": "s",
+            "1": "z",
             "9007199254740992": "x",
             "9007199254740993": "y",
         }
@@ -1513,12 +1529,13 @@ class TestOverflowProvenanceAndShift:
         assert shifted.generated_indices == {9_007_199_254_740_992, 9_007_199_254_740_993}
 
     def test_direct_explicit_key_append_then_shift(self) -> None:
-        ov = Utils.combine(OverflowDict({"9007199254740991": "x", "9007199254740992": "kept"}), "y")
+        ov = Utils.combine(OverflowDict({"0": "z", "9007199254740991": "x", "9007199254740992": "kept"}), "y")
         assert isinstance(ov, OverflowDict)
         shifted = Utils.merge("s", ov)  # type: ignore[arg-type]
         assert isinstance(shifted, OverflowDict)
         assert shifted == {
             "0": "s",
+            "1": "z",
             "9007199254740992": "kept",
             "9007199254740993": "x",
             "9007199254740994": "y",
@@ -1545,7 +1562,7 @@ class TestOverflowProvenanceAndShift:
     ) -> None:
         index = MAX_SAFE_ARRAY_INDEX + 1
         key = str(index)
-        generated = OverflowDict({key: "generated"}, max_index=index, generated_indices={index})
+        generated = OverflowDict({"0": "z", key: "generated"}, max_index=index, generated_indices={index})
         other = (
             OverflowDict({key: "also generated"}, max_index=index, generated_indices={index})
             if other_is_generated
@@ -1557,12 +1574,14 @@ class TestOverflowProvenanceAndShift:
         assert isinstance(merged, OverflowDict)
         shifted = Utils.merge("prefix", merged)  # type: ignore[arg-type]
         assert isinstance(shifted, OverflowDict)
-        assert shifted == {"0": "prefix", str(index + 1): merged[key]}
-        assert shifted.generated_indices == {index + 1}
+        # Every generated slot moves up by one and no explicit key is overwritten
+        moved = {str(int(k) + 1): v for k, v in merged.items() if k != "0"}
+        assert shifted == {"0": "prefix", "1": "z", **moved}
+        assert shifted.generated_indices == {int(k) for k in moved}
 
     def test_seeded_compact_reinsert_shift_provenance_invalidation(self) -> None:
         ov = OverflowDict(
-            {"9007199254740991": "x", "9007199254740992": Undefined()},
+            {"0": "z", "9007199254740991": "x", "9007199254740992": Undefined()},
             max_index=9_007_199_254_740_992,
             generated_indices={9_007_199_254_740_992},
         )
@@ -1584,16 +1603,18 @@ class TestOverflowProvenanceAndShift:
         assert isinstance(shifted, OverflowDict)
         assert shifted == {
             "0": "s",
+            "1": "z",
             "9007199254740992": "explicit",
             "9007199254740993": "x",
         }
 
     def test_mixed_4301_digit_explicit_key_overflow_append_and_shift(self) -> None:
         big_key = "9" * 4301
-        ov = OverflowDict({"9007199254740991": "x", big_key: "big"})
+        ov = OverflowDict({"0": "z", "9007199254740991": "x", big_key: "big"})
         appended = Utils.merge(ov, "y")  # type: ignore[arg-type]
         assert isinstance(appended, OverflowDict)
         assert appended == {
+            "0": "z",
             "9007199254740991": "x",
             big_key: "big",
             "9007199254740992": "y",
@@ -1602,6 +1623,7 @@ class TestOverflowProvenanceAndShift:
         assert isinstance(shifted, OverflowDict)
         assert shifted == {
             "0": "s",
+            "1": "z",
             "9007199254740992": "x",
             "9007199254740993": "y",
             big_key: "big",
@@ -1609,12 +1631,13 @@ class TestOverflowProvenanceAndShift:
 
         # Consecutive shifts move generated slots monotonically while skipping occupied explicit keys
         ov_multi = OverflowDict(
-            {"9007199254740991": "x", "9007199254740992": "e1", "9007199254740993": "e2"},
+            {"0": "w", "9007199254740991": "x", "9007199254740992": "e1", "9007199254740993": "e2"},
             max_index=9_007_199_254_740_991,
         )
         ov_multi = Utils.merge(ov_multi, "y")  # type: ignore[arg-type]
         ov_multi = Utils.merge(ov_multi, "z")  # type: ignore[arg-type]
         assert ov_multi == {
+            "0": "w",
             "9007199254740991": "x",
             "9007199254740992": "e1",
             "9007199254740993": "e2",
@@ -1625,6 +1648,7 @@ class TestOverflowProvenanceAndShift:
         assert isinstance(shift_1, OverflowDict)
         assert shift_1 == {
             "0": "s1",
+            "1": "w",
             "9007199254740992": "e1",
             "9007199254740993": "e2",
             "9007199254740994": "x",
@@ -1636,6 +1660,7 @@ class TestOverflowProvenanceAndShift:
         assert shift_2 == {
             "0": "s2",
             "1": "s1",
+            "2": "w",
             "9007199254740992": "e1",
             "9007199254740993": "e2",
             "9007199254740995": "x",
@@ -1767,9 +1792,22 @@ class TestOverflowProvenanceAndShift:
             assert restored.generated_indices is None
 
     def test_merge_skips_falsy_primitive_sources_while_preserving_empty_containers(self) -> None:
-        for falsy in (None, Undefined(), "", False, 0, 0.0, float("nan")):
-            assert Utils.merge("kept", falsy) == "kept"  # type: ignore[arg-type]
-            assert Utils.merge(["kept"], falsy) == ["kept"]  # type: ignore[arg-type]
+        # An absent source (``None`` at the top level, or ``Undefined``) leaves the target alone.
+        for absent in (None, Undefined()):
+            assert Utils.merge("kept", absent) == "kept"  # type: ignore[arg-type]
+            assert Utils.merge(["kept"], absent) == ["kept"]  # type: ignore[arg-type]
+
+        # Any other falsy value is a value to merge (Node qs 6.17.2), not the absence of one.
+        for falsy in ("", False, 0, 0.0, float("nan")):
+            assert Utils.merge("kept", falsy) == ["kept", falsy]  # type: ignore[arg-type]
+            assert Utils.merge(["kept"], falsy) == ["kept", falsy]  # type: ignore[arg-type]
+        assert Utils.merge({"a": 1}, "") == [{"a": 1}, ""]  # type: ignore[arg-type]
+        # ... below the top level, ``None`` is one of them
+        assert Utils.merge({"a": ["x"]}, {"a": None}) == {"a": ["x", None]}  # type: ignore[arg-type]
+        # The 1.x contract of ``strict_merge=False`` keeps a falsy scalar from becoming a key of a mapping
+        loose = DecodeOptions(strict_merge=False)
+        for falsy in ("", False, 0, None):
+            assert Utils.merge({"a": {"b": 1}}, {"a": falsy}, loose) == {"a": {"b": 1}}  # type: ignore[arg-type]
 
         # Empty containers are truthy in JS merge and must not be dropped.
         assert Utils.merge("kept", []) == ["kept"]  # type: ignore[arg-type]

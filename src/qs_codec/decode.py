@@ -42,7 +42,7 @@ def _list_limit_exceeded_message(limit: int) -> str:
 def _alloc_copy_shell(src: t.Any) -> t.Any:
     """Allocate an empty detached container shell matching ``src``'s merge/overflow kind."""
     if isinstance(src, OverflowDict):
-        return src.__class__(max_index=src.max_index)
+        return src.__class__(max_index=src.max_index, named=src.named)
     if isinstance(src, ConflictDict):
         return ConflictDict(max_index=src.max_index)
     if isinstance(src, Mapping):
@@ -670,6 +670,9 @@ def _parse_object(
                 current_list_length = sum(2 if ord(ch) > 0xFFFF else 1 for ch in entry)
 
     leaf: t.Any = val if values_parsed else _parse_array_value(val, options, current_list_length)
+    if leaf is not val and isinstance(leaf, list) and len(leaf) > options.list_limit:
+        # A comma-split value (object input) past the limit becomes an overflow mapping, as in a query string.
+        leaf = CommaOverflowDict({str(idx): item for idx, item in enumerate(leaf)}, max_index=len(leaf) - 1)
 
     # Walk the chain from the leaf to the root, building nested containers on the way out.
     i: int

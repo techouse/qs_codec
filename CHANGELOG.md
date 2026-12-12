@@ -6,6 +6,11 @@
 * [FIX] encode `(` and `)` as `%28`/`%29` in ISO-8859-1 mode in every `format` (`RFC1738` used to leave them as they were)
 * [FIX] write a character above `U+FFFF` as one numeric entity of its code point in ISO-8859-1 mode (`😀` is `%26%23128512%3B`, not two surrogate-half entities), and a lone surrogate as `U+FFFD`
 
+* [FIX] merging: an oversized comma group, a `[]` value and an index past `list_limit` now follow Node `qs` 6.17.2 when they meet a list that already went past `list_limit` (an overflow mapping): later `[]` values and comma groups are appended after its highest index instead of nesting under one key (`a=x&a=y,z` with `list_limit=1` is `{'a': {'0': 'x', '1': 'y', '2': 'z'}}`), and an index past the limit keeps its key when a plain value comes first (`a=y&a[21]=x` is `{'a': {'0': 'y', '21': 'x'}}`)
+* [FIX] `decode` of a mapping: a comma-split value past `list_limit` becomes an overflow mapping, as it does for a query string (`{'a': 'y,z'}` with `list_limit=1`)
+* [FIX] `strict_merge`: a conflict that starts with a scalar (`a=p&a[z]=o`) is tracked like one that starts with an object, so later conflicts on that key append to it (`a=p&a[z]=o&a[y]=q&[a]=r` is `{'a': {'0': 'p', '1': {'z': 'o'}, '2': 'r', 'y': 'q'}}`)
+* [FIX] a falsy value (`''`, `0`, `False`, `None` from `strict_null_handling`) that meets an existing value is kept instead of being dropped: `m[a]=1&m=` is `{'m': [{'a': '1'}, '']}`, and `a[]=1&a=` is `{'a': ['1', '']}` (#651). With `strict_merge=False` a falsy scalar still leaves a mapping alone, as in 1.x
+* [FIX] count only elements, not holes, against `list_limit` when a scalar meets a sparse list (`a=s&a[1]=x` with `list_limit=2` is `['s', 'x']`, and no longer raises under `raise_on_limit_exceeded`)
 * [FIX] decode a numeric entity above `U+10FFFF` (`&#1114112;`, or any run of digits that large) and a lone surrogate half (`&#55357;` on its own, `0xD800`..`0xDFFF`) to `U+FFFD` instead of leaving the entity as it is; a high half directly followed by a low half still combines into one character, and parsing stays bounded
 * [FIX] `charset_sentinel`: recognize the `utf8` sentinel when its percent escapes are lower-case (`utf8=%e2%9c%93`, `utf8=%26%2310003%3b`)
 * [FIX] split a `key=value` pair at the first `=` when encoded brackets come after it (`q=%5B1%5D=2` is `{'q': '[1]=2'}`, not `{'q=': ['2']}`); only a bracket group that opens before the first `=` (`a[>=]=23`) can hold one
@@ -20,6 +25,8 @@
 - **ISO-8859-1.** Output for characters above `U+FFFF` changes from two surrogate-half entities to one entity (`%26%2355357%3B%26%2356832%3B` becomes `%26%23128512%3B`); the decoder still reads both.
 - **Numeric entities.** `interpret_numeric_entities` now turns an entity above `U+10FFFF` or a lone surrogate half into `U+FFFD`; it used to leave the `&#…;` text in the value. Test for `'\ufffd'` if you relied on seeing the entity.
 - **Keys with `=`.** `a=%5B1%5D=2`-style input now keeps the encoded brackets in the value. A pair whose key really has `]=` after a `[` opened before the first `=` is unchanged.
+- **Merging past `list_limit`.** Results that used to nest (`a=x&a=y,z` with a small `list_limit`, `a=1,2,3&a[]=4`) now stay one flat overflow mapping, and an index past the limit keeps its key (`a=y&a[21]=x` has `'21'`, not `'22'`). Code that read the nested form must read the flat one.
+- **Falsy values that collide.** `m[a]=1&m=` is now a list holding the object and `''` rather than just the object. Use `strict_merge=False` to keep the 1.x behaviour for mappings.
 - **`allow_dots` and `a.[b]`.** The dot stays in the key (`'a.'`), so `{'a': {'b': …}}` becomes `{'a.': {'b': …}}`.
 
 ## 1.7.1

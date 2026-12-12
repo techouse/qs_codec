@@ -17,8 +17,6 @@ Notes:
 - Several routines use an object-identity `visited` set to avoid infinite recursion when user inputs contain cycles.
 """
 
-import copy
-import math
 import typing as t
 from collections import deque
 from collections.abc import Mapping as ABCMapping
@@ -30,7 +28,6 @@ from enum import Enum
 from ..constants.decode_constants import MAX_SAFE_ARRAY_INDEX
 from ..models.decode_options import DecodeOptions
 from ..models.overflow_dict import (
-    CommaOverflowDict,
     ConflictDict,
     ConflictList,
     OverflowDict,
@@ -38,184 +35,25 @@ from ..models.overflow_dict import (
 )
 from ..models.undefined import Undefined
 from .js_number import to_js_string
+from .merge_support import (
+    _append_overflow_value,
+    _copy_overflow_append_value,
+    _enforce_list_limit,
+    _enforce_list_target_limit,
+    _has_explicit_overflow_collision,
+    _is_unnamed_overflow,
+    _list_limit_exceeded_message,
+    _max_canonical_index,
+    _merge_into_scalar_target,
+    _merge_sparse_without_lists,
+    _merge_value_source,
+    _next_free_index,
+    _overflow_source_items,
+    _pop_merge_frame,
+    _spread_overflow,
+)
 
-
-def _list_limit_exceeded_message(limit: int) -> str:
-    """Build the canonical list-limit error message."""
-    return f"List limit exceeded: Only {limit} element{'' if limit == 1 else 's'} allowed in a list."
-
-
-def _is_falsy_merge_source(value: t.Any) -> bool:
-    """Match JavaScript ``!source`` semantics for primitive falsy merge sources.
-
-    Empty containers (``[]``, ``()``, ``{}``) are truthy in JavaScript and therefore return ``False``.
-    """
-    if value is None or isinstance(value, Undefined) or value is False:
-        return True
-    if isinstance(value, str):
-        return value == ""
-    if isinstance(value, int) and not isinstance(value, bool):
-        return value == 0
-    if isinstance(value, float):
-        return value == 0.0 or math.isnan(value)
-    return False
-
-
-def _overflow_index_pairs(mapping: OverflowDict) -> t.List[t.Tuple[int, t.Any]]:
-    """Return ``(index, key)`` pairs for canonical or generated overflow indices."""
-    pairs: t.List[t.Tuple[int, t.Any]] = []
-    for key in mapping:
-        idx: t.Optional[int] = parse_canonical_index(key)
-        if idx is None:
-            idx = mapping.generated_index_for_key(key)
-        if idx is not None:
-            pairs.append((idx, key))
-    return pairs
-
-
-def _max_canonical_index(mapping: t.Mapping[t.Any, t.Any], min_index: int = -1) -> int:
-    """Return the maximum canonical non-negative integer key in ``mapping``, at least ``min_index``."""
-    best: int = min_index
-    for key, value in mapping.items():
-        if not isinstance(value, Undefined):
-            idx: t.Optional[int] = parse_canonical_index(key)
-            if idx is not None and idx > best:
-                best = idx
-    return best
-
-
-def _next_free_index(target: t.Mapping[t.Any, t.Any], start_max: int) -> t.Tuple[int, str]:
-    """Return the first ``(index, str(index))`` above ``start_max`` not already occupied in ``target``."""
-    next_idx: int = start_max + 1
-    next_str: str = str(next_idx)
-    while next_str in target:
-        next_idx += 1
-        next_str = str(next_idx)
-    return next_idx, next_str
-
-
-def _copy_overflow_append_value(value: t.Any) -> t.Any:
-    """Copy container values before storing them in an overflow append slot."""
-    if isinstance(value, (dict, list, tuple)):
-        return copy.copy(value)
-    if isinstance(value, ABCMapping):
-        return dict(value)
-    return value
-
-
-def _limited_pair(
-    first: t.Any,
-    second: t.Any,
-    options: DecodeOptions,
-) -> t.Union[t.List[t.Any], OverflowDict]:
-    """Return ``[first, second]`` if within ``list_limit``, else raise or convert to ``OverflowDict``."""
-    if 2 > options.list_limit:
-        if options.raise_on_limit_exceeded:
-            raise ValueError(_list_limit_exceeded_message(options.list_limit))
-        return OverflowDict({"0": first, "1": second}, max_index=1)
-    return [first, second]
-
-
-def _enforce_list_limit(values: t.List[t.Any], options: DecodeOptions) -> t.Union[t.List[t.Any], OverflowDict]:
-    """Return list values within the configured limit, or raise/degrade on overflow."""
-    if not values or len(values) <= options.list_limit:
-        return values
-    if options.raise_on_limit_exceeded:
-        raise ValueError(_list_limit_exceeded_message(options.list_limit))
-    return OverflowDict(
-        {str(i): value for i, value in enumerate(values) if not isinstance(value, Undefined)},
-        max_index=len(values) - 1,
-    )
-
-
-def _enforce_list_target_limit(values: t.List[t.Any], options: DecodeOptions) -> t.Union[t.List[t.Any], OverflowDict]:
-    """Enforce ``list_limit`` by occupied-slot count (excluding ``Undefined`` holes)."""
-    if not values or len(values) <= options.list_limit:
-        return values
-    occupied: int = sum(1 for item in values if not isinstance(item, Undefined))
-    if occupied <= options.list_limit:
-        return values
-    if options.raise_on_limit_exceeded:
-        raise ValueError(_list_limit_exceeded_message(options.list_limit))
-    return OverflowDict(
-        {str(i): item for i, item in enumerate(values) if not isinstance(item, Undefined)},
-        max_index=len(values) - 1,
-    )
-
-
-def _partition_overflow_shift_keys(
-    source_of: OverflowDict,
-    source_items: t.Sequence[t.Tuple[t.Any, t.Any]],
-    shift: int,
-) -> t.Tuple[t.List[t.Tuple[int, int]], t.Set[str]]:
-    """Order numeric slots for shifting and collect string keys reserved in the result."""
-    shiftable_entries: t.List[t.Tuple[int, int]] = []
-    explicit_string_keys: t.Set[str] = {"0"} if shift == 1 else set()
-
-    for entry_pos, (key, _) in enumerate(source_items):
-        old_idx: t.Optional[int] = parse_canonical_index(key)
-        if old_idx is None:
-            old_idx = source_of.generated_index_for_key(key)
-        if old_idx is not None:
-            shiftable_entries.append((old_idx, entry_pos))
-        elif isinstance(key, str):
-            explicit_string_keys.add(key)
-
-    shiftable_entries.sort()
-    return shiftable_entries, explicit_string_keys
-
-
-def _shift_overflow_source(target: t.Any, source_of: OverflowDict, options: DecodeOptions) -> OverflowDict:
-    """Prepend a scalar to an overflow mapping and enforce the limit on the resulting indices."""
-    shift: int = 0 if isinstance(target, Undefined) else 1
-    source_items: t.List[t.Tuple[t.Any, t.Any]] = [
-        (key, val) for key, val in source_of.items() if not isinstance(val, Undefined)
-    ]
-    shiftable_entries, explicit_string_keys = _partition_overflow_shift_keys(source_of, source_items, shift)
-    dest_key_by_entry_pos: t.Dict[int, str] = {}
-    result_generated: t.Optional[t.Set[int]] = None
-    result_max: int = max(source_of.max_index, -1) + shift
-    last_assigned_dest: int = -1
-
-    for old_idx, entry_pos in shiftable_entries:
-        dest: int = max(old_idx + shift, last_assigned_dest + 1)
-        dest_str: str = str(dest)
-        while dest_str in explicit_string_keys:
-            dest += 1
-            dest_str = str(dest)
-        dest_key_by_entry_pos[entry_pos] = dest_str
-        last_assigned_dest = dest
-        if dest > MAX_SAFE_ARRAY_INDEX:
-            if result_generated is None:
-                result_generated = set()
-            result_generated.add(dest)
-        result_max = max(result_max, dest)
-
-    # Destinations are increasing. With no shifted entries, only the new index 0 counts.
-    if shift and options.raise_on_limit_exceeded and max(last_assigned_dest, 0) >= options.list_limit:
-        raise ValueError(_list_limit_exceeded_message(options.list_limit))
-
-    result_of: OverflowDict = OverflowDict(max_index=result_max)
-    if shift == 1:
-        dict.__setitem__(result_of, "0", target)
-    for entry_pos, (key, val) in enumerate(source_items):
-        dest_key: t.Any = dest_key_by_entry_pos.get(entry_pos, key)
-        dict.__setitem__(result_of, dest_key, val)
-    if result_generated:
-        result_of.set_generated_indices(result_generated)
-    return result_of
-
-
-def _has_explicit_overflow_collision(
-    target: OverflowDict, source: t.Any, target_key: t.Any, source_key: t.Any, source_value: t.Any
-) -> bool:
-    """Identify generated slots that collide with a live explicit key."""
-    target_generated = target.generated_index_for_key(target_key) is not None
-    source_generated = isinstance(source, OverflowDict) and source.generated_index_for_key(source_key) is not None
-    if target_generated == source_generated:
-        return False
-    explicit_value = source_value if target_generated else target[target_key]
-    return not isinstance(explicit_value, Undefined)
+_ABSENT: t.Any = object()
 
 
 @dataclass
@@ -236,16 +74,6 @@ class _MergeFrame:
     list_index: int = 0
     list_merged: t.List[t.Any] = field(default_factory=list)
     active_pair: t.Optional[t.Tuple[int, int]] = None
-
-
-def _pop_merge_frame(
-    stack: t.List[_MergeFrame],
-    active_pairs: t.Set[t.Tuple[int, int]],
-) -> None:
-    """Pop the top merge frame and release any tracked active container pair."""
-    popped: _MergeFrame = stack.pop()
-    if popped.active_pair is not None:
-        active_pairs.discard(popped.active_pair)
 
 
 class Utils:
@@ -308,7 +136,8 @@ class Utils:
         active_pairs: t.Set[t.Tuple[int, int]] = _active_pairs if _active_pairs is not None else set()
         last_result: t.Any = None
 
-        stack: t.List[_MergeFrame] = [_MergeFrame(target=target, source=source, options=opts)]
+        root_frame: _MergeFrame = _MergeFrame(target=target, source=source, options=opts)
+        stack: t.List[_MergeFrame] = [root_frame]
 
         try:
             while stack:
@@ -318,7 +147,9 @@ class Utils:
                     current_target: t.Any = frame.target
                     current_source: t.Any = frame.source
 
-                    if _is_falsy_merge_source(current_source):
+                    # `Undefined` is the absence of a source, and so is a top-level `None` (JavaScript `undefined`).
+                    # Below the top level `None` is a null value, like `""`, `0` and `False`: a value to merge.
+                    if isinstance(current_source, Undefined) or (current_source is None and frame is root_frame):
                         _pop_merge_frame(stack, active_pairs)
                         last_result = current_target
                         continue
@@ -337,175 +168,102 @@ class Utils:
                         active_pairs.add(pair)
                         frame.active_pair = pair
 
-                    if not isinstance(current_source, ABCMapping):
-                        # Fast-path: merging a non-mapping (list/tuple/scalar) into target.
-                        if isinstance(current_target, (list, tuple)):
+                    source_is_sequence: bool = isinstance(current_source, (list, tuple))
+                    source_is_overflow: bool = Utils.is_overflow(current_source)
+
+                    if not source_is_sequence and not isinstance(current_source, ABCMapping):
+                        # A value (scalar, null or opaque object) merged into a container or another value.
+                        last_result = _merge_value_source(current_target, current_source, frame.options)
+                        _pop_merge_frame(stack, active_pairs)
+                        continue
+
+                    if not isinstance(current_target, (ABCMapping, list, tuple)):
+                        # The target is a value: the two become a list, or an overflow mapping past the limit.
+                        last_result = _merge_into_scalar_target(current_target, current_source, frame.options)
+                        _pop_merge_frame(stack, active_pairs)
+                        continue
+
+                    target_is_sequence: bool = isinstance(current_target, (list, tuple))
+
+                    # An overflow mapping stands for a list past the limit, so a list (or another overflow mapping)
+                    # merges into it the way a list merges into a list: see ``ov_iter``.
+                    overflow_target: t.Optional[OverflowDict] = None
+                    if source_is_sequence:
+                        if _is_unnamed_overflow(current_target):
+                            overflow_target = t.cast(OverflowDict, current_target)
+                    elif source_is_overflow and not isinstance(current_target, (ConflictList, ConflictDict)):
+                        if target_is_sequence:
+                            overflow_target = OverflowDict(
+                                {
+                                    str(i): item
+                                    for i, item in enumerate(current_target)
+                                    if not isinstance(item, Undefined)
+                                },
+                                max_index=len(current_target) - 1,
+                            )
+                        elif _is_unnamed_overflow(current_target):
+                            overflow_target = t.cast(OverflowDict, current_target)
+                    if overflow_target is not None:
+                        frame.merge_target = overflow_target
+                        frame.source_items = _overflow_source_items(current_source)
+                        frame.entry_index = 0
+                        frame.phase = "ov_iter"
+                        continue
+
+                    if source_is_sequence:
+                        if target_is_sequence:
                             # If the target sequence contains `Undefined`, we may need to promote it
                             # to a dict keyed by indices for stable writes.
                             if not frame.options.parse_lists and any(
                                 isinstance(el, Undefined) for el in current_target
                             ):
-                                target_by_index: t.Dict[int, t.Any] = dict(enumerate(current_target))
-
-                                if isinstance(current_source, (list, tuple)):
-                                    for i, item in enumerate(current_source):
-                                        if not isinstance(item, Undefined):
-                                            target_by_index[i] = item
-                                else:
-                                    target_by_index[len(target_by_index)] = current_source
-
-                                # When list parsing is disabled, collapse to a string-keyed dict and drop sentinels.
-                                if any(isinstance(value, Undefined) for value in target_by_index.values()):
-                                    result: t.Any = {
-                                        str(i): target_by_index[i]
-                                        for i in target_by_index
-                                        if not isinstance(target_by_index[i], Undefined)
-                                    }
-                                else:
-                                    result = [el for el in target_by_index.values() if not isinstance(el, Undefined)]
-                                _pop_merge_frame(stack, active_pairs)
-                                last_result = (
-                                    _enforce_list_limit(result, frame.options) if isinstance(result, list) else result
+                                last_result = _merge_sparse_without_lists(
+                                    t.cast(t.List[t.Any], current_target), current_source, frame.options
                                 )
+                                _pop_merge_frame(stack, active_pairs)
                                 continue
 
-                            if isinstance(current_source, (list, tuple)):
-                                frame.list_source = dict(enumerate(current_source))
-                                frame.list_max_len = len(current_source)
-                                frame.list_index = 0
-                                frame.list_merged = list(current_target)
-                                frame.phase = "list_iter"
-                                continue
-
-                            next_idx: int = len(current_target)
-                            if next_idx >= frame.options.list_limit:
-                                occupied: int = sum(1 for el in current_target if not isinstance(el, Undefined))
-                                if occupied >= frame.options.list_limit:
-                                    if frame.options.raise_on_limit_exceeded:
-                                        raise ValueError(_list_limit_exceeded_message(frame.options.list_limit))
-                                    ov: OverflowDict = OverflowDict(
-                                        {
-                                            str(i): el
-                                            for i, el in enumerate(current_target)
-                                            if not isinstance(el, Undefined)
-                                        },
-                                        max_index=next_idx,
-                                    )
-                                    if not isinstance(current_source, Undefined):
-                                        dict.__setitem__(ov, str(next_idx), current_source)
-                                        ov.mark_generated(next_idx)
-                                    _pop_merge_frame(stack, active_pairs)
-                                    last_result = ov
-                                    continue
-
-                            mutable_target = (
-                                list(current_target) if isinstance(current_target, tuple) else current_target
-                            )
-                            mutable_target.append(current_source)
-                            _pop_merge_frame(stack, active_pairs)
-                            last_result = mutable_target
+                            frame.list_source = dict(enumerate(current_source))
+                            frame.list_max_len = len(current_source)
+                            frame.list_index = 0
+                            frame.list_merged = list(current_target)
+                            frame.phase = "list_iter"
                             continue
 
-                        if isinstance(current_target, ABCMapping):
-                            if isinstance(current_source, (list, tuple)):
-                                if Utils.is_overflow(current_target):
-                                    overflow_target = t.cast(OverflowDict, current_target)
-                                    frame.target = overflow_target.copy()
-                                elif isinstance(current_target, ConflictDict):
-                                    frame.target = current_target.copy()
-                                else:
-                                    frame.target = dict(current_target)
-                                frame.source = {
-                                    str(i): item
-                                    for i, item in enumerate(current_source)
-                                    if not isinstance(item, Undefined)
-                                }
-                                continue
-
-                            if Utils.is_overflow(current_target):
-                                _pop_merge_frame(stack, active_pairs)
-                                last_result = Utils.combine(current_target, current_source, frame.options)
-                                continue
-
-                            if frame.options.strict_merge and isinstance(current_target, ConflictDict):
-                                next_conflict, next_conflict_str = _next_free_index(
-                                    current_target, current_target.max_index
-                                )
-                                if frame.options.raise_on_limit_exceeded and next_conflict >= frame.options.list_limit:
-                                    raise ValueError(_list_limit_exceeded_message(frame.options.list_limit))
-                                dict.__setitem__(current_target, next_conflict_str, current_source)
-                                current_target.max_index = next_conflict
-                                _pop_merge_frame(stack, active_pairs)
-                                last_result = current_target
-                                continue
-
-                            if frame.options.strict_merge:
-                                conflict_pair = _limited_pair(dict(current_target), current_source, frame.options)
-                                _pop_merge_frame(stack, active_pairs)
-                                last_result = (
-                                    ConflictList(conflict_pair) if isinstance(conflict_pair, list) else conflict_pair
-                                )
-                                continue
-
-                            if isinstance(current_source, str):
-                                new_target = dict(current_target)
-                                new_target[current_source] = True
-                                _pop_merge_frame(stack, active_pairs)
-                                last_result = new_target
-                                continue
-
-                            _pop_merge_frame(stack, active_pairs)
-                            last_result = _limited_pair(current_target, current_source, frame.options)
-                            continue
-
-                        if not isinstance(current_target, (list, tuple)) and isinstance(current_source, (list, tuple)):
-                            _pop_merge_frame(stack, active_pairs)
-                            last_result = _enforce_list_limit(
-                                [current_target, *current_source],
-                                frame.options,
-                            )
-                            continue
-
-                        _pop_merge_frame(stack, active_pairs)
-                        last_result = _limited_pair(current_target, current_source, frame.options)
+                        # A mapping target takes the list's positions as string keys.
+                        if Utils.is_overflow(current_target):
+                            overflow_target_copy = t.cast(OverflowDict, current_target)
+                            frame.target = overflow_target_copy.copy()
+                        elif isinstance(current_target, ConflictDict):
+                            frame.target = current_target.copy()
+                        else:
+                            frame.target = dict(current_target)
+                        frame.source = {
+                            str(i): item for i, item in enumerate(current_source) if not isinstance(item, Undefined)
+                        }
                         continue
 
-                    # Source is a mapping but target is not — coerce target to a mapping or
-                    # concatenate as a list, then proceed.
-                    if current_target is None or not isinstance(current_target, ABCMapping):
-                        if isinstance(current_target, (list, tuple)):
-                            target_values = {
-                                str(i): item for i, item in enumerate(current_target) if not isinstance(item, Undefined)
-                            }
-                            if Utils.is_overflow(current_source):
-                                source_overflow = t.cast(OverflowDict, current_source)
-                                seeded_max = _max_canonical_index(target_values, source_overflow.max_index)
-                                frame.target = OverflowDict(target_values, max_index=seeded_max)
-                            elif isinstance(current_target, ConflictList):
-                                frame.target = ConflictDict(target_values, max_index=len(current_target) - 1)
-                            else:
-                                frame.target = target_values
-                            continue
-
-                        if Utils.is_overflow(current_source):
-                            source_of: OverflowDict = t.cast(OverflowDict, current_source)
-                            _pop_merge_frame(stack, active_pairs)
-                            last_result = _shift_overflow_source(current_target, source_of, frame.options)
-                            continue
-
-                        result_list: t.List[t.Any] = []
-                        if not isinstance(current_target, Undefined):
-                            result_list.append(current_target)
-                        if not isinstance(current_source, Undefined):
-                            result_list.append(current_source)
-                        _pop_merge_frame(stack, active_pairs)
-                        last_result = _enforce_list_limit(result_list, frame.options)
+                    # The source is a mapping from here on.
+                    if target_is_sequence:
+                        target_values = {
+                            str(i): item for i, item in enumerate(current_target) if not isinstance(item, Undefined)
+                        }
+                        if source_is_overflow:
+                            source_overflow = t.cast(OverflowDict, current_source)
+                            seeded_max = _max_canonical_index(target_values, source_overflow.max_index)
+                            frame.target = OverflowDict(target_values, max_index=seeded_max, named=True)
+                        elif isinstance(current_target, ConflictList):
+                            frame.target = ConflictDict(target_values, max_index=len(current_target) - 1)
+                        else:
+                            frame.target = target_values
                         continue
 
                     # Prepare a mutable target we can merge into; promote plain mappings when merging an overflow source.
-                    if Utils.is_overflow(current_source) and not Utils.is_overflow(current_target):
+                    if source_is_overflow and not Utils.is_overflow(current_target):
                         source_overflow = t.cast(OverflowDict, current_source)
-                        seeded_max = _max_canonical_index(current_target, source_overflow.max_index)
+                        seeded_max = _max_canonical_index(
+                            t.cast(t.Mapping[t.Any, t.Any], current_target), source_overflow.max_index
+                        )
                         frame.merge_target = OverflowDict(current_target, max_index=seeded_max)
                     else:
                         frame.merge_target = (
@@ -519,6 +277,53 @@ class Utils:
                     frame.phase = "map_iter"
                     continue
 
+                if frame.phase == "ov_iter":
+                    overflow_merge_target: t.Optional[OverflowDict] = t.cast(
+                        t.Optional[OverflowDict], frame.merge_target
+                    )
+                    if overflow_merge_target is None:  # pragma: no cover - internal invariant
+                        raise RuntimeError("merge target is not initialized")  # noqa: TRY003
+
+                    if frame.entry_index >= len(frame.source_items):
+                        _pop_merge_frame(stack, active_pairs)
+                        last_result = overflow_merge_target
+                        continue
+
+                    ov_key, ov_value = frame.source_items[frame.entry_index]
+                    frame.entry_index += 1
+                    ov_existing = overflow_merge_target.get(ov_key, _ABSENT)
+                    if ov_existing is not _ABSENT and not isinstance(ov_existing, Undefined):
+                        if isinstance(ov_existing, (ABCMapping, list, tuple)) and isinstance(
+                            ov_value, (ABCMapping, list, tuple)
+                        ):
+                            frame.pending_key = ov_key
+                            frame.phase = "ov_wait_child"
+                            stack.append(_MergeFrame(target=ov_existing, source=ov_value, options=frame.options))
+                            continue
+                        # Any other value at a taken index goes after the highest one.
+                        _append_overflow_value(overflow_merge_target, ov_value, frame.options)
+                        continue
+
+                    dict.__setitem__(overflow_merge_target, ov_key, ov_value)
+                    overflow_merge_target.mark_explicit(ov_key)
+                    ov_index: t.Optional[int] = parse_canonical_index(ov_key)
+                    if ov_index is None and isinstance(frame.source, OverflowDict):
+                        ov_index = frame.source.generated_index_for_key(ov_key)
+                        if ov_index is not None:
+                            overflow_merge_target.mark_generated(ov_index)
+                    if ov_index is None:
+                        overflow_merge_target.named = True
+                    elif ov_index > overflow_merge_target.max_index:
+                        overflow_merge_target.max_index = ov_index
+                    continue
+
+                if frame.phase == "ov_wait_child":
+                    wait_target = t.cast(OverflowDict, frame.merge_target)
+                    dict.__setitem__(wait_target, frame.pending_key, last_result)
+                    frame.pending_key = None
+                    frame.phase = "ov_iter"
+                    continue
+
                 if frame.phase == "map_iter":
                     merge_target: t.Optional[t.MutableMapping[t.Any, t.Any]] = frame.merge_target
                     if merge_target is None:  # pragma: no cover - internal invariant
@@ -528,6 +333,9 @@ class Utils:
                         if frame.pending_updates:
                             merge_target.update(frame.pending_updates)
                         if isinstance(merge_target, OverflowDict):
+                            if frame.source_items:
+                                # An overflow mapping merged key by key is an object past the limit now.
+                                merge_target.named = True
                             if isinstance(frame.source, OverflowDict):
                                 if frame.source.max_index > merge_target.max_index:
                                     merge_target.max_index = frame.source.max_index
@@ -787,8 +595,13 @@ class Utils:
             a_copy: OverflowDict = orig_a.__class__(
                 {k: v for k, v in orig_a.items() if not isinstance(v, Undefined)},
                 max_index=orig_a.max_index,
+                named=orig_a.named,
             )
             a_copy.merge_generated_from(orig_a)
+
+            if Utils.is_overflow(b):
+                _spread_overflow(a_copy, a_copy.max_index + 1, t.cast(OverflowDict, b), options)
+                return a_copy
 
             for value in b if isinstance(b, (list, tuple)) else (b,):
                 if not isinstance(value, Undefined):
@@ -809,18 +622,18 @@ class Utils:
         else:
             list_a = [a] if not isinstance(a, Undefined) else []
 
-        # Flatten b, handling OverflowDict as a list source
+        if Utils.is_overflow(b):
+            # An overflow mapping on the right is spread after the values on the left, in one flat overflow mapping.
+            head: OverflowDict = OverflowDict(
+                {str(i): item for i, item in enumerate(list_a)},
+                max_index=len(list_a) - 1,
+            )
+            _spread_overflow(head, len(list_a), t.cast(OverflowDict, b), options)
+            return head
+
+        # Flatten b
         if isinstance(b, (list, tuple)):
             list_b: t.List[t.Any] = [x for x in b if not isinstance(x, Undefined)]
-        elif isinstance(b, CommaOverflowDict):
-            list_b = [b]
-        elif Utils.is_overflow(b):
-            b_of: OverflowDict = t.cast(OverflowDict, b)
-            list_b = [
-                b_of[k]
-                for _, k in sorted(_overflow_index_pairs(b_of), key=lambda item: item[0])
-                if not isinstance(b_of[k], Undefined)
-            ]
         else:
             list_b = [b] if not isinstance(b, Undefined) else []
 
