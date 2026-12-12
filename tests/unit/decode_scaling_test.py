@@ -6,8 +6,8 @@ work proportional to the number of entries already merged (copying a growing lis
 keys of the target, visiting every hole of a sparse list) makes the count grow with the square of the input, and the
 ratio for a four times larger input goes from about 4 to about 16.
 
-The dense holes that ``a[5000]=x`` leaves in a list are filled and freed by C code, which the count does not see;
-``scripts/bench_decode_merge.py`` measures wall-clock time including that.
+Work done inside C code (building, copying or deleting from a large list in one statement) is not counted;
+``scripts/bench_decode_merge.py`` measures wall-clock time, which includes it.
 """
 
 import sys
