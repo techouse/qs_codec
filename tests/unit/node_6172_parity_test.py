@@ -481,3 +481,79 @@ class TestOpaqueAndCyclicObjectInput:
         result = decode({"a": cyclic, "a[y]": 2})
         assert sorted(result["a"]) == ["me", "x", "y"]
         assert result["a"]["x"] == 1 and result["a"]["y"] == 2
+
+
+class TestUpstreamBoundaryAndDefaultCases:
+    """Cases upstream pinned after #647 and in the surrounding test-only commits."""
+
+    def test_exactly_parameter_limit_parameters_do_not_raise(self) -> None:
+        options = DecodeOptions(parameter_limit=2, raise_on_limit_exceeded=True)
+        assert decode("a=1&b=2", options) == {"a": "1", "b": "2"}
+        with pytest.raises(ValueError, match="Parameter limit exceeded"):
+            decode("a=1&b=2&c=3", options)
+
+    def test_custom_decoder_gets_the_charset_chosen_by_the_sentinel(self) -> None:
+        seen: t.Set[t.Tuple[t.Optional[Charset], DecodeKind]] = set()
+
+        def decoder(value: t.Optional[str], charset: t.Optional[Charset], kind: DecodeKind) -> t.Optional[str]:
+            seen.add((charset, kind))
+            return value
+
+        decode("utf8=%26%2310003%3B&a=b", DecodeOptions(charset_sentinel=True, decoder=decoder))
+        assert seen == {(Charset.LATIN1, DecodeKind.KEY), (Charset.LATIN1, DecodeKind.VALUE)}
+
+    def test_utf8_parameter_is_a_normal_key_without_the_sentinel_option(self) -> None:
+        assert decode("utf8=%E2%9C%93&a=b") == {"utf8": "✓", "a": "b"}
+
+    def test_rfc1738_encodes_exclamation_mark_and_apostrophe_like_rfc3986(self) -> None:
+        assert encode({"a": "!'"}, EncodeOptions(format=Format.RFC1738)) == "a=%21%27"
+
+    def test_default_encoder_arguments(self) -> None:
+        seen: t.Set[t.Tuple[t.Optional[Charset], t.Optional[Format]]] = set()
+
+        def encoder(value: t.Any, charset: t.Optional[Charset], format: t.Optional[Format]) -> str:  # noqa: A002
+            seen.add((charset, format))
+            return str(value)
+
+        encode({"a": {"b": "c"}}, EncodeOptions(encoder=encoder))
+        assert seen == {(Charset.UTF8, Format.RFC3986)}
+
+    @pytest.mark.parametrize(
+        "source, options, expected",
+        [
+            ({"a%20b": "c"}, EncodeOptions(encode=False, format=Format.RFC1738), "a+b=c"),
+            ({"a": "x%20y"}, EncodeOptions(encode=False, format=Format.WHATWG), "a=x+y"),
+            ({"a": {"b%20c": "d%20e"}}, EncodeOptions(encode=False, format=Format.RFC1738), "a[b+c]=d+e"),
+            ({"a%20b": "b c"}, EncodeOptions(encode=False, format=Format.RFC1738), "a+b=b c"),
+            ({"a%20b": "c%20d"}, EncodeOptions(encode_values_only=True, format=Format.RFC1738), "a+b=c%2520d"),
+            ({"a%20b": "c d"}, EncodeOptions(encode_values_only=True, format=Format.WHATWG), "a+b=c+d"),
+            (
+                {"a": ["x%20y", "z"]},
+                EncodeOptions(list_format=ListFormat.COMMA, encode=False, format=Format.RFC1738),
+                "a=x+y,z",
+            ),
+        ],
+    )
+    def test_unencoded_text_with_an_encoded_space_is_written_with_a_plus(
+        self, source: t.Mapping[str, t.Any], options: EncodeOptions, expected: str
+    ) -> None:
+        assert encode(source, options) == expected
+
+
+class TestEncodeUtilsEmptyValues:
+    """``utils.encode`` and empty values (upstream ``814f7cef``): only empty strings and lists are empty.
+
+    Python's encoder writes no text for a type it cannot encode, so a mapping that merely has no entries or a ``length``
+    key is no different from any other mapping, and there is no JavaScript ``length`` duck typing (Decision D10).
+    """
+
+    @pytest.mark.parametrize("empty", ["", [], ()])
+    def test_empty_string_and_empty_sequences_encode_to_nothing(self, empty: t.Any) -> None:
+        from qs_codec.utils.encode_utils import EncodeUtils
+
+        assert EncodeUtils.encode(empty) == ""
+
+    def test_mapping_in_a_comma_list_writes_an_empty_item_when_encoding(self) -> None:
+        options = EncodeOptions(list_format=ListFormat.COMMA)
+        assert encode({"a": ["b", {"length": 0}, "c"]}, options) == "a=b,,c"
+        assert encode({"a": ["b", {"toString": "x"}, "c"]}, EncodeOptions(list_format=ListFormat.COMMA)) == "a=b,,c"
