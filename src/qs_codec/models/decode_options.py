@@ -51,12 +51,13 @@ class DecodeOptions:
     notation, and comma-split values when ``comma=True``. A result exactly at the limit remains
     a list. Above the limit, decoding either uses a numeric-keyed mapping or raises ``ValueError``
     when ``raise_on_limit_exceeded=True``. For ``comma=True`` when ``raise_on_limit_exceeded=False``,
-    soft overflow conversion applies to raw query-string values assigned to non-``[]=`` keys
-    (e.g., ``decode("a=1,2,3,4", DecodeOptions(comma=True, list_limit=3))`` →
-    ``{"a": {"0": "1", "1": "2", "2": "3", "3": "4"}}``), whereas pre-tokenized mapping inputs
-    (e.g., ``decode({"a": "1,2,3,4"}, DecodeOptions(comma=True, list_limit=3))``) keep
-    ``{"a": ["1", "2", "3", "4"]}`` (matching Node ``qs``); ``raise_on_limit_exceeded=True``
-    raises ``ValueError`` in both modes.
+    soft overflow conversion applies to comma-split values assigned to non-``[]=`` keys, in raw
+    query strings and in pre-tokenized mapping inputs alike
+    (e.g., ``decode("a=1,2,3,4", DecodeOptions(comma=True, list_limit=3))`` and
+    ``decode({"a": "1,2,3,4"}, DecodeOptions(comma=True, list_limit=3))`` both give
+    ``{"a": {"0": "1", "1": "2", "2": "3", "3": "4"}}``, matching Node ``qs`` 6.17.2);
+    ``raise_on_limit_exceeded=True`` raises ``ValueError`` in both modes. Later values, indices and
+    comma groups that join such a mapping are appended after its highest index.
 
     For bracket-array assignments such as ``foo[]=1,2,3``, each comma-split payload is wrapped as one
     outer list element (``a[]=b,c&a[]=d`` yields ``{"a": [["b", "c"], "d"]}``, whereas flat
