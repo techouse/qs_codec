@@ -434,6 +434,8 @@ def _parse_query_string_values(value: str, options: DecodeOptions) -> t.Dict[str
     ``_parse_keys`` / ``_parse_object``.
     """
     obj: t.Dict[str, t.Any] = {}
+    # the container `Utils.combine` returned for a key: nothing else references it, so it can grow in place
+    combined: t.Dict[str, t.Any] = {}
 
     clean_str: str = value.replace("?", "", 1) if options.ignore_query_prefix else value
     raw_str: str = clean_str
@@ -601,7 +603,14 @@ def _parse_query_string_values(value: str, options: DecodeOptions) -> t.Dict[str
         # Combine/overwrite according to the configured duplicates policy.
         if existing and part_duplicates == Duplicates.COMBINE:
             # The callback container graph is copied together after parsing.
-            obj[key] = Utils.combine(obj[key], val, options, _copy_appended_values=False)
+            obj[key] = Utils.combine(
+                obj[key],
+                val,
+                options,
+                _copy_appended_values=False,
+                _own=key in combined and obj[key] is combined[key],
+            )
+            combined[key] = obj[key]
         elif not existing or part_duplicates == Duplicates.LAST:
             obj[key] = val
 
@@ -714,7 +723,7 @@ def _parse_object(
                 obj = {"0": leaf}
             elif index is not None and root != decoded_root and parse_lists_enabled:
                 if index < options.list_limit:
-                    obj = [UNDEFINED for _ in range(index + 1)]
+                    obj = [UNDEFINED] * (index + 1)
                     obj[index] = leaf
                 elif options.raise_on_limit_exceeded:
                     raise ValueError(_list_limit_exceeded_message(options.list_limit))
