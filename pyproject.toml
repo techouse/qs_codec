@@ -132,8 +132,10 @@ pythonpath = ["src"]
 testpaths = ["tests"]
 norecursedirs = [".*", "venv", "env", "*.egg", "dist", "build"]
 minversion = "8.1.1"
-addopts = "-rsxX -l --tb=short --strict-markers"
-markers = []
+addopts = "-rsxX -l --tb=short --strict-markers -m 'not scaling'"
+markers = [
+    "scaling: structural scaling checks of the decoder (run with `pytest -m scaling`)",
+]
 
 [tool.mypy]
 mypy_path = "src"
