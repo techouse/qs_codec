@@ -82,8 +82,8 @@ def _restore_list_target(frame: "_MergeFrame") -> None:
 def _filled_positions(values: t.Any) -> t.Sequence[int]:
     """Return the positions of ``values`` that hold something, skipping ``Undefined`` holes.
 
-    Counting holes runs in C and the common shapes (no holes, or one value after a run of holes, which is what
-    ``a[5000]=x`` parses to) need no per-position Python work.
+    A sparse list already knows them. For a ``list``, counting holes runs in C and the common shapes (no holes, or
+    one value after a run of holes) need no per-position Python work.
     """
     if isinstance(values, SparseList):
         return sorted(values.entries)
