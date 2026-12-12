@@ -10,7 +10,8 @@ import pytest
 
 from qs_codec import DecodeOptions, decode
 from qs_codec.models.undefined import UNDEFINED
-from qs_codec.utils.merge_support import SparseSingleList
+from qs_codec.utils import utils as utils_module
+from qs_codec.utils.merge_support import SparseList
 
 
 def _assert_plain(value: t.Any) -> None:
@@ -100,26 +101,89 @@ def test_strict_list_limit_applies_to_indexed_entries() -> None:
         decode("a[20]=x", options)
 
 
-@pytest.mark.parametrize("reverse", [False, True])
-def test_merging_indexed_entries_does_not_materialize_the_holes_of_each_one(
-    monkeypatch: pytest.MonkeyPatch, reverse: bool
+@pytest.mark.parametrize(
+    "query,options,expected",
+    [
+        # two writes far from the start, to one list and then to it again
+        ("a[900000]=x&a[899999]=y", {}, {"a": ["y", "x"]}),
+        ("a[900000]=x&a[900000]=y&a[899999]=z", {}, {"a": ["z", ["x", "y"]]}),
+        ("a[0]=x&a[900000]=y", {}, {"a": ["x", "y"]}),
+        ("a[]=x&a[900000]=y", {}, {"a": ["x", "y"]}),
+        ("a=x&a=y&a[900000]=z", {}, {"a": ["x", "y", "z"]}),
+        ("a=p,q&a[900000]=z", {"comma": True}, {"a": ["p", "q", "z"]}),
+        ("a=s&a[900000]=x", {}, {"a": ["s", "x"]}),
+        ("a[900000]=x&a=s", {}, {"a": ["x", "s"]}),
+        ("a[900000]=x&a[]=y", {}, {"a": ["y", "x"]}),
+        ("a[900000][b]=x&a[900000][c]=y", {}, {"a": [{"b": "x", "c": "y"}]}),
+        ("a[900000]=x&a[900000][b]=y", {}, {"a": ["x", {"b": "y"}]}),
+        ("a[900000]=x&a[b]=y", {}, {"a": {"900000": "x", "b": "y"}}),
+        ("a=s&a[b]=y&a[900000]=z", {}, {"a": ["s", {"b": "y"}, "z"]}),
+    ],
+)
+def test_far_indices_cost_the_entries_not_the_index(
+    monkeypatch: pytest.MonkeyPatch, query: str, options: t.Dict[str, t.Any], expected: t.Any
 ) -> None:
-    calls = 0
-    to_list = SparseSingleList.to_list
+    longest = 0
+    set_item = SparseList.__setitem__
 
-    def counting_to_list(self: SparseSingleList) -> t.List[t.Any]:
-        nonlocal calls
-        calls += 1
-        return to_list(self)
+    def watching_set_item(self: SparseList, index: int, value: t.Any) -> None:
+        nonlocal longest
+        set_item(self, index, value)
+        longest = max(longest, len(self.entries))
 
-    monkeypatch.setattr(SparseSingleList, "to_list", counting_to_list)
-    indices = range(1, 201)
-    query = "&".join(f"a[{i}]={i}" for i in (reversed(indices) if reverse else indices))
+    monkeypatch.setattr(SparseList, "__setitem__", watching_set_item)
 
-    assert decode(query, DecodeOptions(list_limit=1000)) == {"a": [str(i) for i in indices]}
-    # only the first entry, which becomes the list the others are merged into
-    assert calls == 1
+    result = decode(query, DecodeOptions(list_limit=1_000_000, **options))
+
+    assert result == expected
+    _assert_plain(result)
+    assert longest <= 4
 
 
-def test_dense_form_has_undefined_in_every_hole() -> None:
-    assert SparseSingleList(2, "x").to_list() == [UNDEFINED, UNDEFINED, "x"]
+def test_a_sparse_list_is_not_iterable_and_copies_its_entries() -> None:
+    sparse = SparseList.single(2, "x")
+
+    with pytest.raises(TypeError):
+        iter(sparse)  # walking the holes is what it exists to avoid
+    duplicate = copy.copy(sparse)
+    duplicate.append("y")
+
+    assert (len(sparse), sparse.values()) == (3, ["x"])
+    assert (len(duplicate), duplicate.values()) == (4, ["x", "y"])
+    assert sparse[0] is UNDEFINED
+
+
+def test_an_undefined_value_is_a_hole() -> None:
+    sparse = SparseList.single(3, UNDEFINED)
+
+    assert (len(sparse), sparse.items()) == (4, [])
+    assert decode({"a[3]": UNDEFINED, "a[1]": "x"}) == {"a": ["x"]}
+
+
+@pytest.mark.parametrize(
+    "query,options",
+    [
+        ("a[b]=1&a=v&a[9]=w", {}),
+        ("a[b][]=p&a=v&a[3]=s&a[30]=w", {}),
+        ("a[b]=1&a=v&a[3]=s&a[c]=w", {}),
+        ("a=v&a[b]=1&a[3]=s&a[]=t", {"list_limit": 3}),
+        ("a[]=x&a[5]=y&a[]=z&a[2]=w", {}),
+        ("a=x&a=y&a[5]=z&a[b]=w", {}),
+        ("a[1]=x&a[3]=y&a[1]=z&a=s", {"list_limit": 4}),
+    ],
+)
+def test_a_list_made_sparse_for_a_far_index_merges_like_a_dense_one(
+    monkeypatch: pytest.MonkeyPatch, query: str, options: t.Dict[str, t.Any]
+) -> None:
+    def shape(value: t.Any) -> t.Any:
+        if isinstance(value, dict):
+            named = getattr(value, "named", None)
+            return type(value), named, [(key, shape(item)) for key, item in value.items()]
+        if isinstance(value, list):
+            return type(value), [shape(item) for item in value]
+        return value
+
+    dense = shape(decode(query, DecodeOptions(**options)))
+    monkeypatch.setattr(utils_module, "MAX_DENSE_GAP", -(10**9))
+
+    assert shape(decode(query, DecodeOptions(**options))) == dense

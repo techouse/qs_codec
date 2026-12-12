@@ -21,29 +21,112 @@ from ..models.overflow_dict import (
 from ..models.undefined import UNDEFINED, Undefined
 
 
-class SparseSingleList:
-    """A list with one element at ``index`` and holes before it, kept unmaterialized until something needs it.
+class SparseList:
+    """A list held as its filled positions only, like a JavaScript array, until it is compacted.
 
-    It is what ``a[5000]=x`` parses to. A ``list`` would have to hold 5,000 ``Undefined`` entries, so parsing ``n``
-    indexed parameters would allocate, scan and free ``O(n^2)`` of them; JavaScript's sparse arrays get this for free.
-    It only lives between parsing a key and :meth:`~qs_codec.utils.utils.Utils.compact`: merging it into a list
-    writes the one element, anything else calls :meth:`to_list` first, and ``compact`` turns what is left into a
-    one-element ``list``. It is never part of a returned result. ``index`` is at least 1 and ``value`` is never
-    ``Undefined``.
+    It is what ``a[5000]=x`` parses to. A ``list`` would need an ``Undefined`` in every hole, so
+    ``a[5000]=x`` would cost 5,000 entries and ``n`` indexed parameters ``O(n^2)`` of them. Here each entry costs the
+    same wherever it is. It only lives between parsing a key and :meth:`~qs_codec.utils.utils.Utils.compact`, which
+    turns it into a ``list``, so it is never part of a returned result. An ``Undefined`` value is a hole: it counts
+    towards the length and nothing else.
     """
 
-    __slots__: t.Tuple[str, ...] = ("index", "value")
+    __slots__: t.Tuple[str, ...] = ("entries", "length", "conflict")
 
-    def __init__(self, index: int, value: t.Any) -> None:
-        """Hold ``value`` at position ``index``."""
-        self.index = index
-        self.value = value
+    def __init__(self) -> None:
+        """Create an empty list."""
+        self.entries: t.Dict[int, t.Any] = {}
+        self.length: int = 0
+        self.conflict: bool = False  # stands for a `ConflictList`
 
-    def to_list(self) -> t.List[t.Any]:
-        """Return the dense form, with ``Undefined`` in every hole."""
-        dense: t.List[t.Any] = [UNDEFINED] * (self.index + 1)
-        dense[self.index] = self.value
-        return dense
+    @classmethod
+    def single(cls, index: int, value: t.Any) -> "SparseList":
+        """Return a list whose only element is ``value``, at ``index``."""
+        sparse = cls()
+        sparse[index] = value
+        return sparse
+
+    @classmethod
+    def from_values(cls, values: t.Union[t.List[t.Any], t.Tuple[t.Any, ...]]) -> "SparseList":
+        """Return the sparse form of a ``list`` or ``tuple``."""
+        sparse = cls()
+        sparse.entries = {i: value for i, value in enumerate(values) if not isinstance(value, Undefined)}
+        sparse.length = len(values)
+        sparse.conflict = isinstance(values, ConflictList)
+        return sparse
+
+    def __len__(self) -> int:
+        """Return the length, holes included."""
+        return self.length
+
+    def __getitem__(self, index: int) -> t.Any:
+        """Return the element at ``index``, or ``Undefined`` for a hole."""
+        return self.entries.get(index, UNDEFINED)
+
+    def __setitem__(self, index: int, value: t.Any) -> None:
+        """Put ``value`` at ``index``, lengthening the list to reach it."""
+        if isinstance(value, Undefined):
+            self.entries.pop(index, None)
+        else:
+            self.entries[index] = value
+        if index >= self.length:
+            self.length = index + 1
+
+    # Walking every position is the cost this class avoids: use `items` or `values`.
+    __iter__ = None
+
+    def __copy__(self) -> "SparseList":
+        """Return a shallow copy with its own entries."""
+        sparse = SparseList()
+        sparse.entries = dict(self.entries)
+        sparse.length = self.length
+        sparse.conflict = self.conflict
+        return sparse
+
+    def append(self, value: t.Any) -> None:
+        """Put ``value`` after the last position."""
+        self[self.length] = value
+
+    def items(self) -> t.List[t.Tuple[int, t.Any]]:
+        """Return the filled positions and their elements, in index order."""
+        return sorted(self.entries.items())
+
+    def values(self) -> t.List[t.Any]:
+        """Return the elements in index order, holes left out, in the list type this one stands for."""
+        values: t.List[t.Any] = [self.entries[index] for index in sorted(self.entries)]
+        return ConflictList(values) if self.conflict else values
+
+
+# the types a merge treats as a list (typed loosely: `isinstance` would otherwise narrow to their union)
+SEQUENCE_TYPES: t.Any = (list, tuple, SparseList)
+
+
+def _is_conflict_list(value: t.Any) -> bool:
+    """Return whether ``value`` is a list that a ``strict_merge`` conflict made."""
+    return isinstance(value, ConflictList) or (isinstance(value, SparseList) and value.conflict)
+
+
+# A list this much shorter than an incoming index is made sparse instead of being padded with holes.
+MAX_DENSE_GAP: int = 1024
+
+
+def _occupied(values: t.Any) -> t.Iterable[t.Tuple[int, t.Any]]:
+    """Return ``(index, element)`` for the positions of a list that are not holes, in index order."""
+    if isinstance(values, SparseList):
+        return values.items()
+    return [(i, value) for i, value in enumerate(values) if not isinstance(value, Undefined)]
+
+
+def _occupied_count(values: t.Any) -> int:
+    """Return the number of positions of a list that are not holes."""
+    if isinstance(values, SparseList):
+        return len(values.entries)
+    return sum(1 for value in values if not isinstance(value, Undefined))
+
+
+def _overflowed(values: t.Any, max_index: int) -> OverflowDict:
+    """Return the overflow mapping of a list: its elements under their indices."""
+    return OverflowDict({str(i): value for i, value in _occupied(values)}, max_index=max_index)
 
 
 def _list_limit_exceeded_message(limit: int) -> str:
@@ -102,7 +185,7 @@ def _next_free_index(target: t.Mapping[t.Any, t.Any], start_max: int) -> t.Tuple
 
 def _copy_overflow_append_value(value: t.Any) -> t.Any:
     """Copy container values before storing them in an overflow append slot."""
-    if isinstance(value, (dict, list, tuple)):
+    if isinstance(value, (dict, list, tuple, SparseList)):
         return copy.copy(value)
     if isinstance(value, ABCMapping):
         return dict(value)
@@ -134,19 +217,15 @@ def _enforce_list_limit(values: t.List[t.Any], options: DecodeOptions) -> t.Unio
     )
 
 
-def _enforce_list_target_limit(values: t.List[t.Any], options: DecodeOptions) -> t.Union[t.List[t.Any], OverflowDict]:
+def _enforce_list_target_limit(values: t.Any, options: DecodeOptions) -> t.Any:
     """Enforce ``list_limit`` by occupied-slot count (excluding ``Undefined`` holes)."""
     if not values or len(values) <= options.list_limit:
         return values
-    occupied: int = sum(1 for item in values if not isinstance(item, Undefined))
-    if occupied <= options.list_limit:
+    if _occupied_count(values) <= options.list_limit:
         return values
     if options.raise_on_limit_exceeded:
         raise ValueError(_list_limit_exceeded_message(options.list_limit))
-    return OverflowDict(
-        {str(i): item for i, item in enumerate(values) if not isinstance(item, Undefined)},
-        max_index=len(values) - 1,
-    )
+    return _overflowed(values, len(values) - 1)
 
 
 def _partition_overflow_shift_keys(
@@ -240,8 +319,8 @@ def _overflow_source_items(source: t.Any) -> t.List[t.Tuple[t.Any, t.Any]]:
     Positions come first by ascending index (canonical or generated), then any other keys in insertion order,
     which is the order JavaScript enumerates an object. ``Undefined`` holes are skipped.
     """
-    if isinstance(source, (list, tuple)):
-        return [(str(i), item) for i, item in enumerate(source) if not isinstance(item, Undefined)]
+    if isinstance(source, SEQUENCE_TYPES):
+        return [(str(i), item) for i, item in _occupied(source)]
     overflow: OverflowDict = t.cast(OverflowDict, source)
     indexed: t.List[t.Tuple[int, t.Any]] = sorted(_overflow_index_pairs(overflow), key=lambda pair: pair[0])
     seen: t.Set[t.Any] = {key for _, key in indexed}
@@ -287,25 +366,21 @@ def _merge_value_source(target: t.Any, source: t.Any, options: DecodeOptions) ->
     ``None``, ``""``, ``0`` and ``False`` are values to merge, not the absence of one. One exception stays from the
     1.x contract: with ``strict_merge=False`` a falsy scalar merged into a mapping is a no-op.
     """
-    if isinstance(target, (list, tuple)):
+    if isinstance(target, SEQUENCE_TYPES):
         if not options.parse_lists and any(isinstance(el, Undefined) for el in target):
             return _merge_sparse_without_lists(target, source, options)
 
         next_idx: int = len(target)
         if next_idx >= options.list_limit:
-            occupied: int = sum(1 for el in target if not isinstance(el, Undefined))
-            if occupied >= options.list_limit:
+            if _occupied_count(target) >= options.list_limit:
                 if options.raise_on_limit_exceeded:
                     raise ValueError(_list_limit_exceeded_message(options.list_limit))
-                ov: OverflowDict = OverflowDict(
-                    {str(i): el for i, el in enumerate(target) if not isinstance(el, Undefined)},
-                    max_index=next_idx,
-                )
+                ov: OverflowDict = _overflowed(target, next_idx)
                 dict.__setitem__(ov, str(next_idx), source)
                 ov.mark_generated(next_idx)
                 return ov
 
-        mutable_target: t.List[t.Any] = list(target) if isinstance(target, tuple) else t.cast(t.List[t.Any], target)
+        mutable_target: t.Any = list(target) if isinstance(target, tuple) else target
         mutable_target.append(source)
         return mutable_target
 
@@ -342,6 +417,14 @@ def _merge_into_scalar_target(target: t.Any, source: t.Any, options: DecodeOptio
     """Merge a list or mapping ``source`` into a ``target`` that holds no keys of its own."""
     if isinstance(source, OverflowDict):
         return _shift_overflow_source(target, source, options)
+
+    if isinstance(source, SparseList):
+        # The value takes index 0 and every position of the list moves up by one.
+        shifted = SparseList.single(0, target)
+        for i, item in source.items():
+            shifted[i + 1] = item
+        shifted.length = len(source) + 1
+        return _enforce_list_target_limit(shifted, options)
 
     combined: t.List[t.Any] = []
     if isinstance(source, (list, tuple)):

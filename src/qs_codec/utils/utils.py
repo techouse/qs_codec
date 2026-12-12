@@ -29,19 +29,21 @@ from ..constants.decode_constants import MAX_SAFE_ARRAY_INDEX
 from ..models.decode_options import DecodeOptions
 from ..models.overflow_dict import (
     ConflictDict,
-    ConflictList,
     OverflowDict,
     parse_canonical_index,
 )
 from ..models.undefined import UNDEFINED, Undefined
 from .js_number import to_js_string
 from .merge_support import (
-    SparseSingleList,
+    MAX_DENSE_GAP,
+    SEQUENCE_TYPES,
+    SparseList,
     _append_overflow_value,
     _copy_overflow_append_value,
     _enforce_list_limit,
     _enforce_list_target_limit,
     _has_explicit_overflow_collision,
+    _is_conflict_list,
     _is_unnamed_overflow,
     _list_limit_exceeded_message,
     _max_canonical_index,
@@ -49,6 +51,7 @@ from .merge_support import (
     _merge_sparse_without_lists,
     _merge_value_source,
     _next_free_index,
+    _occupied,
     _overflow_source_items,
     _pop_merge_frame,
     _spread_overflow,
@@ -56,12 +59,19 @@ from .merge_support import (
 
 _ABSENT: t.Any = object()
 # the values a merge descends into
-_CONTAINER_TYPES: t.Tuple[type, ...] = (ABCMapping, list, tuple, SparseSingleList)
+_CONTAINER_TYPES: t.Any = (ABCMapping, *SEQUENCE_TYPES)
 
 
 def _restore_list_target(frame: "_MergeFrame") -> None:
-    """Undo the in-place growth of a list merge target."""
+    """Undo the in-place growth of a list merge target.
+
+    A :class:`~qs_codec.utils.merge_support.SparseList` is left as it is: only the decoder holds one, and a decode
+    that raises or turns the list into an overflow mapping has no further use for it.
+    """
     merged: t.List[t.Any] = frame.list_merged
+    if isinstance(merged, SparseList):
+        frame.list_undo.clear()
+        return
     for position, previous in reversed(frame.list_undo):
         if position < len(merged):
             merged[position] = previous
@@ -69,12 +79,14 @@ def _restore_list_target(frame: "_MergeFrame") -> None:
     frame.list_undo.clear()
 
 
-def _filled_positions(values: t.Sequence[t.Any]) -> t.Sequence[int]:
+def _filled_positions(values: t.Any) -> t.Sequence[int]:
     """Return the positions of ``values`` that hold something, skipping ``Undefined`` holes.
 
     Counting holes runs in C and the common shapes (no holes, or one value after a run of holes, which is what
     ``a[5000]=x`` parses to) need no per-position Python work.
     """
+    if isinstance(values, SparseList):
+        return sorted(values.entries)
     size: int = len(values)
     if size < 16:
         return [i for i, item in enumerate(values) if item is not UNDEFINED]
@@ -107,7 +119,7 @@ class _MergeFrame:
     list_index: int = 0
     list_original_length: int = 0
     list_undo: t.List[t.Tuple[int, t.Any]] = field(default_factory=list)
-    list_merged: t.List[t.Any] = field(default_factory=list)
+    list_merged: t.Any = field(default_factory=list)
     active_pair: t.Optional[t.Tuple[int, int]] = None
 
 
@@ -186,32 +198,14 @@ class Utils:
                         last_result = frame.target
                         continue
 
-                    # Unmaterialized `a[i]` lists. A list or a mapping takes the one element of an incoming one as it
-                    # is, so that a run of indexed keys never materializes the holes; everything else works on the
-                    # dense form.
-                    if isinstance(frame.target, SparseSingleList):
-                        frame.target = frame.target.to_list()
-                    if isinstance(frame.source, SparseSingleList):
-                        sparse: SparseSingleList = frame.source
-                        if isinstance(frame.target, list) and frame.options.parse_lists:
-                            frame.list_source = {sparse.index: sparse.value}
-                            frame.list_positions = (sparse.index,)
-                            frame.list_index = 0
-                            frame.list_merged = frame.target
-                            frame.list_original_length = len(frame.target)
-                            frame.phase = "list_iter"
-                            continue
-                        if _is_unnamed_overflow(frame.target):
-                            frame.merge_target = t.cast(OverflowDict, frame.target)
-                            frame.source_items = [(str(sparse.index), sparse.value)]
-                            frame.entry_index = 0
-                            frame.phase = "ov_iter"
-                            continue
-                        frame.source = (
-                            {str(sparse.index): sparse.value}
-                            if isinstance(frame.target, ABCMapping)
-                            else sparse.to_list()
-                        )
+                    if isinstance(frame.source, SparseList):
+                        if isinstance(frame.target, (list, tuple)):
+                            # Padding a list up to a far index would cost the index rather than the entries.
+                            if len(frame.source) > len(frame.target) + MAX_DENSE_GAP:
+                                frame.target = SparseList.from_values(frame.target)
+                        elif isinstance(frame.target, ABCMapping) and not _is_unnamed_overflow(frame.target):
+                            # A mapping takes the positions as string keys, and keeps being the same mapping.
+                            frame.source = {str(i): item for i, item in frame.source.items()}
 
                     current_target: t.Any = frame.target
                     current_source: t.Any = frame.source
@@ -219,8 +213,8 @@ class Utils:
                     # Track the active path so cyclic pairs terminate and shared siblings still merge.
                     if (
                         frame.active_pair is None
-                        and isinstance(current_target, (ABCMapping, list, tuple))
-                        and isinstance(current_source, (ABCMapping, list, tuple))
+                        and isinstance(current_target, _CONTAINER_TYPES)
+                        and isinstance(current_source, _CONTAINER_TYPES)
                     ):
                         pair: t.Tuple[int, int] = (id(current_target), id(current_source))
                         if pair in active_pairs:
@@ -230,7 +224,7 @@ class Utils:
                         active_pairs.add(pair)
                         frame.active_pair = pair
 
-                    source_is_sequence: bool = isinstance(current_source, (list, tuple))
+                    source_is_sequence: bool = isinstance(current_source, SEQUENCE_TYPES)
                     source_is_overflow: bool = Utils.is_overflow(current_source)
 
                     if not source_is_sequence and not isinstance(current_source, ABCMapping):
@@ -239,13 +233,13 @@ class Utils:
                         _pop_merge_frame(stack, active_pairs)
                         continue
 
-                    if not isinstance(current_target, (ABCMapping, list, tuple)):
+                    if not isinstance(current_target, _CONTAINER_TYPES):
                         # The target is a value: the two become a list, or an overflow mapping past the limit.
                         last_result = _merge_into_scalar_target(current_target, current_source, frame.options)
                         _pop_merge_frame(stack, active_pairs)
                         continue
 
-                    target_is_sequence: bool = isinstance(current_target, (list, tuple))
+                    target_is_sequence: bool = isinstance(current_target, SEQUENCE_TYPES)
 
                     # An overflow mapping stands for a list past the limit, so a list (or another overflow mapping)
                     # merges into it the way a list merges into a list: see ``ov_iter``.
@@ -253,14 +247,12 @@ class Utils:
                     if source_is_sequence:
                         if _is_unnamed_overflow(current_target):
                             overflow_target = t.cast(OverflowDict, current_target)
-                    elif source_is_overflow and not isinstance(current_target, (ConflictList, ConflictDict)):
+                    elif source_is_overflow and not (
+                        isinstance(current_target, ConflictDict) or _is_conflict_list(current_target)
+                    ):
                         if target_is_sequence:
                             overflow_target = OverflowDict(
-                                {
-                                    str(i): item
-                                    for i, item in enumerate(current_target)
-                                    if not isinstance(item, Undefined)
-                                },
+                                {str(i): item for i, item in _occupied(current_target)},
                                 max_index=len(current_target) - 1,
                             )
                         elif _is_unnamed_overflow(current_target):
@@ -293,7 +285,7 @@ class Utils:
                             # The target list grows in place, so keep what is needed to put it back if the merge
                             # raises or turns out to overflow.
                             frame.list_merged = (
-                                current_target if isinstance(current_target, list) else list(current_target)
+                                list(current_target) if isinstance(current_target, tuple) else current_target
                             )
                             frame.list_original_length = len(frame.list_merged)
                             frame.phase = "list_iter"
@@ -307,21 +299,17 @@ class Utils:
                             frame.target = current_target.copy()
                         else:
                             frame.target = dict(current_target)
-                        frame.source = {
-                            str(i): item for i, item in enumerate(current_source) if not isinstance(item, Undefined)
-                        }
+                        frame.source = {str(i): item for i, item in _occupied(current_source)}
                         continue
 
                     # The source is a mapping from here on.
                     if target_is_sequence:
-                        target_values = {
-                            str(i): item for i, item in enumerate(current_target) if not isinstance(item, Undefined)
-                        }
+                        target_values = {str(i): item for i, item in _occupied(current_target)}
                         if source_is_overflow:
                             source_overflow = t.cast(OverflowDict, current_source)
                             seeded_max = _max_canonical_index(target_values, source_overflow.max_index)
                             frame.target = OverflowDict(target_values, max_index=seeded_max, named=True)
-                        elif isinstance(current_target, ConflictList):
+                        elif _is_conflict_list(current_target):
                             frame.target = ConflictDict(target_values, max_index=len(current_target) - 1)
                         else:
                             frame.target = target_values
@@ -473,6 +461,9 @@ class Utils:
                             merged_list.append(source_value)
                         continue
 
+                    if isinstance(merged_list, SparseList):
+                        merged_list[idx] = source_value
+                        continue
                     if idx >= len(merged_list):
                         merged_list.extend([UNDEFINED] * (idx + 1 - len(merged_list)))
                     else:
@@ -526,8 +517,8 @@ class Utils:
                     if isinstance(v, Undefined):
                         del node[k]
                         continue
-                    if isinstance(v, SparseSingleList):
-                        v = node[k] = [v.value]  # its holes are compacted away
+                    if isinstance(v, SparseList):
+                        v = node[k] = v.values()  # its holes are compacted away
                     if isinstance(v, (dict, list)) and id(v) not in visited:
                         # Mark before descending to avoid re-pushing the same object through a cycle.
                         visited.add(id(v))
@@ -540,8 +531,8 @@ class Utils:
                     if isinstance(v, Undefined):
                         changed = True
                         continue
-                    if isinstance(v, SparseSingleList):
-                        v = [v.value]
+                    if isinstance(v, SparseList):
+                        v = v.values()
                         changed = True
                     if isinstance(v, (dict, list)) and id(v) not in visited:
                         visited.add(id(v))
