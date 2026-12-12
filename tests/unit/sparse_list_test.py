@@ -4,12 +4,13 @@ The expected values are those of Node ``qs`` 6.17.2.
 """
 
 import copy
+import json
 import typing as t
 
 import pytest
 
-from qs_codec import DecodeOptions, decode
-from qs_codec.models.undefined import UNDEFINED
+from qs_codec import DecodeKind, DecodeOptions, decode
+from qs_codec.models.undefined import UNDEFINED, Undefined
 from qs_codec.utils import utils as utils_module
 from qs_codec.utils.merge_support import SparseList
 
@@ -187,3 +188,100 @@ def test_a_list_made_sparse_for_a_far_index_merges_like_a_dense_one(
     monkeypatch.setattr(utils_module, "MAX_DENSE_GAP", -(10**9))
 
     assert shape(decode(query, DecodeOptions(**options))) == dense
+
+
+@pytest.mark.parametrize("index", [4, 16, 17, 1024, 1025, 2048])
+def test_sparse_promotion_preserves_alias_and_cycle_identity(index: int) -> None:
+    shared = ["s"]
+    aliased = decode({"a": shared, "b": shared, f"a[{index}]": "x"}, DecodeOptions(list_limit=4096))
+    assert aliased["a"] is aliased["b"]
+    assert aliased["a"] == ["s", "x"]
+    assert shared == ["s"]
+
+    cyclic: t.List[t.Any] = []
+    cyclic.append(cyclic)
+    cycled = decode({"a": cyclic, f"a[{index}]": "x"}, DecodeOptions(list_limit=4096))
+    assert cycled["a"][0] is cycled["a"]
+    assert cycled["a"][1] == "x"
+
+
+def test_sparse_promotion_keeps_aliases_synchronized_across_later_writes_and_tuples() -> None:
+    shared_list = ["s"]
+    merged = decode(
+        {"a": shared_list, "b": shared_list, "a[1500]": "x", "b[1]": "y", "b[1500]": "z"},
+        DecodeOptions(list_limit=4096),
+    )
+    assert merged["a"] is merged["b"]
+    assert merged["a"] == ["s", "y", "x", "z"]
+    assert shared_list == ["s"]
+
+    shared_dict: t.Dict[str, t.Any] = {"list": ["one"]}
+    with_tuple = decode(
+        {"a": shared_dict, "b": (shared_dict,), "a[list][1500]": "end", "[a]": "tail"},
+        DecodeOptions(list_limit=1600),
+    )
+    assert isinstance(with_tuple["b"], tuple)
+    assert type(with_tuple["a"][0]["list"]) is list
+    assert type(with_tuple["b"][0]["list"]) is list
+    assert with_tuple["a"][0]["list"] is with_tuple["b"][0]["list"]
+    assert with_tuple["a"][0]["list"] == ["one", "end"]
+    assert shared_dict == {"list": ["one"]}
+    assert json.loads(json.dumps(with_tuple))["b"][0]["list"] == ["one", "end"]
+
+    # Direct Undefined and nested tuples are also stripped without converting tuples into lists.
+    nested_tuple = decode({"a": (UNDEFINED, (UNDEFINED, "kept"))})
+    assert nested_tuple == {"a": (("kept",),)}
+    assert isinstance(nested_tuple["a"], tuple) and isinstance(nested_tuple["a"][0], tuple)
+
+
+def test_sparse_promotion_handles_self_cyclic_nested_write_and_callback_alias() -> None:
+    cyclic: t.List[t.Any] = []
+    cyclic.append(cyclic)
+    result = decode({"a": cyclic, "a[0][1500]": "x", "a[1]": "y"}, DecodeOptions(list_limit=4096))
+    assert result["a"][0] is result["a"]
+    assert result["a"][1:] == ["y", "x"]
+
+    shared = ["x"]
+
+    def cb(v: t.Optional[str], charset: t.Any, *, kind: DecodeKind) -> t.Any:
+        _ = charset
+        if kind == DecodeKind.KEY:
+            return None if v == "skip" else v
+        return "z" if v == "different" else shared
+
+    callback_result = decode("a=x&skip=stale&b=x&a[1500]=different", DecodeOptions(decoder=cb, list_limit=1800))
+    assert callback_result == {"a": ["x", "z"], "b": ["x", "z"]}
+    assert callback_result["a"] is callback_result["b"]
+    assert shared == ["x"]
+
+
+def test_opaque_object_comparing_equal_to_undefined_is_not_dropped() -> None:
+    class PretendsToBeUndefined:
+        def __eq__(self, other: object) -> bool:
+            return isinstance(other, Undefined)
+
+    opaque = PretendsToBeUndefined()
+    result = decode({"a": [], "a[]": [opaque] * 15 + ["last"]})
+    assert len(result["a"]) == 16
+    assert all(item is opaque for item in result["a"][:15])
+    assert result["a"][-1] == "last"
+
+
+def test_strided_indices_promote_to_sparse_without_allocating_dense_holes(monkeypatch: pytest.MonkeyPatch) -> None:
+    max_entries = 0
+    set_item = SparseList.__setitem__
+
+    def watching_set_item(self: SparseList, index: int, value: t.Any) -> None:
+        nonlocal max_entries
+        set_item(self, index, value)
+        max_entries = max(max_entries, len(self.entries))
+
+    monkeypatch.setattr(SparseList, "__setitem__", watching_set_item)
+
+    n = 64
+    for step in (16, 1024):
+        query = "&".join(f"a[{i * step}]=v" for i in range(n))
+        result = decode(query, DecodeOptions(list_limit=n * step + 1))
+        assert result == {"a": ["v"] * n}
+        _assert_plain(result)
+    assert max_entries == n

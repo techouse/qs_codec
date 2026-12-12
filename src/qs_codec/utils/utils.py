@@ -43,6 +43,7 @@ from .merge_support import (
     _enforce_list_limit,
     _enforce_list_target_limit,
     _has_explicit_overflow_collision,
+    _has_holes,
     _is_conflict_list,
     _is_unnamed_overflow,
     _list_limit_exceeded_message,
@@ -63,13 +64,17 @@ _CONTAINER_TYPES: t.Any = (ABCMapping, *SEQUENCE_TYPES)
 
 
 def _restore_list_target(frame: "_MergeFrame") -> None:
-    """Undo the in-place growth of a list merge target.
-
-    A :class:`~qs_codec.utils.merge_support.SparseList` is left as it is: only the decoder holds one, and a decode
-    that raises or turns the list into an overflow mapping has no further use for it.
-    """
-    merged: t.List[t.Any] = frame.list_merged
+    """Undo the in-place growth of a list or sparse-list merge target."""
+    merged: t.Any = frame.list_merged
     if isinstance(merged, SparseList):
+        for position, previous in reversed(frame.list_undo):
+            if isinstance(previous, Undefined):
+                merged.entries.pop(position, None)
+            else:
+                merged.entries[position] = previous
+        for pos in [key for key in merged.entries if key >= frame.list_original_length]:
+            del merged.entries[pos]
+        merged.length = frame.list_original_length
         frame.list_undo.clear()
         return
     for position, previous in reversed(frame.list_undo):
@@ -82,23 +87,81 @@ def _restore_list_target(frame: "_MergeFrame") -> None:
 def _filled_positions(values: t.Any) -> t.Sequence[int]:
     """Return the positions of ``values`` that hold something, skipping ``Undefined`` holes.
 
-    A sparse list already knows them. For a ``list``, counting holes runs in C and the common shapes (no holes, or
-    one value after a run of holes) need no per-position Python work.
+    Identity comparison avoids invoking user ``__eq__`` methods that might compare equal to ``UNDEFINED``.
     """
     if isinstance(values, SparseList):
         return sorted(values.entries)
-    size: int = len(values)
-    if size < 16:
-        return [i for i, item in enumerate(values) if item is not UNDEFINED]
-    try:
-        holes: int = values.count(UNDEFINED)
-    except Exception:  # pylint: disable=broad-except  # an element with an unusual ``__eq__``
-        holes = -1
-    if holes == 0:
-        return range(size)
-    if holes == size - 1 and values[-1] is not UNDEFINED:
-        return (size - 1,)
     return [i for i, item in enumerate(values) if item is not UNDEFINED]
+
+
+def _materialize_sparse(sparse: SparseList, compacted: t.Dict[int, t.List[t.Any]]) -> t.List[t.Any]:
+    """Convert ``sparse`` into a plain ``list`` once, updating its backing ``origin`` list in place when present."""
+    sparse_id: int = id(sparse)
+    existing: t.Optional[t.List[t.Any]] = compacted.get(sparse_id)
+    if existing is not None:
+        return existing
+    values: t.List[t.Any] = sparse.values()
+    if sparse.origin is not None:
+        sparse.origin[:] = values
+        result: t.List[t.Any] = sparse.origin
+    else:
+        result = values
+    compacted[sparse_id] = result
+    return result
+
+
+def _compact_tuple(
+    root_tuple: t.Tuple[t.Any, ...],
+    compacted: t.Dict[int, t.List[t.Any]],
+    tuple_cache: t.Dict[int, t.Tuple[t.Any, ...]],
+) -> t.Tuple[t.Any, ...]:
+    """Rebuild a tuple iteratively only if it (or a nested tuple) directly holds ``Undefined`` or ``SparseList``."""
+    root_id: int = id(root_tuple)
+    cached: t.Optional[t.Tuple[t.Any, ...]] = tuple_cache.get(root_id)
+    if cached is not None:
+        return cached
+
+    needs_walk: bool = False
+    for item in root_tuple:
+        if isinstance(item, (Undefined, SparseList, tuple)):
+            needs_walk = True
+            break
+    if not needs_walk:
+        tuple_cache[root_id] = root_tuple
+        return root_tuple
+
+    walk: t.List[t.Tuple[t.Tuple[t.Any, ...], bool]] = [(root_tuple, False)]
+    while walk:
+        current, expanded = walk.pop()
+        cur_id: int = id(current)
+        if cur_id in tuple_cache:
+            continue
+        if expanded:
+            kept: t.List[t.Any] = []
+            changed: bool = False
+            for item in current:
+                if isinstance(item, Undefined):
+                    changed = True
+                    continue
+                if isinstance(item, SparseList):
+                    kept.append(_materialize_sparse(item, compacted))
+                    changed = True
+                    continue
+                if isinstance(item, tuple):
+                    replaced: t.Tuple[t.Any, ...] = tuple_cache[id(item)]
+                    if replaced is not item:
+                        changed = True
+                    kept.append(replaced)
+                    continue
+                kept.append(item)
+            tuple_cache[cur_id] = tuple(kept) if changed else current
+            continue
+        walk.append((current, True))
+        for item in current:
+            if isinstance(item, tuple) and id(item) not in tuple_cache:
+                walk.append((item, False))
+
+    return tuple_cache[root_id]
 
 
 @dataclass
@@ -138,6 +201,8 @@ class Utils:
         options: t.Optional[DecodeOptions] = None,
         *,
         _active_pairs: t.Optional[t.Set[t.Tuple[int, int]]] = None,
+        _own: bool = False,
+        _sparse_by_origin: t.Optional[t.Dict[int, SparseList]] = None,
     ) -> t.Union[t.Dict[str, t.Any], t.List[t.Any], t.Tuple[t.Any], t.Any]:
         """
         Merge `source` into `target` in a qs-compatible way.
@@ -181,6 +246,7 @@ class Utils:
         """
         opts: DecodeOptions = options if options is not None else DecodeOptions()
         active_pairs: t.Set[t.Tuple[int, int]] = _active_pairs if _active_pairs is not None else set()
+        sparse_by_origin: t.Dict[int, SparseList] = _sparse_by_origin if _sparse_by_origin is not None else {}
         last_result: t.Any = None
 
         root_frame: _MergeFrame = _MergeFrame(target=target, source=source, options=opts)
@@ -198,11 +264,24 @@ class Utils:
                         last_result = frame.target
                         continue
 
+                    if isinstance(frame.target, list) and sparse_by_origin:
+                        promoted_existing: t.Optional[SparseList] = sparse_by_origin.get(id(frame.target))
+                        if promoted_existing is not None:
+                            frame.target = promoted_existing
+
                     if isinstance(frame.source, SparseList):
                         if isinstance(frame.target, (list, tuple)):
-                            # Padding a list up to a far index would cost the index rather than the entries.
-                            if len(frame.source) > len(frame.target) + MAX_DENSE_GAP:
-                                frame.target = SparseList.from_values(frame.target)
+                            # Padding a list up to a far index (or repeatedly striding past MAX_DENSE_GAP)
+                            # would cost the index rather than the entries.
+                            target_len: int = len(frame.target)
+                            source_len: int = len(frame.source)
+                            if source_len > target_len + MAX_DENSE_GAP or (
+                                source_len > target_len + 1 and target_len >= MAX_DENSE_GAP
+                            ):
+                                promoted: SparseList = SparseList.from_values(frame.target)
+                                if promoted.origin is not None:
+                                    sparse_by_origin[id(promoted.origin)] = promoted
+                                frame.target = promoted
                         elif isinstance(frame.target, ABCMapping) and not _is_unnamed_overflow(frame.target):
                             # A mapping takes the positions as string keys, and keeps being the same mapping.
                             frame.source = {str(i): item for i, item in frame.source.items()}
@@ -216,7 +295,12 @@ class Utils:
                         and isinstance(current_target, _CONTAINER_TYPES)
                         and isinstance(current_source, _CONTAINER_TYPES)
                     ):
-                        pair: t.Tuple[int, int] = (id(current_target), id(current_source))
+                        target_identity: int = (
+                            id(current_target.origin)
+                            if isinstance(current_target, SparseList) and current_target.origin is not None
+                            else id(current_target)
+                        )
+                        pair: t.Tuple[int, int] = (target_identity, id(current_source))
                         if pair in active_pairs:
                             stack.pop()
                             last_result = current_target
@@ -229,7 +313,7 @@ class Utils:
 
                     if not source_is_sequence and not isinstance(current_source, ABCMapping):
                         # A value (scalar, null or opaque object) merged into a container or another value.
-                        last_result = _merge_value_source(current_target, current_source, frame.options)
+                        last_result = _merge_value_source(current_target, current_source, frame.options, own=_own)
                         _pop_merge_frame(stack, active_pairs)
                         continue
 
@@ -268,11 +352,11 @@ class Utils:
                         if target_is_sequence:
                             # If the target sequence contains `Undefined`, we may need to promote it
                             # to a dict keyed by indices for stable writes.
-                            if not frame.options.parse_lists and any(
-                                isinstance(el, Undefined) for el in current_target
-                            ):
+                            if not frame.options.parse_lists and _has_holes(current_target):
                                 last_result = _merge_sparse_without_lists(
-                                    t.cast(t.List[t.Any], current_target), current_source, frame.options
+                                    t.cast(t.Union[t.List[t.Any], t.Tuple[t.Any, ...], SparseList], current_target),
+                                    current_source,
+                                    frame.options,
                                 )
                                 _pop_merge_frame(stack, active_pairs)
                                 continue
@@ -298,7 +382,7 @@ class Utils:
                         elif isinstance(current_target, ConflictDict):
                             frame.target = current_target.copy()
                         else:
-                            frame.target = dict(current_target)
+                            frame.target = dict(t.cast(t.Mapping[t.Any, t.Any], current_target))
                         frame.source = {str(i): item for i, item in _occupied(current_source)}
                         continue
 
@@ -324,7 +408,9 @@ class Utils:
                         frame.merge_target = OverflowDict(current_target, max_index=seeded_max)
                     else:
                         frame.merge_target = (
-                            current_target if isinstance(current_target, dict) else dict(current_target)
+                            current_target
+                            if isinstance(current_target, dict)
+                            else dict(t.cast(t.Mapping[t.Any, t.Any], current_target))
                         )
                     frame.pending_updates = {}
                     frame.source_items = list(current_source.items())
@@ -462,6 +548,8 @@ class Utils:
                         continue
 
                     if isinstance(merged_list, SparseList):
+                        if idx < frame.list_original_length:
+                            frame.list_undo.append((idx, UNDEFINED))
                         merged_list[idx] = source_value
                         continue
                     if idx >= len(merged_list):
@@ -472,8 +560,13 @@ class Utils:
                     continue
 
                 # frame.phase == "list_wait_child"
+                if isinstance(frame.list_merged, list) and sparse_by_origin:
+                    promoted_parent: t.Optional[SparseList] = sparse_by_origin.get(id(frame.list_merged))
+                    if promoted_parent is not None:
+                        frame.list_merged = promoted_parent
                 wait_idx: int = frame.list_positions[frame.list_index - 1]
-                frame.list_undo.append((wait_idx, frame.list_merged[wait_idx]))
+                if wait_idx < frame.list_original_length:
+                    frame.list_undo.append((wait_idx, frame.list_merged[wait_idx]))
                 frame.list_merged[wait_idx] = last_result
                 frame.phase = "list_iter"
         except BaseException:
@@ -489,12 +582,17 @@ class Utils:
         return last_result
 
     @staticmethod
-    def compact(root: t.Dict[str, t.Any]) -> t.Dict[str, t.Any]:
+    def compact(
+        root: t.Dict[str, t.Any],
+        *,
+        _sparse_by_origin: t.Optional[t.Dict[int, SparseList]] = None,
+    ) -> t.Dict[str, t.Any]:
         """
-        Remove all `Undefined` sentinels from a nested container in place.
+        Remove all `Undefined` sentinels and materialize internal `SparseList` holders in place.
 
-        Traversal is iterative (explicit stack) to avoid deep recursion, and a per-object `visited` set prevents infinite
-        loops on cyclic inputs.
+        Traversal is iterative (explicit stack) to avoid deep recursion, descends through tuples so
+        mutable containers reachable only via tuples are compacted too, and uses a per-object `visited`
+        set to prevent infinite loops on cyclic inputs.
 
         Args:
             root: Dictionary to clean. It is mutated and also returned.
@@ -502,13 +600,19 @@ class Utils:
         Returns:
             The same `root` object for chaining.
         """
+        compacted_sparse: t.Dict[int, t.List[t.Any]] = {}
+        tuple_cache: t.Dict[int, t.Tuple[t.Any, ...]] = {}
+        if _sparse_by_origin:
+            for sparse in _sparse_by_origin.values():
+                _materialize_sparse(sparse, compacted_sparse)
+
         # Depth-first traversal without recursion.
-        stack: t.Deque[t.Union[t.Dict[t.Any, t.Any], t.List[t.Any]]] = deque([root])
+        stack: t.Deque[t.Union[t.Dict[t.Any, t.Any], t.List[t.Any], t.Tuple[t.Any, ...]]] = deque([root])
         # Track object identities to avoid revisiting in cycles.
         visited: t.Set[int] = {id(root)}
 
         while stack:
-            node: t.Union[t.Dict[t.Any, t.Any], t.List[t.Any]] = stack.pop()
+            node: t.Union[t.Dict[t.Any, t.Any], t.List[t.Any], t.Tuple[t.Any, ...]] = stack.pop()
             if isinstance(node, dict):
                 # Copy keys so we can delete from the dict during iteration.
                 for k in list(node.keys()):
@@ -518,8 +622,10 @@ class Utils:
                         del node[k]
                         continue
                     if isinstance(v, SparseList):
-                        v = node[k] = v.values()  # its holes are compacted away
-                    if isinstance(v, (dict, list)) and id(v) not in visited:
+                        v = node[k] = _materialize_sparse(v, compacted_sparse)
+                    elif isinstance(v, tuple):
+                        v = node[k] = _compact_tuple(v, compacted_sparse, tuple_cache)
+                    if isinstance(v, (dict, list, tuple)) and id(v) not in visited:
                         # Mark before descending to avoid re-pushing the same object through a cycle.
                         visited.add(id(v))
                         stack.append(v)
@@ -532,14 +638,24 @@ class Utils:
                         changed = True
                         continue
                     if isinstance(v, SparseList):
-                        v = v.values()
+                        v = _materialize_sparse(v, compacted_sparse)
                         changed = True
-                    if isinstance(v, (dict, list)) and id(v) not in visited:
+                    elif isinstance(v, tuple):
+                        new_tuple: t.Tuple[t.Any, ...] = _compact_tuple(v, compacted_sparse, tuple_cache)
+                        if new_tuple is not v:
+                            v = new_tuple
+                            changed = True
+                    if isinstance(v, (dict, list, tuple)) and id(v) not in visited:
                         visited.add(id(v))
                         stack.append(v)
                     kept.append(v)
                 if changed:
                     node[:] = kept
+            elif isinstance(node, tuple):
+                for v in node:
+                    if isinstance(v, (dict, list, tuple)) and id(v) not in visited:
+                        visited.add(id(v))
+                        stack.append(v)
         return root
 
     @staticmethod

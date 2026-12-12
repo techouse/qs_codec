@@ -195,6 +195,9 @@ def decode(
     if decode_from_string and not structured_scan.has_any_structured_syntax:
         return Utils.compact(temp_obj)
 
+    # Track lists promoted to `SparseList` so aliases and cycles keep one list identity across merges and compaction.
+    sparse_by_origin: t.Dict[int, SparseList] = {}
+
     # The copied mapping can also be a nested merge target if the input references its root.
     tokens = temp_obj.items() if decode_from_string else list(temp_obj.items())
     for key, val in tokens:
@@ -207,7 +210,9 @@ def decode(
             # If a structured key already materialized the same key, preserve
             # historical merge semantics instead of overwriting.
             if key in obj:
-                obj = Utils.merge(obj, {key: val}, opts)  # type: ignore [assignment]
+                obj = Utils.merge(  # type: ignore [assignment]
+                    obj, {key: val}, opts, _own=True, _sparse_by_origin=sparse_by_origin
+                )
             else:
                 obj[key] = val
             continue
@@ -218,9 +223,11 @@ def decode(
             obj = new_obj
             continue
 
-        obj = Utils.merge(obj, new_obj, opts)  # type: ignore [assignment]
+        obj = Utils.merge(  # type: ignore [assignment]
+            obj, new_obj, opts, _own=True, _sparse_by_origin=sparse_by_origin
+        )
 
-    return Utils.compact(obj)
+    return Utils.compact(obj, _sparse_by_origin=sparse_by_origin)
 
 
 # Alias for decode function

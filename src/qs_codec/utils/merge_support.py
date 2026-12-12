@@ -31,13 +31,14 @@ class SparseList:
     towards the length and nothing else.
     """
 
-    __slots__: t.Tuple[str, ...] = ("entries", "length", "conflict")
+    __slots__: t.Tuple[str, ...] = ("entries", "length", "conflict", "origin")
 
     def __init__(self) -> None:
         """Create an empty list."""
         self.entries: t.Dict[int, t.Any] = {}
         self.length: int = 0
         self.conflict: bool = False  # stands for a `ConflictList`
+        self.origin: t.Optional[t.List[t.Any]] = None
 
     @classmethod
     def single(cls, index: int, value: t.Any) -> "SparseList":
@@ -48,11 +49,12 @@ class SparseList:
 
     @classmethod
     def from_values(cls, values: t.Union[t.List[t.Any], t.Tuple[t.Any, ...]]) -> "SparseList":
-        """Return the sparse form of a ``list`` or ``tuple``."""
+        """Return the sparse form of a ``list`` or ``tuple``, retaining a ``list``'s identity for compaction."""
         sparse = cls()
         sparse.entries = {i: value for i, value in enumerate(values) if not isinstance(value, Undefined)}
         sparse.length = len(values)
         sparse.conflict = isinstance(values, ConflictList)
+        sparse.origin = values if isinstance(values, list) else None
         return sparse
 
     def __len__(self) -> int:
@@ -106,8 +108,9 @@ def _is_conflict_list(value: t.Any) -> bool:
     return isinstance(value, ConflictList) or (isinstance(value, SparseList) and value.conflict)
 
 
-# A list this much shorter than an incoming index is made sparse instead of being padded with holes.
-MAX_DENSE_GAP: int = 1024
+# A list this much shorter than an incoming index (or already this long when a sparse index adds holes)
+# is made sparse instead of being padded with holes.
+MAX_DENSE_GAP: int = 16
 
 
 def _occupied(values: t.Any) -> t.Iterable[t.Tuple[int, t.Any]]:
@@ -122,6 +125,13 @@ def _occupied_count(values: t.Any) -> int:
     if isinstance(values, SparseList):
         return len(values.entries)
     return sum(1 for value in values if not isinstance(value, Undefined))
+
+
+def _has_holes(values: t.Any) -> bool:
+    """Return whether a sequence holds at least one ``Undefined`` hole."""
+    if isinstance(values, SparseList):
+        return len(values.entries) < values.length
+    return any(isinstance(value, Undefined) for value in values)
 
 
 def _overflowed(values: t.Any, max_index: int) -> OverflowDict:
@@ -342,32 +352,33 @@ def _append_overflow_value(target: OverflowDict, value: t.Any, options: DecodeOp
 
 
 def _merge_sparse_without_lists(
-    target: t.Union[t.List[t.Any], t.Tuple[t.Any, ...]], source: t.Any, options: DecodeOptions
+    target: t.Union[t.List[t.Any], t.Tuple[t.Any, ...], SparseList], source: t.Any, options: DecodeOptions
 ) -> t.Any:
     """Merge into a sequence that holds holes while list parsing is disabled, collapsing it to a keyed mapping."""
-    target_by_index: t.Dict[int, t.Any] = dict(enumerate(target))
+    target_by_index: t.Dict[int, t.Any] = dict(_occupied(target))
+    target_len: int = len(target)
 
-    if isinstance(source, (list, tuple)):
-        for i, item in enumerate(source):
-            if not isinstance(item, Undefined):
-                target_by_index[i] = item
+    if isinstance(source, SEQUENCE_TYPES):
+        for i, item in _occupied(source):
+            target_by_index[i] = item
     else:
-        target_by_index[len(target_by_index)] = source
+        target_by_index[target_len] = source
 
-    # When list parsing is disabled, collapse to a string-keyed dict and drop sentinels.
-    if any(isinstance(value, Undefined) for value in target_by_index.values()):
-        return {str(i): target_by_index[i] for i in target_by_index if not isinstance(target_by_index[i], Undefined)}
-    return _enforce_list_limit([el for el in target_by_index.values() if not isinstance(el, Undefined)], options)
+    # When list parsing is disabled, collapse to a string-keyed dict if any hole remains.
+    result_len: int = max(target_len, max(target_by_index, default=-1) + 1)
+    if len(target_by_index) < result_len:
+        return {str(i): target_by_index[i] for i in sorted(target_by_index)}
+    return _enforce_list_limit([target_by_index[i] for i in sorted(target_by_index)], options)
 
 
-def _merge_value_source(target: t.Any, source: t.Any, options: DecodeOptions) -> t.Any:
+def _merge_value_source(target: t.Any, source: t.Any, options: DecodeOptions, *, own: bool = False) -> t.Any:
     """Merge a value source (scalar, ``None`` or opaque object) into ``target``.
 
     ``None``, ``""``, ``0`` and ``False`` are values to merge, not the absence of one. One exception stays from the
     1.x contract: with ``strict_merge=False`` a falsy scalar merged into a mapping is a no-op.
     """
     if isinstance(target, SEQUENCE_TYPES):
-        if not options.parse_lists and any(isinstance(el, Undefined) for el in target):
+        if not options.parse_lists and _has_holes(target):
             return _merge_sparse_without_lists(target, source, options)
 
         next_idx: int = len(target)
@@ -398,13 +409,17 @@ def _merge_value_source(target: t.Any, source: t.Any, options: DecodeOptions) ->
                 target.max_index = next_conflict
                 return target
 
-            conflict_pair = _limited_pair(dict(target), source, options)
+            conflict_target = target if own and isinstance(target, dict) else dict(target)
+            conflict_pair = _limited_pair(conflict_target, source, options)
             return ConflictList(conflict_pair) if isinstance(conflict_pair, list) else conflict_pair
 
         # `strict_merge=False`: only a non-empty string becomes a key of the mapping, any other scalar wraps the pair.
         if _is_falsy_merge_source(source):
             return target
         if isinstance(source, str):
+            if own and isinstance(target, dict):
+                target[source] = True
+                return target
             new_target = dict(target)
             new_target[source] = True
             return new_target

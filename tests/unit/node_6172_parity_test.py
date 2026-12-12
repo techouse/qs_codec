@@ -557,3 +557,31 @@ class TestEncodeUtilsEmptyValues:
         options = EncodeOptions(list_format=ListFormat.COMMA)
         assert encode({"a": ["b", {"length": 0}, "c"]}, options) == "a=b,,c"
         assert encode({"a": ["b", {"toString": "x"}, "c"]}, EncodeOptions(list_format=ListFormat.COMMA)) == "a=b,,c"
+
+    def test_nested_filter_list_skips_none_and_undefined_entries(self) -> None:
+        from qs_codec.models.undefined import UNDEFINED
+
+        assert encode({"a": {None: "visible", "a": "yes"}}, EncodeOptions(filter=["a", None])) == "a%5Ba%5D=yes"
+        assert (
+            encode({"a": {UNDEFINED: "visible", "a": "yes"}}, EncodeOptions(filter=["a", UNDEFINED]))  # type: ignore[list-item]
+            == "a%5Ba%5D=yes"
+        )
+        assert (
+            encode(
+                {"a": {None: "visible", "b": "2", "a": "1"}},
+                EncodeOptions(filter=["b", None, "a"], sort=lambda x, y: (x > y) - (x < y)),
+            )
+            == "a%5Ba%5D=1&a%5Bb%5D=2"
+        )
+
+    def test_strict_merge_conflict_preserves_shared_and_cyclic_mapping_identity(self) -> None:
+        shared: t.Dict[str, t.Any] = {"k": "v"}
+        result = decode({"a": shared, "alias": shared, "[a]": 7, "a[0][z]": "1"})
+        assert result["a"][0] is result["alias"]
+        assert result["alias"] == {"k": "v", "z": "1"}
+        assert shared == {"k": "v"}
+
+        cyclic: t.Dict[str, t.Any] = {}
+        cyclic["self"] = cyclic
+        cycled = decode({"a": cyclic, "[a]": 7})
+        assert cycled["a"][0]["self"] is cycled["a"][0]

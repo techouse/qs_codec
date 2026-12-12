@@ -18,6 +18,8 @@
 * [FIX] a bare `[]` key with no `=` always combines, whatever `duplicates` is (`b[]=1&b[]` is `{'b': ['1', '']}`)
 * [FIX] `duplicates`: keys that differ only in the hex case of a `%2e`/`%2E` that `decode_dot_in_keys` decodes are the same key
 * [FIX] `allow_dots`: a dot directly before a bracket group stays in the key (`a.[b]=x` is `{'a.': {'b': 'x'}}`, not `{'a': {'b': 'x'}}`), as in Node `qs`
+* [FIX] `encode`: skip `None` and `Undefined` entries inside sequence `filter`s below the top level as well as at the root (upstream `893c6ace`)
+* [FIX] `decode`: preserve shared and cyclic list/dict identity across sparse-list promotion and `strict_merge` conflicts, compact `SparseList` and `Undefined` inside tuples, use identity checks so opaque objects comparing equal to `Undefined` are not dropped, bound strided sparse-list promotion memory, and avoid quadratic dict copying under `strict_merge=False`
 
 ### Upgrade Notes (`1.7.1` → next release)
 

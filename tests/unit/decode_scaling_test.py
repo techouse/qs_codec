@@ -75,6 +75,11 @@ _WORKLOADS: t.Dict[str, t.Tuple[t.Callable[[int], t.Any], t.Dict[str, t.Any]]] =
         {"list_limit": _HIGH, "raise_on_limit_exceeded": True},
     ),
     "mapping input": (lambda n: {f"a[{i}]": str(i) for i in range(n)}, {"list_limit": _HIGH}),
+    "non-strict scalar writes": (
+        lambda n: "a[k][seed]=0&" + _query(f"a[k]tail{i}=v{i}" for i in range(n)),
+        {"strict_merge": False},
+    ),
+    "strided sparse indices": (lambda n: _query(f"a[{i * 1024}]=v" for i in range(n)), {"list_limit": _HIGH}),
 }
 
 

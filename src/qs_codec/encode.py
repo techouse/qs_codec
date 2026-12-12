@@ -118,7 +118,11 @@ def encode(value: t.Any, options: t.Optional[EncodeOptions] = None) -> str:
             obj = filter_fn("", obj)
         elif filter_is_sequence:
             filter_keys = t.cast(t.Sequence[t.Union[str, int]], filter_opt)
-            obj_keys = list(filter_keys)
+            obj_keys = [
+                filter_key
+                for filter_key in filter_keys
+                if filter_key is not None and not isinstance(filter_key, Undefined)
+            ]
             effective_filter = obj_keys
 
     # Single-item list round-trip marker when using comma format.
@@ -1018,7 +1022,11 @@ def _encode(
                     frame.child_pre_encoded = obj_keys_value if callable(frame.encoder) else None
             elif filter_is_sequence:
                 filter_keys: t.Sequence[t.Union[str, int]] = t.cast(t.Sequence[t.Union[str, int]], filter_opt)
-                frame.obj_keys = list(filter_keys)
+                frame.obj_keys = [
+                    filter_key
+                    for filter_key in filter_keys
+                    if filter_key is not None and not isinstance(filter_key, Undefined)
+                ]
             else:
                 if frame.is_mapping:
                     keys: t.List[t.Any] = list(obj) if isinstance(obj, dict) else list(obj.keys())
