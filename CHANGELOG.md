@@ -22,7 +22,7 @@
 ### Upgrade Notes (`1.7.1` → next release)
 
 - **Comma lists on the wire.** `ListFormat.COMMA` no longer writes `%2C` between items. A consumer that splits on the literal `%2C` must split on `,` instead (then percent-decode each item); `decode(..., DecodeOptions(comma=True))` already does that. There is no switch to keep the old output. If you need it, join the items yourself and encode the `str`.
-- **Custom encoders with comma lists.** A custom `encoder` is called once per item (and once for the key), not once with the joined text.
+- **Custom encoders with comma lists.** A custom `encoder` is called once per item (and once for the key), not once with the joined text. It is given each item as it is, so a list nested in the comma list arrives as that list (with its dates already serialized), not as text; only the built-in encoder joins it.
 - **ISO-8859-1.** Output for characters above `U+FFFF` changes from two surrogate-half entities to one entity (`%26%2355357%3B%26%2356832%3B` becomes `%26%23128512%3B`); the decoder still reads both.
 - **Numeric entities.** `interpret_numeric_entities` now turns an entity above `U+10FFFF` or a lone surrogate half into `U+FFFD`; it used to leave the `&#…;` text in the value. Test for `'\ufffd'` if you relied on seeing the entity.
 - **Keys with `=`.** `a=%5B1%5D=2`-style input now keeps the encoded brackets in the value. A pair whose key really has `]=` after a `[` opened before the first `=` is unchanged.
