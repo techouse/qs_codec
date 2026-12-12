@@ -26,8 +26,8 @@ from .enums.sentinel import Sentinel
 from .models.decode_options import DecodeOptions
 from .models.overflow_dict import CommaOverflowDict, ConflictDict, ConflictList, OverflowDict, parse_canonical_index
 from .models.structured_key_scan import StructuredKeyScan
-from .models.undefined import UNDEFINED
 from .utils.decode_utils import DecodeUtils
+from .utils.merge_support import SparseSingleList
 from .utils.utils import Utils
 
 # Percent escapes are case-insensitive, so the sentinels are compared lower-cased.
@@ -686,11 +686,12 @@ def _parse_object(
     # Walk the chain from the leaf to the root, building nested containers on the way out.
     i: int
     for i in reversed(range(len(chain))):
-        obj: t.Optional[t.Union[t.Dict[str, t.Any], t.List[t.Any]]]
+        obj: t.Optional[t.Union[t.Dict[str, t.Any], t.List[t.Any], SparseSingleList]]
         root: str = chain[i]
 
         if root == "[]" and parse_lists_enabled:
-            if Utils.is_overflow(leaf):
+            # An inner `a[5]` is the list itself here, holes included, and it is within `list_limit` by construction.
+            if Utils.is_overflow(leaf) or isinstance(leaf, SparseSingleList):
                 obj = leaf
             elif options.allow_empty_lists and (leaf == "" or (options.strict_null_handling and leaf is None)):
                 obj = []
@@ -723,8 +724,8 @@ def _parse_object(
                 obj = {"0": leaf}
             elif index is not None and root != decoded_root and parse_lists_enabled:
                 if index < options.list_limit:
-                    obj = [UNDEFINED] * (index + 1)
-                    obj[index] = leaf
+                    # The holes before `index` are not materialized: see `SparseSingleList`.
+                    obj = [leaf] if index == 0 else SparseSingleList(index, leaf)
                 elif options.raise_on_limit_exceeded:
                     raise ValueError(_list_limit_exceeded_message(options.list_limit))
                 else:

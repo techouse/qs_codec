@@ -36,6 +36,7 @@ from ..models.overflow_dict import (
 from ..models.undefined import UNDEFINED, Undefined
 from .js_number import to_js_string
 from .merge_support import (
+    SparseSingleList,
     _append_overflow_value,
     _copy_overflow_append_value,
     _enforce_list_limit,
@@ -54,6 +55,8 @@ from .merge_support import (
 )
 
 _ABSENT: t.Any = object()
+# the values a merge descends into
+_CONTAINER_TYPES: t.Tuple[type, ...] = (ABCMapping, list, tuple, SparseSingleList)
 
 
 def _restore_list_target(frame: "_MergeFrame") -> None:
@@ -98,7 +101,8 @@ class _MergeFrame:
     source_items: t.List[t.Tuple[t.Any, t.Any]] = field(default_factory=list)
     entry_index: int = 0
     pending_key: t.Any = None
-    list_source: t.Sequence[t.Any] = ()
+    # the source list, or its filled positions alone as ``{index: value}``
+    list_source: t.Union[t.Sequence[t.Any], t.Mapping[int, t.Any]] = ()
     list_positions: t.Sequence[int] = ()
     list_index: int = 0
     list_original_length: int = 0
@@ -175,15 +179,42 @@ class Utils:
                 frame: _MergeFrame = stack[-1]
 
                 if frame.phase == "start":
-                    current_target: t.Any = frame.target
-                    current_source: t.Any = frame.source
-
                     # `Undefined` is the absence of a source, and so is a top-level `None` (JavaScript `undefined`).
                     # Below the top level `None` is a null value, like `""`, `0` and `False`: a value to merge.
-                    if isinstance(current_source, Undefined) or (current_source is None and frame is root_frame):
+                    if isinstance(frame.source, Undefined) or (frame.source is None and frame is root_frame):
                         _pop_merge_frame(stack, active_pairs)
-                        last_result = current_target
+                        last_result = frame.target
                         continue
+
+                    # Unmaterialized `a[i]` lists. A list or a mapping takes the one element of an incoming one as it
+                    # is, so that a run of indexed keys never materializes the holes; everything else works on the
+                    # dense form.
+                    if isinstance(frame.target, SparseSingleList):
+                        frame.target = frame.target.to_list()
+                    if isinstance(frame.source, SparseSingleList):
+                        sparse: SparseSingleList = frame.source
+                        if isinstance(frame.target, list) and frame.options.parse_lists:
+                            frame.list_source = {sparse.index: sparse.value}
+                            frame.list_positions = (sparse.index,)
+                            frame.list_index = 0
+                            frame.list_merged = frame.target
+                            frame.list_original_length = len(frame.target)
+                            frame.phase = "list_iter"
+                            continue
+                        if _is_unnamed_overflow(frame.target):
+                            frame.merge_target = t.cast(OverflowDict, frame.target)
+                            frame.source_items = [(str(sparse.index), sparse.value)]
+                            frame.entry_index = 0
+                            frame.phase = "ov_iter"
+                            continue
+                        frame.source = (
+                            {str(sparse.index): sparse.value}
+                            if isinstance(frame.target, ABCMapping)
+                            else sparse.to_list()
+                        )
+
+                    current_target: t.Any = frame.target
+                    current_source: t.Any = frame.source
 
                     # Track the active path so cyclic pairs terminate and shared siblings still merge.
                     if (
@@ -330,9 +361,7 @@ class Utils:
                     frame.entry_index += 1
                     ov_existing = overflow_merge_target.get(ov_key, _ABSENT)
                     if ov_existing is not _ABSENT and not isinstance(ov_existing, Undefined):
-                        if isinstance(ov_existing, (ABCMapping, list, tuple)) and isinstance(
-                            ov_value, (ABCMapping, list, tuple)
-                        ):
+                        if isinstance(ov_existing, _CONTAINER_TYPES) and isinstance(ov_value, _CONTAINER_TYPES):
                             frame.pending_key = ov_key
                             frame.phase = "ov_wait_child"
                             stack.append(_MergeFrame(target=ov_existing, source=ov_value, options=frame.options))
@@ -437,9 +466,7 @@ class Utils:
 
                     target_value = merged_list[idx] if idx < len(merged_list) else UNDEFINED
                     if not isinstance(target_value, Undefined):
-                        if isinstance(target_value, (ABCMapping, list, tuple)) and isinstance(
-                            source_value, (ABCMapping, list, tuple)
-                        ):
+                        if isinstance(target_value, _CONTAINER_TYPES) and isinstance(source_value, _CONTAINER_TYPES):
                             frame.phase = "list_wait_child"
                             stack.append(_MergeFrame(target=target_value, source=source_value, options=frame.options))
                         else:
@@ -494,30 +521,34 @@ class Utils:
             if isinstance(node, dict):
                 # Copy keys so we can delete from the dict during iteration.
                 for k in list(node.keys()):
-                    v: object = node[k]
+                    v: t.Any = node[k]
                     # Library sentinel: drop this key entirely.
                     if isinstance(v, Undefined):
                         del node[k]
-                    elif isinstance(v, (dict, list)):
-                        if id(v) not in visited:
-                            visited.add(
-                                id(v)
-                            )  # Mark before descending to avoid re-pushing the same object through a cycle.
-                            stack.append(v)
+                        continue
+                    if isinstance(v, SparseSingleList):
+                        v = node[k] = [v.value]  # its holes are compacted away
+                    if isinstance(v, (dict, list)) and id(v) not in visited:
+                        # Mark before descending to avoid re-pushing the same object through a cycle.
+                        visited.add(id(v))
+                        stack.append(v)
             elif isinstance(node, list):
-                # Manual index loop since we may delete elements while iterating.
-                i: int = 0
-                while i < len(node):
-                    v = node[i]
+                # Rebuild in one pass: deleting hole by hole is quadratic.
+                kept: t.List[t.Any] = []
+                changed: bool = False
+                for v in node:
                     if isinstance(v, Undefined):
-                        del node[i]
-                    else:
-                        if isinstance(v, (dict, list)) and id(v) not in visited:
-                            visited.add(
-                                id(v)
-                            )  # Mark before descending to avoid re-pushing the same object through a cycle.
-                            stack.append(v)
-                        i += 1
+                        changed = True
+                        continue
+                    if isinstance(v, SparseSingleList):
+                        v = [v.value]
+                        changed = True
+                    if isinstance(v, (dict, list)) and id(v) not in visited:
+                        visited.add(id(v))
+                        stack.append(v)
+                    kept.append(v)
+                if changed:
+                    node[:] = kept
         return root
 
     @staticmethod

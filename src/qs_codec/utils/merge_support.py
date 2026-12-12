@@ -18,7 +18,32 @@ from ..models.overflow_dict import (
     OverflowDict,
     parse_canonical_index,
 )
-from ..models.undefined import Undefined
+from ..models.undefined import UNDEFINED, Undefined
+
+
+class SparseSingleList:
+    """A list with one element at ``index`` and holes before it, kept unmaterialized until something needs it.
+
+    It is what ``a[5000]=x`` parses to. A ``list`` would have to hold 5,000 ``Undefined`` entries, so parsing ``n``
+    indexed parameters would allocate, scan and free ``O(n^2)`` of them; JavaScript's sparse arrays get this for free.
+    It only lives between parsing a key and :meth:`~qs_codec.utils.utils.Utils.compact`: merging it into a list
+    writes the one element, anything else calls :meth:`to_list` first, and ``compact`` turns what is left into a
+    one-element ``list``. It is never part of a returned result. ``index`` is at least 1 and ``value`` is never
+    ``Undefined``.
+    """
+
+    __slots__: t.Tuple[str, ...] = ("index", "value")
+
+    def __init__(self, index: int, value: t.Any) -> None:
+        """Hold ``value`` at position ``index``."""
+        self.index = index
+        self.value = value
+
+    def to_list(self) -> t.List[t.Any]:
+        """Return the dense form, with ``Undefined`` in every hole."""
+        dense: t.List[t.Any] = [UNDEFINED] * (self.index + 1)
+        dense[self.index] = self.value
+        return dense
 
 
 def _list_limit_exceeded_message(limit: int) -> str:
