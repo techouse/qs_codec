@@ -6,7 +6,6 @@
 * [FIX] `ListFormat.COMMA`: a `list` nested in a comma list is joined into one item (`[[1, 2], 3]` is `a=1%2C2,3`, and `a=1,2,3` with `encode=False`) instead of being written with Python's `list` repr, and a `datetime` inside it is written with `serialize_date`
 * [FIX] encode `(` and `)` as `%28`/`%29` in ISO-8859-1 mode in every `format` (`RFC1738` used to leave them as they were)
 * [FIX] write a character above `U+FFFF` as one numeric entity of its code point in ISO-8859-1 mode (`😀` is `%26%23128512%3B`, not two surrogate-half entities), and a lone surrogate as `U+FFFD`
-
 * [FIX] merging: an oversized comma group, a `[]` value and an index past `list_limit` now follow Node `qs` 6.17.2 when they meet a list that already went past `list_limit` (an overflow mapping): later `[]` values and comma groups are appended after its highest index instead of nesting under one key (`a=x&a=y,z` with `list_limit=1` is `{'a': {'0': 'x', '1': 'y', '2': 'z'}}`), and an index past the limit keeps its key when a plain value comes first (`a=y&a[21]=x` is `{'a': {'0': 'y', '21': 'x'}}`)
 * [FIX] `decode` of a mapping: a comma-split value past `list_limit` becomes an overflow mapping, as it does for a query string (`{'a': 'y,z'}` with `list_limit=1`)
 * [FIX] `strict_merge`: a conflict that starts with a scalar (`a=p&a[z]=o`) is tracked like one that starts with an object, so later conflicts on that key append to it (`a=p&a[z]=o&a[y]=q&[a]=r` is `{'a': {'0': 'p', '1': {'z': 'o'}, '2': 'r', 'y': 'q'}}`)
