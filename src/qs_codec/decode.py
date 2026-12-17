@@ -715,8 +715,13 @@ def _parse_object(
                     if options.raise_on_limit_exceeded:
                         raise ValueError(_list_limit_exceeded_message(options.list_limit))
                     obj = OverflowDict({str(idx): x for idx, x in leaf.items()}, max_index=len(leaf) - 1)
+                elif leaf.origin is not None or leaf.conflict:
+                    # Detach a promoted/conflict list with ordinary list semantics, matching dense `list(leaf)`.
+                    snapshot: SparseList = copy.copy(leaf)
+                    snapshot.conflict = False
+                    obj = snapshot
                 else:
-                    obj = copy.copy(leaf) if leaf.origin is not None else leaf
+                    obj = leaf
             elif options.allow_empty_lists and (leaf == "" or (options.strict_null_handling and leaf is None)):
                 obj = []
             else:

@@ -19,7 +19,7 @@
 * [FIX] `duplicates`: keys that differ only in the hex case of a `%2e`/`%2E` that `decode_dot_in_keys` decodes are the same key
 * [FIX] `allow_dots`: a dot directly before a bracket group stays in the key (`a.[b]=x` is `{'a.': {'b': 'x'}}`, not `{'a': {'b': 'x'}}`), as in Node `qs`
 * [FIX] `encode`: skip `None` and `Undefined` entries inside sequence `filter`s below the top level as well as at the root (upstream `893c6ace`)
-* [FIX] `decode`: preserve shared and cyclic list/dict identity across sparse-list promotion and `strict_merge` conflicts, compact `SparseList` and `Undefined` inside tuples, use identity checks so opaque objects comparing equal to `Undefined` are not dropped, bound strided sparse-list promotion memory, and avoid quadratic dict copying under `strict_merge=False`
+* [FIX] `decode`: preserve shared and cyclic list/dict identity across mapping inputs (including merging a list into a shared dict in place like Node `qs`), remove `Undefined` holes inside tuples, use identity checks so opaque objects comparing equal to `Undefined` are not dropped, and avoid quadratic dict copying under `strict_merge=False`
 
 ### Upgrade Notes (`1.7.1` → next release)
 
@@ -31,6 +31,7 @@
 - **Merging past `list_limit`.** Results that used to nest (`a=x&a=y,z` with a small `list_limit`, `a=1,2,3&a[]=4`) now stay one flat overflow mapping, and an index past the limit keeps its key (`a=y&a[21]=x` has `'21'`, not `'22'`). Code that read the nested form must read the flat one.
 - **Falsy values that collide.** `m[a]=1&m=` is now a list holding the object and `''` rather than just the object. Use `strict_merge=False` to keep the 1.x behaviour for mappings.
 - **`allow_dots` and `a.[b]`.** The dot stays in the key (`'a.'`), so `{'a': {'b': …}}` becomes `{'a.': {'b': …}}`.
+- **Shared mappings merged with lists.** In mapping-input `decode`, merging a list into a shared dictionary (e.g. `{'c': d, 'b': d, '[c]': ['x']}`) now updates the copied dictionary in place just like dict-into-dict merges and Node `qs`, keeping `result['c'] is result['b']` consistent regardless of list indices. Caller inputs are still copied and never mutated.
 
 ## 1.7.1
 

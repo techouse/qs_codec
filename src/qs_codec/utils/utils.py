@@ -315,14 +315,6 @@ class Utils:
                         active_pairs.add(pair)
                         frame.active_pair = pair
 
-                    if (
-                        isinstance(current_source, SparseList)
-                        and isinstance(current_target, ABCMapping)
-                        and not _is_unnamed_overflow(current_target)
-                    ):
-                        # A mapping takes the positions as string keys, and keeps being the same mapping.
-                        frame.source = current_source = {str(i): item for i, item in current_source.items()}
-
                     source_is_sequence: bool = isinstance(current_source, SEQUENCE_TYPES)
                     source_is_overflow: bool = Utils.is_overflow(current_source)
 
@@ -400,13 +392,16 @@ class Utils:
                             continue
 
                         # A mapping target takes the list's positions as string keys.
-                        if Utils.is_overflow(current_target):
-                            overflow_target_copy = t.cast(OverflowDict, current_target)
-                            frame.target = overflow_target_copy.copy()
-                        elif isinstance(current_target, ConflictDict):
-                            frame.target = current_target.copy()
-                        else:
-                            frame.target = dict(t.cast(t.Mapping[t.Any, t.Any], current_target))
+                        # Reuse owned dicts in place (matching dict+dict merges and Node `qs`),
+                        # and copy unowned direct-`Utils.merge` mappings so caller inputs stay untouched.
+                        if not (_own and isinstance(current_target, dict)):
+                            if Utils.is_overflow(current_target):
+                                overflow_target_copy = t.cast(OverflowDict, current_target)
+                                frame.target = overflow_target_copy.copy()
+                            elif isinstance(current_target, ConflictDict):
+                                frame.target = current_target.copy()
+                            else:
+                                frame.target = dict(t.cast(t.Mapping[t.Any, t.Any], current_target))
                         frame.source = {str(i): item for i, item in _occupied(current_source)}
                         continue
 
@@ -788,8 +783,8 @@ class Utils:
         Normal list/tuple inputs are flattened into the combined result. When
         ``a`` is already an :class:`OverflowDict`, top-level list/tuple elements
         from ``b`` are appended at successive numeric keys; a nested list remains
-        one group, and an incoming overflow mapping has its entries spread into
-        successive slots.
+        one group, and an incoming overflow mapping has its numeric positions
+        shifted by the offset (preserving gaps) with named entries carried over.
 
         If `list_limit` is exceeded, converts the list to an `OverflowDict`
         (a dict with numeric keys) to prevent memory exhaustion.

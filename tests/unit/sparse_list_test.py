@@ -465,3 +465,67 @@ def test_promoted_sparse_list_self_merge_nested_cycles_and_overflow_controls() -
     assert isinstance(soft_rb["b"], dict) and len(soft_rb["b"]) == 21
     assert soft_rb["c"] == target_rb
     assert soft_rb["a"] == ["s", "x"]
+
+
+@pytest.mark.parametrize("index", [17, 18, 19])
+@pytest.mark.parametrize("hard", [False, True])
+def test_promoted_bracket_snapshot_drops_conflict_state(index: int, hard: bool) -> None:
+    opts = DecodeOptions(raise_on_limit_exceeded=hard)
+
+    # `c[]` produces a detached plain list snapshot (dropping conflict state like Node `[].concat`).
+    s = decode("x[k]=q&x=v")["x"]
+    snap_res = decode({"a": s, f"a[{index}]": "x", "c[]": s, "c[k]": "val", "[c]": "end"}, opts)
+    expected_dict = {"0": {"k": "q"}, "1": "v", str(index): "x", "k": "val"}
+    assert snap_res["c"] == [expected_dict, "end"]
+    assert s == [{"k": "q"}, "v"]
+
+    # Plain live alias `[c]` preserves conflict state consistently across dense (17) and sparse (18, 19).
+    s_live = decode("x[k]=q&x=v")["x"]
+    if index == 19 and hard:
+        with pytest.raises(ValueError, match="List limit exceeded"):
+            decode({"a": s_live, f"a[{index}]": "x", "[c]": s_live, "c[k]": "val", "c": "end"}, opts)
+    else:
+        live_res = decode({"a": s_live, f"a[{index}]": "x", "[c]": s_live, "c[k]": "val", "c": "end"}, opts)
+        assert live_res["c"] == {**expected_dict, str(index + 1): "end"}
+    assert s_live == [{"k": "q"}, "v"]
+
+
+@pytest.mark.parametrize("index", [16, 17])
+@pytest.mark.parametrize("key", ["[c]", "c[]"])
+def test_list_into_shared_mapping_uses_one_policy_across_promotion_threshold(index: int, key: str) -> None:
+    # Plain shared dict: both dense (16) and promoted sparse (17) update the owned dict in place like Node.
+    s, d = ["s"], {"k": 1}
+    res = decode({"a": s, "c": d, "b": d, f"a[{index}]": "x", key: s, "b[later]": "y", "c[more]": "z"})
+    assert res["c"] is res["b"]
+    assert res["c"] == {"k": 1, "0": "s", str(index): "x", "later": "y", "more": "z"}
+    assert s == ["s"] and d == {"k": 1}
+
+    # Independent list source (non-aliased) shares the same owned dict policy.
+    d_ind = {"k": 1}
+    ind_res = decode({"c": d_ind, "b": d_ind, f"c[{index}]": "x", "b[later]": "y"})
+    assert ind_res["c"] is ind_res["b"]
+    assert ind_res["c"] == {"k": 1, str(index): "x", "later": "y"}
+    assert d_ind == {"k": 1}
+
+    # Shared ConflictDict target preserves identity consistently across 16 and 17.
+    s_cf = ["s"]
+    cf = decode("m[k]=1&m=v&m[n]=2")["m"]
+    cf_res = decode({"a": s_cf, "c": cf, "b": cf, f"a[{index}]": "x", key: s_cf, "b[later]": "y"})
+    assert cf_res["c"] is cf_res["b"]
+    assert cf_res["c"]["later"] == "y"
+    assert cf_res["c"][str(index)] == "x"
+
+    # Shared named OverflowDict target preserves identity consistently across 16 and 17.
+    s_ov = ["s"]
+    ov_named = decode("m[25]=1&m[n]=2")["m"]
+    ov_res = decode({"a": s_ov, "c": ov_named, "b": ov_named, f"a[{index}]": "x", key: s_ov, "b[later]": "y"})
+    assert ov_res["c"] is ov_res["b"]
+    assert ov_res["c"]["later"] == "y"
+    assert ov_res["c"][str(index)] == "x"
+
+    # Unnamed OverflowDict still uses overflow append semantics (ov_iter) consistently across 16 and 17.
+    s_un = ["s"]
+    ov_unnamed = decode("m[0]=p&m[25]=q")["m"]
+    un_res = decode({"a": s_un, "c": ov_unnamed, "b": ov_unnamed, f"a[{index}]": "x", key: s_un})
+    assert un_res["c"] is un_res["b"]
+    assert un_res["c"] == {"0": "p", "25": "q", "26": "s", str(index): "x"}
