@@ -2165,7 +2165,7 @@ class TestDecodeMixedBypassParity:
                 {"0": ["y", "x"]},
                 id="flat-zero-combines-leading-bracket-root",
             ),
-            pytest.param("[]=x&0=y", None, {"0": ["x", "y"]}, id="leading-bracket-root-collides-flat-zero"),
+            pytest.param("[]=x&0=y", None, {"0": ["y", "x"]}, id="leading-bracket-root-collides-flat-zero"),
             pytest.param(
                 "a[b]=1&002=2",
                 None,
@@ -2187,7 +2187,7 @@ class TestDecodeMixedBypassParity:
             pytest.param(
                 "[]=a&[]=b&1=c",
                 None,
-                {"0": "a", "1": ["b", "c"]},
+                {"0": "a", "1": ["c", "b"]},
                 id="flat-key-collides-with-index-materialized-by-empty-brackets",
             ),
             pytest.param(

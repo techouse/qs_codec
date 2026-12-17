@@ -34,6 +34,31 @@ from .utils.utils import Utils
 # Percent escapes are case-insensitive, so the sentinels are compared lower-cased.
 _CHARSET_SENTINEL: str = Sentinel.CHARSET.encoded.lower()
 _ISO_SENTINEL: str = Sentinel.ISO.encoded.lower()
+_MAX_JS_ARRAY_INDEX: int = 4_294_967_294  # 2^32 - 2
+
+
+def _js_ordered_items(mapping: t.Mapping[str, t.Any]) -> t.List[t.Tuple[str, t.Any]]:
+    """Return mapping items in JS ``Object.keys`` order: array indices ``0..2^32-2`` ascending, then insertion order."""
+    indexed: t.List[t.Tuple[int, str, t.Any]] = []
+    others: t.List[t.Tuple[str, t.Any]] = []
+    ordered: bool = True
+    previous: int = 0
+
+    for key, val in mapping.items():
+        index: t.Optional[int] = parse_canonical_index(key)
+        if index is not None and index <= _MAX_JS_ARRAY_INDEX:
+            if others or (indexed and index < previous):
+                ordered = False
+            previous = index
+            indexed.append((index, key, val))
+        else:
+            others.append((key, val))
+
+    if not indexed:
+        return others
+    if not ordered:
+        indexed.sort(key=lambda item: item[0])
+    return [(key, val) for _, key, val in indexed] + others
 
 
 def _list_limit_exceeded_message(limit: int) -> str:
@@ -200,7 +225,8 @@ def decode(
     sparse_by_origin: t.Dict[int, SparseList] = {}
 
     # The copied mapping can also be a nested merge target if the input references its root.
-    tokens = temp_obj.items() if decode_from_string else list(temp_obj.items())
+    # For string queries, follow JS `Object.keys(tempObj)` order (array indices 0..2^32-2 ascending, then others).
+    tokens = _js_ordered_items(temp_obj) if decode_from_string else list(temp_obj.items())
     for key, val in tokens:
         if (
             decode_from_string
@@ -222,7 +248,7 @@ def decode(
             key, val, opts, decode_from_string, parse_lists=opts.parse_lists, _sparse_by_origin=sparse_by_origin
         )
 
-        if not obj and isinstance(new_obj, dict):
+        if not obj and isinstance(new_obj, dict) and not isinstance(new_obj, (OverflowDict, ConflictDict)):
             obj = new_obj
             continue
 

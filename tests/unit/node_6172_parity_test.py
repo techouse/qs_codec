@@ -585,3 +585,39 @@ class TestEncodeUtilsEmptyValues:
         cyclic["self"] = cyclic
         cycled = decode({"a": cyclic, "[a]": 7})
         assert cycled["a"][0]["self"] is cycled["a"][0]
+
+
+class TestRootNumericKeyOrdering:
+    """String decode visits canonical JS array indices (0..2^32-2) ascending before bracket keys (Node Object.keys)."""
+
+    @pytest.mark.parametrize(
+        "query, expected",
+        [
+            ("[]=x&0=y", {"0": ["y", "x"]}),
+            ("0=y&[]=x", {"0": ["y", "x"]}),
+            ("[0]=x&0=y", {"0": ["y", "x"]}),
+            ("0=y&[0]=x", {"0": ["y", "x"]}),
+            ("[0][2]=x&0=y", {"0": ["y", "x"]}),
+            ("[4294967294]=x&4294967294=y", {"4294967294": ["y", "x"]}),
+            ("[4294967295]=x&4294967295=y", {"4294967295": ["x", "y"]}),
+            ("[01]=x&01=y", {"01": ["x", "y"]}),
+            ("[]=x&[]=z&1=y&0=w", {"0": ["w", "x"], "1": ["y", "z"]}),
+            ("[][b]=x&0=y", {"0": ["y", {"b": "x"}]}),
+        ],
+    )
+    def test_root_numeric_collisions_follow_js_object_keys_order(
+        self, query: str, expected: t.Dict[str, t.Any]
+    ) -> None:
+        assert decode(query) == expected
+
+    def test_sparse_overflow_and_strict_limits_preserve_order(self) -> None:
+        assert decode("[0][10]=x&0=y", DecodeOptions(list_limit=20)) == {"0": ["y", "x"]}
+        assert decode("[]=x&0=y", DecodeOptions(list_limit=1, comma=True)) == {"0": {"0": "y", "1": "x"}}
+        assert decode("[3]=&[0][1]=&[]=y", DecodeOptions(list_limit=2)) == {"0": ["", "y"], "3": ""}
+        assert decode("[]=x&[2]=&[]=x&[]=1,2,3", DecodeOptions(list_limit=2, comma=True)) == {
+            "0": "x",
+            "1": "x",
+            "2": {"0": "1", "1": "2", "2": "3", "3": ""},
+        }
+        with pytest.raises(ValueError, match="List limit exceeded"):
+            decode("[]=x&0=y", DecodeOptions(list_limit=1, raise_on_limit_exceeded=True))
