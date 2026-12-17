@@ -193,8 +193,13 @@ def _next_free_index(target: t.Mapping[t.Any, t.Any], start_max: int) -> t.Tuple
     return next_idx, next_str
 
 
-def _copy_overflow_append_value(value: t.Any) -> t.Any:
+def _copy_overflow_append_value(
+    value: t.Any,
+    sparse_by_origin: t.Optional[t.Dict[int, SparseList]] = None,
+) -> t.Any:
     """Copy container values before storing them in an overflow append slot."""
+    if isinstance(value, list) and sparse_by_origin:
+        value = sparse_by_origin.get(id(value), value)
     if isinstance(value, (dict, list, tuple, SparseList)):
         return copy.copy(value)
     if isinstance(value, ABCMapping):
@@ -339,13 +344,19 @@ def _overflow_source_items(source: t.Any) -> t.List[t.Tuple[t.Any, t.Any]]:
     return [(key, overflow[key]) for key in ordered if not isinstance(overflow[key], Undefined)]
 
 
-def _append_overflow_value(target: OverflowDict, value: t.Any, options: DecodeOptions) -> None:
+def _append_overflow_value(
+    target: OverflowDict,
+    value: t.Any,
+    options: DecodeOptions,
+    *,
+    sparse_by_origin: t.Optional[t.Dict[int, SparseList]] = None,
+) -> None:
     """Store ``value`` after the highest index of an overflow mapping, skipping any occupied slot."""
     next_idx, next_str = _next_free_index(target, target.max_index)
     if options.raise_on_limit_exceeded and next_idx >= options.list_limit:
         # Only a reused overflow mapping gets here: strict decoding never creates one.
         raise ValueError(_list_limit_exceeded_message(options.list_limit))
-    dict.__setitem__(target, next_str, _copy_overflow_append_value(value))
+    dict.__setitem__(target, next_str, _copy_overflow_append_value(value, sparse_by_origin))
     target.max_index = next_idx
     if next_idx > MAX_SAFE_ARRAY_INDEX:
         target.mark_generated(next_idx)
@@ -371,7 +382,14 @@ def _merge_sparse_without_lists(
     return _enforce_list_limit([target_by_index[i] for i in sorted(target_by_index)], options)
 
 
-def _merge_value_source(target: t.Any, source: t.Any, options: DecodeOptions, *, own: bool = False) -> t.Any:
+def _merge_value_source(
+    target: t.Any,
+    source: t.Any,
+    options: DecodeOptions,
+    *,
+    own: bool = False,
+    sparse_by_origin: t.Optional[t.Dict[int, SparseList]] = None,
+) -> t.Any:
     """Merge a value source (scalar, ``None`` or opaque object) into ``target``.
 
     ``None``, ``""``, ``0`` and ``False`` are values to merge, not the absence of one. One exception stays from the
@@ -397,7 +415,7 @@ def _merge_value_source(target: t.Any, source: t.Any, options: DecodeOptions, *,
 
     if isinstance(target, ABCMapping):
         if isinstance(target, OverflowDict):
-            _append_overflow_value(target, source, options)
+            _append_overflow_value(target, source, options, sparse_by_origin=sparse_by_origin)
             return target
 
         if options.strict_merge:

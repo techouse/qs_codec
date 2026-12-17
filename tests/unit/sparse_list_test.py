@@ -285,3 +285,183 @@ def test_strided_indices_promote_to_sparse_without_allocating_dense_holes(monkey
         assert result == {"a": ["v"] * n}
         _assert_plain(result)
     assert max_entries == n
+
+
+@pytest.mark.parametrize("index", [16, 17, 1500])
+@pytest.mark.parametrize("key", ["[c]", "c[]"])
+def test_promoted_sparse_list_retains_values_when_reused_as_merge_source(index: int, key: str) -> None:
+    opts = DecodeOptions(list_limit=5000)
+
+    shared = ["s"]
+    result = decode({"a": shared, "c": [], f"a[{index}]": "x", key: shared}, opts)
+    assert result == {"a": ["s", "x"], "c": ["s", "x"]}
+    assert shared == ["s"]
+    _assert_plain(result)
+
+    # Non-empty list, scalar, and mapping targets all observe the promoted source entries.
+    shared_list_target = ["s"]
+    assert decode({"a": shared_list_target, "c": ["k"], f"a[{index}]": "x", key: shared_list_target}, opts) == {
+        "a": ["s", "x"],
+        "c": ["k", "s", "x"],
+    }
+    assert shared_list_target == ["s"]
+
+    shared_scalar_target = ["s"]
+    assert decode({"a": shared_scalar_target, "c": "k", f"a[{index}]": "x", key: shared_scalar_target}, opts) == {
+        "a": ["s", "x"],
+        "c": ["k", "s", "x"],
+    }
+    assert shared_scalar_target == ["s"]
+
+    shared_map_target = ["s"]
+    assert decode({"a": shared_map_target, "c": {"k": "v"}, f"a[{index}]": "x", key: shared_map_target}, opts) == {
+        "a": ["s", "x"],
+        "c": {"k": "v", "0": "s", str(index): "x"},
+    }
+    assert shared_map_target == ["s"]
+
+
+def test_promoted_sparse_list_reused_via_alias_returning_decoder() -> None:
+    shared = ["s"]
+
+    def decoder(v: t.Optional[str], charset: t.Any = None, kind: t.Optional[DecodeKind] = None) -> t.Any:
+        _ = charset
+        if kind == DecodeKind.KEY:
+            return v
+        return {"S": shared, "E": [], "x": "x"}[t.cast(str, v)]
+
+    opts = DecodeOptions(decoder=decoder, list_limit=5000)
+    for index in (16, 17, 1500):
+        for key, expected_c in (("[c]", ["s", "x"]), ("c[]", [["s", "x"]])):
+            result = decode(f"a=S&c=E&a[{index}]=x&{key}=S", opts)
+            assert result == {"a": ["s", "x"], "c": expected_c}
+            assert shared == ["s"]
+            _assert_plain(result)
+
+
+def test_promoted_sparse_list_bracket_snapshot_vs_alias_and_no_hole_allocation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    max_entries = 0
+    set_item = SparseList.__setitem__
+
+    def watching_set_item(self: SparseList, index: int, value: t.Any) -> None:
+        nonlocal max_entries
+        set_item(self, index, value)
+        max_entries = max(max_entries, len(self.entries))
+
+    monkeypatch.setattr(SparseList, "__setitem__", watching_set_item)
+
+    opts = DecodeOptions(list_limit=100_000)
+
+    # `c[]` takes a detached point-in-time snapshot without materializing sparse holes.
+    shared_snap = ["s"]
+    snap_result = decode({"a": shared_snap, "a[50000]": "x", "c[]": shared_snap, "a[50001]": "y"}, opts)
+    assert snap_result == {"a": ["s", "x", "y"], "c": ["s", "x"]}
+    assert snap_result["a"] is not snap_result["c"]
+    assert shared_snap == ["s"]
+    _assert_plain(snap_result)
+
+    # `[c]` without an existing target keeps the live alias, while `[c]` into `c: []` merges into `c`.
+    shared_alias = ["s"]
+    alias_result = decode({"a": shared_alias, "a[50000]": "x", "[c]": shared_alias, "a[50001]": "y"}, opts)
+    assert alias_result == {"a": ["s", "x", "y"], "c": ["s", "x", "y"]}
+    assert alias_result["a"] is alias_result["c"]
+    assert shared_alias == ["s"]
+
+    shared_into_empty = ["s"]
+    empty_result = decode(
+        {"a": shared_into_empty, "c": [], "a[50000]": "x", "[c]": shared_into_empty, "a[50001]": "y"}, opts
+    )
+    assert empty_result == {"a": ["s", "x", "y"], "c": ["s", "x"]}
+    assert empty_result["a"] is not empty_result["c"]
+    assert shared_into_empty == ["s"]
+
+    assert max_entries <= 3
+
+
+def test_promoted_sparse_list_self_merge_nested_cycles_and_overflow_controls() -> None:
+    # Self-merge via `[a]` and `a[]`
+    for key in ("[a]", "a[]"):
+        shared = ["s"]
+        res = decode({"a": shared, "a[17]": "x", key: shared})
+        assert res == {"a": ["s", "x", "s", "x"]}
+        assert shared == ["s"]
+        _assert_plain(res)
+
+    # Nested dict/list alias source and overflow append collision
+    shared_nested = ["s"]
+    nested_res = decode({"a": shared_nested, "d": {"inner": []}, "a[17]": "x", "[d]": {"inner": shared_nested}})
+    assert nested_res == {"a": ["s", "x"], "d": {"inner": ["s", "x"]}}
+    assert shared_nested == ["s"]
+    _assert_plain(nested_res)
+
+    shared_ov = ["s"]
+    ov_res = decode({"a": shared_ov, "a[17]": "x", "o[0]": "k", "o[20]": "m", "[o]": [shared_ov], "a[18]": "y"})
+    assert ov_res == {"a": ["s", "x", "y"], "o": {"0": "k", "20": "m", "21": ["s", "x"]}}
+    assert shared_ov == ["s"]
+    _assert_plain(ov_res)
+
+    # `c[]` enforces `list_limit` on the promoted list's length (matching Node `[].concat(s)`)
+    shared_soft = ["s"]
+    soft_res = decode({"a": shared_soft, "c": [], "a[19]": "x", "a[]": "z", "c[]": shared_soft})
+    assert soft_res == {"a": ["s", "x", "z"], "c": {"0": "s", "19": "x", "20": "z"}}
+    assert shared_soft == ["s"]
+
+    shared_strict = ["s"]
+    with pytest.raises(ValueError, match="List limit exceeded"):
+        decode(
+            {"a": shared_strict, "c": [], "a[19]": "x", "a[]": "z", "c[]": shared_strict},
+            DecodeOptions(raise_on_limit_exceeded=True),
+        )
+    assert shared_strict == ["s"]
+
+    # Numeric root `0[]` sees promoted inner list length for strict `list_limit`
+    inner_strict = ["s"]
+    outer_strict = [inner_strict]
+    with pytest.raises(ValueError, match="List limit exceeded"):
+        decode(
+            {"a": inner_strict, "a[19]": "x", "a[]": "z", "0[]": outer_strict},
+            DecodeOptions(raise_on_limit_exceeded=True),
+        )
+    assert inner_strict == ["s"]
+
+    # Cyclic promoted list (self-merge and cross-target merge) and cyclic dict+promoted list terminate cleanly
+    cyclic_list: t.List[t.Any] = ["s"]
+    cyclic_list.append(cyclic_list)
+    cyc_self = decode({"a": cyclic_list, "a[17]": "x", "[a]": cyclic_list})
+    assert cyc_self["a"][0] == "s"
+    assert cyc_self["a"][1] is cyc_self["a"]
+    assert cyc_self["a"][2:] == ["x", "s", "x"]
+    assert len(cyclic_list) == 2 and cyclic_list[1] is cyclic_list
+
+    cyc_snap = decode({"a": cyclic_list, "a[17]": "x", "c[]": cyclic_list})
+    assert cyc_snap["a"][1] is cyc_snap["a"]
+    assert cyc_snap["c"][1] is cyc_snap["a"]
+    assert cyc_snap["c"][0] == "s" and cyc_snap["c"][2] == "x"
+
+    cyclic_dict: t.Dict[str, t.Any] = {}
+    cyclic_holder: t.List[t.Any] = [cyclic_dict]
+    cyclic_dict["0"] = cyclic_holder
+    cyc_mixed = decode({"a": cyclic_holder, "b": cyclic_dict, "a[17]": "x", "[b]": cyclic_holder})
+    assert cyc_mixed["a"][1] == "x"
+    assert cyc_mixed["b"]["17"] == "x"
+    assert list(cyclic_dict.keys()) == ["0"]
+
+    # Rollback on promoted source merge when target exceeds `list_limit` (strict and soft)
+    shared_rb = ["s"]
+    target_rb = [f"v{i}" for i in range(19)]
+    with pytest.raises(ValueError, match="List limit exceeded"):
+        decode(
+            {"a": shared_rb, "b": target_rb, "c": target_rb, "a[19]": "x", "[b]": shared_rb},
+            DecodeOptions(list_limit=20, raise_on_limit_exceeded=True),
+        )
+    assert shared_rb == ["s"] and len(target_rb) == 19
+
+    soft_rb = decode(
+        {"a": shared_rb, "b": target_rb, "c": target_rb, "a[19]": "x", "[b]": shared_rb},
+        DecodeOptions(list_limit=20),
+    )
+    assert isinstance(soft_rb["b"], dict) and len(soft_rb["b"]) == 21
+    assert soft_rb["c"] == target_rb
+    assert soft_rb["a"] == ["s", "x"]

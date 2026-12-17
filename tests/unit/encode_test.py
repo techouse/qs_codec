@@ -2873,3 +2873,29 @@ class TestRuleCEncodeParity:
             encode({"a": [3, 1, 2]}, EncodeOptions(list_format=ListFormat.COMMA, sort=lex_sort, encode=False))
             == "a=3,1,2"
         )
+
+    def test_custom_callable_encoder_eq_is_never_invoked(self) -> None:
+        class UncomparableEncoder:
+            def __call__(
+                self,
+                value: t.Any,
+                charset: t.Optional[Charset] = None,
+                fmt: t.Optional[Format] = None,
+            ) -> str:
+                _ = charset, fmt
+                return f"custom({value})"
+
+            def __eq__(self, other: object) -> bool:
+                raise TypeError("encoder instances are not comparable")
+
+        enc = UncomparableEncoder()
+        assert encode({"a": "b"}, EncodeOptions(encoder=enc)) == "custom(a)=custom(b)"
+        assert (
+            encode({"a": [["x", "y"], "z"]}, EncodeOptions(list_format=ListFormat.COMMA, encoder=enc))
+            == "custom(a)=custom(['x', 'y']),custom(z)"
+        )
+        # Explicit default EncodeUtils.encode classmethod still joins nested comma lists.
+        assert (
+            encode({"a": [["x", "y"], "z"]}, EncodeOptions(list_format=ListFormat.COMMA, encoder=EncodeUtils.encode))
+            == "a=x%2Cy,z"
+        )

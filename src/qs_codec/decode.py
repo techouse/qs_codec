@@ -14,6 +14,7 @@ so that behavior across ports stays predictable and easy to verify with shared t
 
 from __future__ import annotations
 
+import copy
 import re
 import typing as t
 from collections.abc import Mapping
@@ -217,7 +218,9 @@ def decode(
                 obj[key] = val
             continue
 
-        new_obj: t.Any = _parse_keys(key, val, opts, decode_from_string, parse_lists=opts.parse_lists)
+        new_obj: t.Any = _parse_keys(
+            key, val, opts, decode_from_string, parse_lists=opts.parse_lists, _sparse_by_origin=sparse_by_origin
+        )
 
         if not obj and isinstance(new_obj, dict):
             obj = new_obj
@@ -639,6 +642,7 @@ def _parse_object(
     values_parsed: bool,
     *,
     parse_lists: t.Optional[bool] = None,
+    _sparse_by_origin: t.Optional[t.Dict[int, SparseList]] = None,
 ) -> t.Any:
     """Fold a flat key-path chain into nested containers.
 
@@ -670,6 +674,9 @@ def _parse_object(
     parse_lists_enabled: bool = options.parse_lists if parse_lists is None else parse_lists
     current_list_length: int = 0
 
+    if isinstance(val, list) and _sparse_by_origin:
+        val = _sparse_by_origin.get(id(val), val)
+
     # If the chain ends with an empty list marker `[]`, check whether the joined parent segments form a
     # canonical non-negative numeric index into a list/tuple `val` (matching Node `qs` `lib/parse.js`,
     # independent of `parse_lists`). Measure length for `list`/`tuple` (element count) and `str`
@@ -678,9 +685,11 @@ def _parse_object(
     if bool(chain) and chain[-1] == "[]":
         parent_key: t.Optional[int] = parse_canonical_index("".join(chain[0:-1]))
 
-        if parent_key is not None and isinstance(val, (list, tuple)) and 0 <= parent_key < len(val):
+        if parent_key is not None and isinstance(val, (list, tuple, SparseList)) and 0 <= parent_key < len(val):
             entry: t.Any = val[parent_key]
-            if isinstance(entry, (list, tuple)):
+            if isinstance(entry, list) and _sparse_by_origin:
+                entry = _sparse_by_origin.get(id(entry), entry)
+            if isinstance(entry, (list, tuple, SparseList)):
                 current_list_length = len(entry)
             elif isinstance(entry, str):
                 current_list_length = sum(2 if ord(ch) > 0xFFFF else 1 for ch in entry)
@@ -697,9 +706,17 @@ def _parse_object(
         root: str = chain[i]
 
         if root == "[]" and parse_lists_enabled:
-            # An inner `a[5]` is the list itself here, holes included, and it is within `list_limit` by construction.
-            if Utils.is_overflow(leaf) or isinstance(leaf, SparseList):
+            # An inner `a[5]` is already detached (`origin is None`); a promoted alias keeps `c[]` snapshot semantics
+            # without materializing holes, while still enforcing `list_limit` on its length.
+            if Utils.is_overflow(leaf):
                 obj = leaf
+            elif isinstance(leaf, SparseList):
+                if len(leaf) > options.list_limit:
+                    if options.raise_on_limit_exceeded:
+                        raise ValueError(_list_limit_exceeded_message(options.list_limit))
+                    obj = OverflowDict({str(idx): x for idx, x in leaf.items()}, max_index=len(leaf) - 1)
+                else:
+                    obj = copy.copy(leaf) if leaf.origin is not None else leaf
             elif options.allow_empty_lists and (leaf == "" or (options.strict_null_handling and leaf is None)):
                 obj = []
             else:
@@ -754,6 +771,7 @@ def _parse_keys(
     values_parsed: bool,
     *,
     parse_lists: t.Optional[bool] = None,
+    _sparse_by_origin: t.Optional[t.Dict[int, SparseList]] = None,
 ) -> t.Any:
     """Split a full key string into segments and dispatch to ``_parse_object``.
 
@@ -769,4 +787,6 @@ def _parse_keys(
         strict_depth=options.strict_depth,
     )
 
-    return _parse_object(keys, val, options, values_parsed, parse_lists=parse_lists)
+    return _parse_object(
+        keys, val, options, values_parsed, parse_lists=parse_lists, _sparse_by_origin=_sparse_by_origin
+    )

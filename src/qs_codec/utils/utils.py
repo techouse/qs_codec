@@ -17,6 +17,7 @@ Notes:
 - Several routines use an object-identity `visited` set to avoid infinite recursion when user inputs contain cycles.
 """
 
+import copy
 import typing as t
 from collections import deque
 from collections.abc import Mapping as ABCMapping
@@ -177,7 +178,7 @@ class _MergeFrame:
     entry_index: int = 0
     pending_key: t.Any = None
     # the source list, or its filled positions alone as ``{index: value}``
-    list_source: t.Union[t.Sequence[t.Any], t.Mapping[int, t.Any]] = ()
+    list_source: t.Union[t.Sequence[t.Any], t.Mapping[int, t.Any], SparseList] = ()
     list_positions: t.Sequence[int] = ()
     list_index: int = 0
     list_original_length: int = 0
@@ -269,22 +270,23 @@ class Utils:
                         if promoted_existing is not None:
                             frame.target = promoted_existing
 
-                    if isinstance(frame.source, SparseList):
-                        if isinstance(frame.target, (list, tuple)):
-                            # Padding a list up to a far index (or repeatedly striding past MAX_DENSE_GAP)
-                            # would cost the index rather than the entries.
-                            target_len: int = len(frame.target)
-                            source_len: int = len(frame.source)
-                            if source_len > target_len + MAX_DENSE_GAP or (
-                                source_len > target_len + 1 and target_len >= MAX_DENSE_GAP
-                            ):
-                                promoted: SparseList = SparseList.from_values(frame.target)
-                                if promoted.origin is not None:
-                                    sparse_by_origin[id(promoted.origin)] = promoted
-                                frame.target = promoted
-                        elif isinstance(frame.target, ABCMapping) and not _is_unnamed_overflow(frame.target):
-                            # A mapping takes the positions as string keys, and keeps being the same mapping.
-                            frame.source = {str(i): item for i, item in frame.source.items()}
+                    if isinstance(frame.source, list) and sparse_by_origin:
+                        promoted_source: t.Optional[SparseList] = sparse_by_origin.get(id(frame.source))
+                        if promoted_source is not None:
+                            frame.source = promoted_source
+
+                    if isinstance(frame.source, SparseList) and isinstance(frame.target, (list, tuple)):
+                        # Padding a list up to a far index (or repeatedly striding past MAX_DENSE_GAP)
+                        # would cost the index rather than the entries.
+                        target_len: int = len(frame.target)
+                        source_len: int = len(frame.source)
+                        if source_len > target_len + MAX_DENSE_GAP or (
+                            source_len > target_len + 1 and target_len >= MAX_DENSE_GAP
+                        ):
+                            promoted: SparseList = SparseList.from_values(frame.target)
+                            if promoted.origin is not None:
+                                sparse_by_origin[id(promoted.origin)] = promoted
+                            frame.target = promoted
 
                     current_target: t.Any = frame.target
                     current_source: t.Any = frame.source
@@ -300,7 +302,12 @@ class Utils:
                             if isinstance(current_target, SparseList) and current_target.origin is not None
                             else id(current_target)
                         )
-                        pair: t.Tuple[int, int] = (target_identity, id(current_source))
+                        source_identity: int = (
+                            id(current_source.origin)
+                            if isinstance(current_source, SparseList) and current_source.origin is not None
+                            else id(current_source)
+                        )
+                        pair: t.Tuple[int, int] = (target_identity, source_identity)
                         if pair in active_pairs:
                             stack.pop()
                             last_result = current_target
@@ -308,12 +315,26 @@ class Utils:
                         active_pairs.add(pair)
                         frame.active_pair = pair
 
+                    if (
+                        isinstance(current_source, SparseList)
+                        and isinstance(current_target, ABCMapping)
+                        and not _is_unnamed_overflow(current_target)
+                    ):
+                        # A mapping takes the positions as string keys, and keeps being the same mapping.
+                        frame.source = current_source = {str(i): item for i, item in current_source.items()}
+
                     source_is_sequence: bool = isinstance(current_source, SEQUENCE_TYPES)
                     source_is_overflow: bool = Utils.is_overflow(current_source)
 
                     if not source_is_sequence and not isinstance(current_source, ABCMapping):
                         # A value (scalar, null or opaque object) merged into a container or another value.
-                        last_result = _merge_value_source(current_target, current_source, frame.options, own=_own)
+                        last_result = _merge_value_source(
+                            current_target,
+                            current_source,
+                            frame.options,
+                            own=_own,
+                            sparse_by_origin=sparse_by_origin,
+                        )
                         _pop_merge_frame(stack, active_pairs)
                         continue
 
@@ -362,9 +383,12 @@ class Utils:
                                 continue
 
                             # Only the positions that hold something are visited: a source such as ``a[5000]`` is
-                            # ``[Undefined] * 5000 + [value]`` and must not cost a step per hole.
-                            frame.list_source = current_source
-                            frame.list_positions = _filled_positions(current_source)
+                            # ``[Undefined] * 5000 + [value]`` and must not cost a step per hole. Snapshot a self-merge
+                            # so in-place writes to ``frame.list_merged`` do not disturb source reads.
+                            frame.list_source = (
+                                copy.copy(current_source) if current_source is current_target else current_source
+                            )
+                            frame.list_positions = _filled_positions(frame.list_source)
                             frame.list_index = 0
                             # The target list grows in place, so keep what is needed to put it back if the merge
                             # raises or turns out to overflow.
@@ -441,7 +465,9 @@ class Utils:
                             stack.append(_MergeFrame(target=ov_existing, source=ov_value, options=frame.options))
                             continue
                         # Any other value at a taken index goes after the highest one.
-                        _append_overflow_value(overflow_merge_target, ov_value, frame.options)
+                        _append_overflow_value(
+                            overflow_merge_target, ov_value, frame.options, sparse_by_origin=sparse_by_origin
+                        )
                         continue
 
                     dict.__setitem__(overflow_merge_target, ov_key, ov_value)
@@ -762,7 +788,8 @@ class Utils:
         Normal list/tuple inputs are flattened into the combined result. When
         ``a`` is already an :class:`OverflowDict`, top-level list/tuple elements
         from ``b`` are appended at successive numeric keys; a nested list remains
-        one group, and an incoming overflow mapping remains one copied value.
+        one group, and an incoming overflow mapping has its entries spread into
+        successive slots.
 
         If `list_limit` is exceeded, converts the list to an `OverflowDict`
         (a dict with numeric keys) to prevent memory exhaustion.

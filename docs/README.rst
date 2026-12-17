@@ -1173,14 +1173,15 @@ The default :py:attr:`format <qs_codec.models.encode_options.EncodeOptions.forma
        qs.EncodeOptions(format=qs.Format.WHATWG)
    ) == 'a=%7E*%28%29+'
 
-Security & compatibility notes (``qs`` v6.17.1)
+Security & compatibility notes (``qs`` v6.17.2)
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
 - **Parser-differential guidance:** ``decode`` splits each ``key=value`` part on
-  the first ``]=`` before falling back to ``=`` (after normalizing ``%5B`` /
-  ``%5D`` to literal brackets), matching Node ``qs``. Inputs such as
-  ``a=b[c]=d``, ``q=%5B1%5D=2``, ``role=guest%5Bx%5Dy%5D=z``, or
-  ``role=guest%5D=admin`` therefore split at ``]=`` rather than the first ``=``.
+  a ``]=`` only when a bracket group opens before the first ``=`` (including
+  ``%5B`` / ``%5D``) or when the raw input contains a literal ``]=``, matching
+  Node ``qs`` v6.17.2. Inputs such as ``a=b[c]=d`` still split at the literal
+  ``]=``, whereas percent-encoded brackets after the first ``=`` (such as
+  ``q=%5B1%5D=2`` or ``role=guest%5D=admin``) stay in the value.
   Avoid parsing the same query string with both a flat parser (such as a proxy
   or ``urllib.parse.parse_qs``) and ``qs_codec`` for security decisions; keep
   ``parameter_limit``, ``depth`` (with ``strict_depth=True``), and ``list_limit``

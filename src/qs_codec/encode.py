@@ -84,10 +84,16 @@ def encode(value: t.Any, options: t.Optional[EncodeOptions] = None) -> str:
     )
     formatter: t.Optional[t.Callable[[str], str]] = opts.format.formatter
     # A custom encoder is given a nested comma list as it is; only the built-in one needs it joined first.
-    # pylint: disable-next=protected-access,comparison-with-callable
-    uses_default_encoder: bool = opts._encoder == EncodeUtils.encode
-    if encoder is not None and list_format == ListFormat.COMMA and uses_default_encoder:
-        encoder = _joining_nested_lists(encoder)
+    if encoder is not None and list_format == ListFormat.COMMA:
+        # Compare function and receiver by identity so a custom callable's ``__eq__`` is never invoked.
+        # pylint: disable-next=protected-access
+        encoder_fn = opts._encoder
+        uses_default_encoder: bool = (
+            getattr(encoder_fn, "__func__", None) is getattr(EncodeUtils.encode, "__func__", None)
+            and getattr(encoder_fn, "__self__", None) is EncodeUtils
+        )
+        if uses_default_encoder:
+            encoder = _joining_nested_lists(encoder)
 
     # Normalize the root into a mapping we can traverse deterministically:
     # - Mapping  -> shallow copy (deep-copy only when a callable filter may mutate)
