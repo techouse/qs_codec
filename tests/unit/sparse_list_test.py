@@ -234,6 +234,16 @@ def test_sparse_promotion_keeps_aliases_synchronized_across_later_writes_and_tup
     assert isinstance(nested_tuple["a"], tuple) and isinstance(nested_tuple["a"][0], tuple)
 
 
+def test_compaction_strips_undefined_from_a_tuple_inside_a_list() -> None:
+    # Node qs 6.17.2: `{a: [['x', undefined]]}` parses to `{"a":[["x"]]}`. The tuple stays a tuple.
+    source: t.List[t.Any] = ["y", ("x", UNDEFINED)]
+    decoded = decode({"a": source})
+    assert decoded == {"a": ["y", ("x",)]}
+    assert isinstance(decoded["a"][1], tuple)
+    assert source == ["y", ("x", UNDEFINED)]
+    assert decode({"a": [(UNDEFINED, "kept")]}) == {"a": [("kept",)]}
+
+
 def test_sparse_promotion_handles_self_cyclic_nested_write_and_callback_alias() -> None:
     cyclic: t.List[t.Any] = []
     cyclic.append(cyclic)

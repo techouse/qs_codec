@@ -109,6 +109,8 @@ class TestCommaEncoding:
         assert _comma({"a": [[1, 2], 3]}, encode=False) == "a=1,2,3"
         assert _comma({"a": [[1, [2, None]], "y"]}, encode_values_only=True) == "a=1%2C2%2C,y"
         assert _comma({"a": [[], []]}) == "a=,"
+        # an empty list inside a nested list is an empty entry of that list's own join
+        assert _comma({"a": [["p", [], "q"]]}) == "a=p%2C%2Cq"
 
     def test_a_cyclic_nested_list_joins_as_an_empty_entry(self) -> None:
         inner: t.List[t.Any] = [1]
@@ -392,6 +394,15 @@ class TestOverflowedListMerging:
         with pytest.raises(ValueError, match="List limit exceeded"):
             decode({"a": "y,z"}, _comma_decode(1, raise_on_limit_exceeded=True))
 
+    def test_a_mapping_at_a_taken_index_merges_into_the_mapping_already_there(self) -> None:
+        # `a[0][y]` meets the mapping at index 0 of the overflowed list: the two merge, nothing is appended
+        assert decode("a[0][x]=1&a[]=2&a[0][y]=3", DecodeOptions(list_limit=1)) == {
+            "a": {"0": {"x": "1", "y": "3"}, "1": "2"}
+        }
+        assert decode("a[0][x]=1&a[]=2&a[]=3&a[0][y]=4", DecodeOptions(list_limit=2)) == {
+            "a": {"0": {"x": "1", "y": "4"}, "1": "2", "2": "3"}
+        }
+
 
 class TestIndexPastTheLimit:
     """An index past ``list_limit`` stays the key it was given (upstream ``ef0610ee``, ``125cb24c``)."""
@@ -445,6 +456,15 @@ class TestFalsyValuesMerge:
         assert decode("a[b]=c&a=", DecodeOptions(strict_merge=False)) == {"a": {"b": "c"}}
         assert decode("a[b]=c&a", DecodeOptions(strict_merge=False, strict_null_handling=True)) == {"a": {"b": "c"}}
         assert decode("a[b]=c&a=d", DecodeOptions(strict_merge=False)) == {"a": {"b": "c", "d": True}}
+
+    def test_legacy_non_strict_merge_treats_float_zero_and_nan_like_zero_for_a_mapping(self) -> None:
+        # Declared divergence (S3_84, README "Python-specific semantics"): `0.0` and `NaN` are merge no-ops like `0`,
+        # and any other non-string scalar keeps the 1.x `[target, source]` pair. Node qs 6.17.2 makes them keys.
+        loose = DecodeOptions(strict_merge=False)
+        for falsy in (0.0, -0.0, float("nan")):
+            assert decode({"a[b]": "c", "a": falsy}, loose) == {"a": {"b": "c"}}
+        for kept in (1.5, True):
+            assert decode({"a[b]": "c", "a": kept}, loose) == {"a": [{"b": "c"}, kept]}
 
 
 class TestStrictMergeConflicts:
