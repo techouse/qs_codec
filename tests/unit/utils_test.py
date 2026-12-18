@@ -648,6 +648,24 @@ class TestUtils:
         assert result == {"0": "1", "1": "2", "2": "x"}
         assert isinstance(result, OverflowDict)
 
+    def test_merge_list_into_a_named_overflow_or_conflict_mapping_copies_the_callers_mapping(self) -> None:
+        # A direct merge leaves the caller's mapping alone but keeps its kind and markers. The merged values are those
+        # Node qs 6.17.2 `utils.merge` gives for the same marked objects (Node itself writes into the target).
+        named = OverflowDict({"25": "x", "k": "v"}, max_index=25, named=True)
+        merged = Utils.merge(named, ["p", {"q": 1}])
+        assert merged == {"25": "x", "k": "v", "0": "p", "1": {"q": 1}}
+        assert isinstance(merged, OverflowDict) and merged is not named
+        assert merged.named and merged.max_index == 25
+        assert named == {"25": "x", "k": "v"}
+
+        conflict = ConflictDict({"0": {"b": "1"}, "1": "2", "c": "3"}, max_index=1)
+        merged_conflict = Utils.merge(conflict, ["p"])
+        assert merged_conflict == {"0": [{"b": "1"}, "p"], "1": "2", "c": "3"}
+        assert isinstance(merged_conflict, ConflictDict) and merged_conflict is not conflict
+        assert conflict == {"0": {"b": "1"}, "1": "2", "c": "3"}
+        # the copy keeps the conflict cursor: the next conflicting value goes after index 1
+        assert Utils.merge(merged_conflict, "z") == {"0": [{"b": "1"}, "p"], "1": "2", "c": "3", "2": "z"}
+
     def test_merge_combines_list_target_with_overflow_source_by_index(self) -> None:
         source = OverflowDict({"0": "1", "1": "2"})
 
