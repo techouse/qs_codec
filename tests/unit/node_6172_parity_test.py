@@ -641,3 +641,61 @@ class TestRootNumericKeyOrdering:
         }
         with pytest.raises(ValueError, match="List limit exceeded"):
             decode("[]=x&0=y", DecodeOptions(list_limit=1, raise_on_limit_exceeded=True))
+
+
+class TestPlainAndBracketSpellingsOfOneKey:
+    """A key sent both plain and with ``[]`` (upstream ``33059e1``; expected values from Node ``qs`` 6.17.2).
+
+    The upstream cases that need options added after 6.17.2 (``strictEmptyHandling``, ``emptyValue``,
+    ``allowEmptyKeys``), Symbol keys or JavaScript prototype keys are not ported.
+    """
+
+    @pytest.mark.parametrize(
+        "query, options, expected",
+        [
+            pytest.param("a[]=x&a[]=z&a=y", DecodeOptions(), {"a": ["x", "z", "y"]}, id="trailing-plain-last"),
+            pytest.param("a[]=x&a=y", DecodeOptions(depth=0), {"a[]": "x", "a": "y"}, id="depth-0-literal-keys"),
+            pytest.param("a[]&a=x", DecodeOptions(allow_empty_lists=True), {"a": ["x"]}, id="bare-brackets-empty"),
+            pytest.param("a[0]=x&a[0][]=y", DecodeOptions(), {"a": ["x", ["y"]]}, id="index-plus-brackets-nests"),
+            pytest.param("a[]=x&a[][]=y", DecodeOptions(), {"a": ["x", "y"]}, id="brackets-plus-more-brackets"),
+            pytest.param("a[][b]=x&a[][b][]=y", DecodeOptions(), {"a": [{"b": ["x", "y"]}]}, id="brackets-inside"),
+            pytest.param("a[]x=v0&a[1]=v1&a[]x[]=v2", DecodeOptions(), {"a": ["v0", "v1", "v2"]}, id="text-after"),
+            pytest.param("a[]=x&a=y&a[b]=z", DecodeOptions(), {"a": {"0": "x", "1": "y", "b": "z"}}, id="named"),
+            pytest.param(
+                "a[]=x&a=y&a.b=z",
+                DecodeOptions(allow_dots=True),
+                {"a": {"0": "x", "1": "y", "b": "z"}},
+                id="named-with-dot",
+            ),
+            pytest.param(
+                "a=x,y&a=z&a[]=w",
+                DecodeOptions(comma=True, list_limit=1),
+                {"a": {"0": "x", "1": "y", "2": "z", "3": "w"}},
+                id="comma-group-past-limit-each-value-once",
+            ),
+        ],
+    )
+    def test_both_spellings_combine_like_node(self, query: str, options: DecodeOptions, expected: t.Any) -> None:
+        assert decode(query, options) == expected
+
+    def test_a_key_the_decoder_renames_joins_the_other_spellings(self) -> None:
+        from qs_codec.utils.decode_utils import DecodeUtils
+
+        def renaming(value: t.Optional[str], charset: t.Optional[Charset] = None, *, kind: DecodeKind) -> t.Any:
+            decoded = DecodeUtils.decode(value, charset=charset)
+            return "b" if kind == DecodeKind.KEY and decoded == "a[]" else decoded
+
+        assert decode("a[]=1&b=2&b[]=3", DecodeOptions(decoder=renaming)) == {"b": ["1", "2", "3"]}
+
+    def test_strict_depth_still_raises_for_another_key(self) -> None:
+        with pytest.raises(IndexError):
+            decode("a[]=x&a=y&b[c][d]=1", DecodeOptions(depth=1, strict_depth=True))
+
+    def test_a_list_the_decoder_returns_twice_is_not_mutated(self) -> None:
+        shared = ["s"]
+
+        def decoder(value: t.Optional[str], charset: t.Optional[Charset] = None, *, kind: DecodeKind) -> t.Any:
+            return shared if kind == DecodeKind.VALUE and value == "S" else value
+
+        assert decode("a=S&a[]=x&a=S", DecodeOptions(decoder=decoder)) == {"a": ["s", "s", "x"]}
+        assert shared == ["s"]
