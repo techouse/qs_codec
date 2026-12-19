@@ -79,9 +79,12 @@ values before merging or compacting the result. During copying, nested mapping
 types such as ``OrderedDict`` and ``defaultdict`` become plain ``dict`` objects,
 and list subclasses become plain ``list`` objects. The library retains its own
 overflow and conflict markers and preserves shared references and cycles within
-the copy, with one exception: when ``comma=True`` spreads a list that the decoder
-returned for several values into an overflow mapping, the spread entries are
-equal copies, not the same object as each other or as the other uses of that list.
+the copy, with one exception: when ``comma=True`` spreads a list or dictionary
+that the decoder returned for several values into an overflow mapping, each
+spread entry is a separate copy, not the same object as the other entries or as
+the other uses of that container, so a later merge into one of them (for example
+``a[1][new]=z``) does not show in the others. The caller's container is never
+changed.
 
 dictionaries
 ^^^^^^^^^^^^
