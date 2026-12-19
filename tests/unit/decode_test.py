@@ -1337,14 +1337,14 @@ class TestStrictMergeOption:
             pytest.param(
                 "a[b]=c&a=",
                 DecodeOptions(),
-                {"a": {"b": "c"}},
-                id="default-ignores-empty-assigned-scalar",
+                {"a": [{"b": "c"}, ""]},
+                id="default-keeps-empty-assigned-scalar",
             ),
             pytest.param(
                 "a[b]=c&a",
                 DecodeOptions(strict_null_handling=True),
-                {"a": {"b": "c"}},
-                id="default-ignores-strict-null-scalar",
+                {"a": [{"b": "c"}, None]},
+                id="default-keeps-strict-null-scalar",
             ),
         ],
     )
@@ -1549,17 +1549,17 @@ class TestListLimit:
         [
             pytest.param(
                 "a=1,2&a[]=x",
-                {"a": {"0": {"0": "1", "1": "x"}, "1": "2"}},
+                {"a": {"0": "1", "1": "2", "2": "x"}},
                 id="overflow-then-bracket",
             ),
             pytest.param(
                 "a[]=x&a=1,2",
-                {"a": {"0": {"0": "x", "1": "1"}, "1": "2"}},
+                {"a": {"0": "x", "1": "1", "2": "2"}},
                 id="bracket-then-overflow",
             ),
             pytest.param(
                 "a=x&a=x&a[]=x",
-                {"a": {"0": {"0": "x", "1": "x"}, "1": "x"}},
+                {"a": {"0": "x", "1": "x", "2": "x"}},
                 id="duplicates-then-bracket",
             ),
         ],
@@ -1569,12 +1569,12 @@ class TestListLimit:
 
         assert result == expected
         assert isinstance(result["a"], OverflowDict)
-        assert isinstance(result["a"]["0"], OverflowDict)
 
     def test_mapping_values_merge_with_later_bracket_assignment(self) -> None:
         result = decode("a=1,2&a[2]=z&a[]=x", DecodeOptions(comma=True, list_limit=2))
 
-        assert result == {"a": {"0": ["1", "x"], "1": "2", "2": "z"}}
+        # An appended `[]` value joins the overflowed list instead of nesting under its first index.
+        assert result == {"a": {"0": "1", "1": "2", "2": "z", "3": "x"}}
 
     def test_raises_before_decoding_oversized_flat_comma_value(self) -> None:
         decoded_values: t.List[str] = []
@@ -1785,10 +1785,12 @@ class TestListLimit:
         monkeypatch.setattr(import_module("qs_codec.decode"), "_copy_input", unexpected_copy)
         assert decode("a=1,2&a=3", DecodeOptions(comma=True)) == {"a": ["1", "2", "3"]}
 
-    def test_mapping_comma_list_over_limit_remains_list_without_raise(self) -> None:
+    def test_mapping_comma_list_over_limit_becomes_overflow_without_raise(self) -> None:
         result = decode({"a": "1,2,3,4"}, DecodeOptions(comma=True, list_limit=3))
 
-        assert result == {"a": ["1", "2", "3", "4"]}
+        # Object input converts a comma-split value past the limit like a query string does (Node qs 6.17.2)
+        assert result == {"a": {"0": "1", "1": "2", "2": "3", "3": "4"}}
+        assert isinstance(result["a"], OverflowDict)
 
     def test_mapping_comma_list_over_limit_raises(self) -> None:
         with pytest.raises(ValueError):
@@ -1815,13 +1817,14 @@ class TestListLimit:
     def test_reused_overflow_checks_current_strict_limit(self, prepend: bool) -> None:
         overflow = decode("a[21]=x")["a"]
         source = {"a": "y", "[a]": overflow} if prepend else {"a": overflow, "[a]": "y"}
-        expected = {"0": "y", "22": "x"} if prepend else {"21": "x", "22": "y"}
+        # A lone scalar before an overflow mapping that has no index 0 leaves its indices where they were.
+        expected = {"0": "y", "21": "x"} if prepend else {"21": "x", "22": "y"}
 
         result = decode(source, DecodeOptions(list_limit=23, raise_on_limit_exceeded=True))
         assert isinstance(result["a"], OverflowDict)
         assert result["a"] == expected
         with pytest.raises(ValueError, match="List limit exceeded"):
-            decode(source, DecodeOptions(list_limit=22, raise_on_limit_exceeded=True))
+            decode(source, DecodeOptions(list_limit=22 if not prepend else 21, raise_on_limit_exceeded=True))
         assert overflow == {"21": "x"}
 
     def test_reused_overflow_prepend_checks_occupied_indices_only(self) -> None:
@@ -1844,16 +1847,80 @@ class TestListLimit:
         assert conflict == {} and conflict.max_index == -1
 
     def test_explicit_overflow_collision_survives_a_later_shift(self) -> None:
-        overflow = decode("a[9007199254740991]=x&a=y&a[9007199254740992]=kept")["a"]
+        overflow = decode("a[0]=z&a[9007199254740991]=x&a=y&a[9007199254740992]=kept")["a"]
         assert isinstance(overflow, OverflowDict)
         assert decode({"a": "prefix", "[a]": overflow}) == {
-            "a": {"0": "prefix", "9007199254740992": ["y", "kept"], "9007199254740993": "x"}
+            "a": {"0": "prefix", "1": "z", "9007199254740992": ["y", "kept"], "9007199254740993": "x"}
         }
         with pytest.raises(ValueError, match="List limit exceeded"):
             decode(
                 {"a": "prefix", "[a]": overflow},
                 DecodeOptions(list_limit=9_007_199_254_740_993, raise_on_limit_exceeded=True),
             )
+
+    def test_named_key_of_an_overflow_source_makes_an_unnamed_overflow_target_an_object(self) -> None:
+        # Mapping input keeps the library's overflow markers (README "Decoding"); Node's `copyInput` drops them, so
+        # the values come from Node qs 6.17.2 `utils.merge` on the same marked objects:
+        #   merge(markOverflow({0: 'p', 1: 'q'}, 1), markOverflow({0: 'r', 1: 's', b: 'y'}, 1), {arrayLimit: 1})
+        #     -> {0: 'p', 1: 'q', 2: 'r', 3: 's', b: 'y'}
+        #   merge(<that>, ['z'], {arrayLimit: 1}) -> {0: {0: 'p', 1: 'z'}, 1: 'q', 2: 'r', 3: 's', b: 'y'}
+        options = DecodeOptions(list_limit=1)
+        unnamed = decode("a[]=p&a[]=q", options)["a"]
+        named = decode("a[]=r&a[]=s&a[b]=y", options)["a"]
+        assert isinstance(unnamed, OverflowDict) and not unnamed.named
+        assert isinstance(named, OverflowDict) and named.named
+
+        merged = decode({"a": unnamed, "[a]": named}, options)["a"]
+        assert merged == {"0": "p", "1": "q", "2": "r", "3": "s", "b": "y"}
+        assert isinstance(merged, OverflowDict)
+        assert merged.named and merged.max_index == 3
+        # Now an object past the limit: a list merges into it key by key instead of going after index 3.
+        assert decode({"a": merged, "[a]": ["z"]}, options) == {
+            "a": {"0": {"0": "p", "1": "z"}, "1": "q", "2": "r", "3": "s", "b": "y"}
+        }
+        assert unnamed == {"0": "p", "1": "q"} and not unnamed.named
+
+    def test_key_by_key_overflow_merge_takes_the_source_cursor_and_generated_slots(self) -> None:
+        # Indices past 2^53 - 1 are not canonical (README: intentional divergence); Node loses precision there, so
+        # there is no Node equivalent.
+        target = decode("a[0]=z&a[9007199254740991]=x&a=y&a[b]=n")["a"]
+        assert isinstance(target, OverflowDict) and target.named
+        assert target.generated_indices == {9_007_199_254_740_992}
+        source = decode("a[9007199254740992]=k1&a[9007199254740993]=k2&a[9007199254740991]=w&a=v")["a"]
+        assert isinstance(source, OverflowDict)
+        assert source.generated_indices == {9_007_199_254_740_994}
+        assert source.max_index == 9_007_199_254_740_994
+
+        merged = decode({"a": target, "[a]": source})["a"]
+        assert merged == {
+            "0": "z",
+            "9007199254740991": ["x", "w"],
+            "9007199254740992": ["y", "k1"],
+            "9007199254740993": "k2",
+            "9007199254740994": "v",
+            "b": "n",
+        }
+        assert isinstance(merged, OverflowDict)
+        # The cursor moves up to the source's generated slot, which stays generated. The target's own generated slot
+        # met an explicit key of the source, so it is pinned.
+        assert merged.max_index == 9_007_199_254_740_994
+        assert merged.generated_indices == {9_007_199_254_740_994}
+        # A scalar put in front moves the canonical and generated slots up and leaves the explicit keys where they are.
+        assert decode({"a": "prefix", "[a]": merged}) == {
+            "a": {
+                "0": "prefix",
+                "1": "z",
+                "9007199254740992": ["y", "k1"],
+                "9007199254740993": "k2",
+                "9007199254740994": ["x", "w"],
+                "9007199254740995": "v",
+                "b": "n",
+            }
+        }
+        appended = decode({"a": merged, "[a]": "tail"})["a"]
+        assert isinstance(appended, OverflowDict)
+        assert appended["9007199254740995"] == "tail"
+        assert appended.max_index == 9_007_199_254_740_995
 
     def test_comma_list_negative_limit_converts_to_overflow_dict(self) -> None:
         result = decode("a=1,2", DecodeOptions(comma=True, list_limit=-1))
@@ -1885,13 +1952,13 @@ class TestListLimit:
             pytest.param(
                 DecodeOptions(comma=True, list_limit=3, parse_lists=False),
                 {"foo": {"0": [["1", "2", "3", "4"]]}},
-                {"foo": {"0": ["1", "2", "3", "4"]}},
+                {"foo": {"0": {"0": "1", "1": "2", "2": "3", "3": "4"}}},
                 id="parse-lists-disabled",
             ),
             pytest.param(
                 DecodeOptions(comma=True, list_limit=0, parse_lists=False),
                 {"foo": {"0": {"0": ["1", "2", "3", "4"]}}},
-                {"foo": {"0": ["1", "2", "3", "4"]}},
+                {"foo": {"0": {"0": "1", "1": "2", "2": "3", "3": "4"}}},
                 id="parse-lists-disabled-over-outer-list-limit",
             ),
         ],
@@ -1920,7 +1987,7 @@ class TestListLimit:
         assert decode(
             {"a[]": "w,z"},
             DecodeOptions(comma=True, list_limit=0, parse_lists=False),
-        ) == {"a": {"0": ["w", "z"]}}
+        ) == {"a": {"0": {"0": "w", "1": "z"}}}
 
     def test_mapping_bracket_comma_list_over_zero_limit_raises(self) -> None:
         options = DecodeOptions(comma=True, list_limit=0, raise_on_limit_exceeded=True)
@@ -1936,13 +2003,13 @@ class TestListLimit:
             pytest.param(
                 "a=5&a=1,2,3,4",
                 DecodeOptions(comma=True, list_limit=3),
-                {"a": ["5", {"0": "1", "1": "2", "2": "3", "3": "4"}]},
+                {"a": {"0": "5", "1": "1", "2": "2", "3": "3", "4": "4"}},
                 id="scalar-then-overflow-comma-list",
             ),
             pytest.param(
                 "a=5&a=1,2,3,4",
                 DecodeOptions(comma=True, list_limit=1),
-                {"a": {"0": "5", "1": {"0": "1", "1": "2", "2": "3", "3": "4"}}},
+                {"a": {"0": "5", "1": "1", "2": "2", "3": "3", "4": "4"}},
                 id="scalar-then-overflow-comma-list-over-combined-limit",
             ),
             pytest.param(
@@ -1954,15 +2021,7 @@ class TestListLimit:
             pytest.param(
                 "a=1,2,3,4&a=5,6,7,8",
                 DecodeOptions(comma=True, list_limit=3),
-                {
-                    "a": {
-                        "0": "1",
-                        "1": "2",
-                        "2": "3",
-                        "3": "4",
-                        "4": {"0": "5", "1": "6", "2": "7", "3": "8"},
-                    }
-                },
+                {"a": {"0": "1", "1": "2", "2": "3", "3": "4", "4": "5", "5": "6", "6": "7", "7": "8"}},
                 id="overflow-comma-list-then-overflow-comma-list",
             ),
             pytest.param(
@@ -2170,7 +2229,7 @@ class TestDecodeMixedBypassParity:
                 {"0": ["y", "x"]},
                 id="flat-zero-combines-leading-bracket-root",
             ),
-            pytest.param("[]=x&0=y", None, {"0": ["x", "y"]}, id="leading-bracket-root-collides-flat-zero"),
+            pytest.param("[]=x&0=y", None, {"0": ["y", "x"]}, id="leading-bracket-root-collides-flat-zero"),
             pytest.param(
                 "a[b]=1&002=2",
                 None,
@@ -2192,7 +2251,7 @@ class TestDecodeMixedBypassParity:
             pytest.param(
                 "[]=a&[]=b&1=c",
                 None,
-                {"0": "a", "1": ["b", "c"]},
+                {"0": "a", "1": ["c", "b"]},
                 id="flat-key-collides-with-index-materialized-by-empty-brackets",
             ),
             pytest.param(
@@ -2347,7 +2406,8 @@ class TestCSharpParityEncodedDotBehavior:
 
     def test_mixed_case_top_level_encoded_dot_then_bracket_with_allowdots_true(self) -> None:
         opt = DecodeOptions(allow_dots=True, decode_dot_in_keys=True)
-        assert decode("a%2E[b]=x", opt) == {"a": {"b": "x"}}
+        # a dot before a bracket group stays in the key (Node qs 6.17.2): the decoder turns `%2E` into a literal dot
+        assert decode("a%2E[b]=x", opt) == {"a.": {"b": "x"}}
 
     def test_top_level_lowercase_encoded_dot_splits_when_allowdots_true_decodedot_false(self) -> None:
         opt = DecodeOptions(allow_dots=True, decode_dot_in_keys=False)
@@ -2368,11 +2428,11 @@ class TestCSharpParityEncodedDotBehavior:
 
     def test_top_level_encoded_dot_before_bracket_lowercase_with_allowdots_true(self) -> None:
         opt = DecodeOptions(allow_dots=True, decode_dot_in_keys=True)
-        assert decode("a%2e[b]=x", opt) == {"a": {"b": "x"}}
+        assert decode("a%2e[b]=x", opt) == {"a.": {"b": "x"}}
 
     def test_plain_dot_before_bracket_with_allowdots_true(self) -> None:
         opt = DecodeOptions(allow_dots=True, decode_dot_in_keys=True)
-        assert decode("a.[b]=x", opt) == {"a": {"b": "x"}}
+        assert decode("a.[b]=x", opt) == {"a.": {"b": "x"}}
 
     def test_kind_aware_decoder_receives_key_for_top_level_and_bracketed_keys(self) -> None:
         calls: t.List[t.Tuple[t.Optional[str], DecodeKind]] = []
@@ -2599,28 +2659,28 @@ class TestRuleAOverflowConflictSparseAndCopy:
             pytest.param(
                 "2147483647",
                 {"2147483647": "x", "2147483648": "y"},
-                {"0": "y", "2147483648": "x"},
+                {"0": "y", "2147483647": "x"},
                 {"2147483647": "x", "2147483648": "y", "2147483649": "z"},
                 id="2^31-1",
             ),
             pytest.param(
                 "2147483648",
                 {"2147483648": "x", "2147483649": "y"},
-                {"0": "y", "2147483649": "x"},
+                {"0": "y", "2147483648": "x"},
                 {"2147483648": "x", "2147483649": "y", "2147483650": "z"},
                 id="2^31",
             ),
             pytest.param(
                 "4294967295",
                 {"4294967295": "x", "4294967296": "y"},
-                {"0": "y", "4294967296": "x"},
+                {"0": "y", "4294967295": "x"},
                 {"4294967295": "x", "4294967296": "y", "4294967297": "z"},
                 id="2^32-1",
             ),
             pytest.param(
                 "9007199254740991",
                 {"9007199254740991": "x", "9007199254740992": "y"},
-                {"0": "y", "9007199254740992": "x"},
+                {"0": "y", "9007199254740991": "x"},
                 {"9007199254740991": "x", "9007199254740992": "y", "9007199254740993": "z"},
                 id="2^53-1",
             ),
@@ -2683,7 +2743,8 @@ class TestRuleAOverflowConflictSparseAndCopy:
         assert decode("a=y&a[9007199254740991]=x&a[9007199254740992]=kept") == {
             "a": {
                 "0": "y",
-                "9007199254740992": ["x", "kept"],
+                "9007199254740991": "x",
+                "9007199254740992": "kept",
             }
         }
 
@@ -2692,8 +2753,9 @@ class TestRuleAOverflowConflictSparseAndCopy:
         assert isinstance(res["a"], OverflowDict)
         assert res["a"].max_index == 21
         assert decode("a[21]=x&a=y") == {"a": {"21": "x", "22": "y"}}
-        assert decode("a=y&a[21]=x") == {"a": {"0": "y", "22": "x"}}
-        assert decode("a[21]=x&a=") == {"a": {"21": "x"}}
+        # A scalar that came first keeps the index it was given to the one after it
+        assert decode("a=y&a[21]=x") == {"a": {"0": "y", "21": "x"}}
+        assert decode("a[21]=x&a=") == {"a": {"21": "x", "22": ""}}
 
     def test_u1_strict_merge_conflict_bounding_and_seeding(self) -> None:
         assert decode("a[z]=o&a=p&a[y]=q&[a]=r") == {
@@ -2719,11 +2781,11 @@ class TestRuleAOverflowConflictSparseAndCopy:
         assert decode("a[b]=x&a=y&a[c]=z&a[5]=w&[a]=r") == {
             "a": {"0": {"b": "x"}, "1": "y", "c": "z", "5": "w", "6": "r"},
         }
-        # Empty scalar after conflict dict is ignored
-        assert decode("a[b]=x&a=y&a[c]=z&[a]=") == {"a": {"0": {"b": "x"}, "1": "y", "c": "z"}}
-        # Primitive-first is NOT marked as conflict in v6.17.1
+        # An empty scalar after a conflict dict is a value like any other
+        assert decode("a[b]=x&a=y&a[c]=z&[a]=") == {"a": {"0": {"b": "x"}, "1": "y", "2": "", "c": "z"}}
+        # A conflict that starts with a primitive is marked too (6.17.2), so later conflicts append to it
         assert decode("a=p&a[z]=o&[a]=r") == {"a": ["p", {"z": "o"}, "r"]}
-        assert decode("a=p&a[z]=o&a[y]=q&[a]=r") == {"a": [{"0": "p", "1": {"z": "o"}, "y": "q"}, "r"]}
+        assert decode("a=p&a[z]=o&a[y]=q&[a]=r") == {"a": {"0": "p", "1": {"z": "o"}, "2": "r", "y": "q"}}
         # Plain-dict + overflow promotion seeds max_index from target's canonical numeric keys (0d415f3)
         promoted = decode({"a": {"30": "z"}, "a[21]": "x", "[a]": "w"})
         assert isinstance(promoted["a"], OverflowDict)
@@ -2769,9 +2831,10 @@ class TestRuleAOverflowConflictSparseAndCopy:
         assert decode("a[0][b]=x&a[0][]=y") == {"a": [{"0": "y", "b": "x"}]}
         assert decode("a[0][]=y&a[0][b]=x") == {"a": [{"0": "y", "b": "x"}]}
 
-        # Scalar-first boundary (v6.17.1 throws at strict limit 2; post-release 1b12949 excluded)
+        # Scalar-first boundary: the hole before `a[1]` is not an element, so two elements fit a limit of 2.
+        assert decode("a=s&a[1]=x", DecodeOptions(list_limit=2, raise_on_limit_exceeded=True)) == {"a": ["s", "x"]}
         with pytest.raises(ValueError, match="List limit exceeded"):
-            decode("a=s&a[1]=x", DecodeOptions(list_limit=2, raise_on_limit_exceeded=True))
+            decode("a=s&a[1]=x", DecodeOptions(list_limit=1, raise_on_limit_exceeded=True))
 
     def test_u11_structured_input_copy_non_mutation_and_cycles(self) -> None:
         # Tuple containing dict merged with incoming list of dicts leaves caller dict untouched
@@ -3049,9 +3112,9 @@ class TestRulesBAndDDecodeParity:
         assert decode("a[b]=1&a[b]=2[]=3", DecodeOptions(duplicates=Duplicates.FIRST)) == {"a": {"b": "1"}}
         assert decode("a[b]=1&a[b]=2[]=3", DecodeOptions(duplicates=Duplicates.LAST)) == {"a": {"b": "2[]=3"}}
         assert decode("a[b]=1,2[]=3", DecodeOptions(comma=True)) == {"a": {"b": ["1", "2[]=3"]}}
-        # Bare `a[]` without `=` is NOT an empty-bracket assignment in v6.17.1
-        assert decode("a[]&a[]", DecodeOptions(duplicates=Duplicates.FIRST)) == {"a": [""]}
-        assert decode("a[]&a[]", DecodeOptions(duplicates=Duplicates.LAST)) == {"a": [""]}
+        # Bare `a[]` without `=` combines regardless of `duplicates` (Node qs 6.17.2)
+        assert decode("a[]&a[]", DecodeOptions(duplicates=Duplicates.FIRST)) == {"a": ["", ""]}
+        assert decode("a[]&a[]", DecodeOptions(duplicates=Duplicates.LAST)) == {"a": ["", ""]}
         # Mixed percent-encoded empty brackets at split point combine regardless of duplicates/parse_lists
         assert decode("a%5B]=1&a[%5d=2", DecodeOptions(duplicates=Duplicates.FIRST)) == {"a": ["1", "2"]}
         assert decode("a%5B]=1&a[%5d=2", DecodeOptions(parse_lists=False, duplicates=Duplicates.FIRST)) == {
@@ -3079,9 +3142,10 @@ class TestRulesBAndDDecodeParity:
 
     def test_u12_bracket_equals_split_and_comma_semantics(self) -> None:
         assert decode("a=b[c]=d") == {"a=b": {"c": "d"}}
-        assert decode("q=%5B1%5D=2") == {"q=": ["2"]}
-        assert decode("role=guest%5Bx%5Dy%5D=z") == {"role=guest": {"x": "z"}}
-        assert decode("role=guest%5D=admin") == {"role=guest]": "admin"}
+        # an encoded bracket after the first `=` belongs to the value (Node qs 6.17.2)
+        assert decode("q=%5B1%5D=2") == {"q": "[1]=2"}
+        assert decode("role=guest%5Bx%5Dy%5D=z") == {"role": "guest[x]y]=z"}
+        assert decode("role=guest%5D=admin") == {"role": "guest]=admin"}
         assert decode("a[]=b,c&a[]=d", DecodeOptions(comma=True)) == {"a": [["b", "c"], "d"]}
         assert decode("a=b,c&a=d", DecodeOptions(comma=True)) == {"a": ["b", "c", "d"]}
 
@@ -3151,8 +3215,9 @@ class TestRulesBAndDDecodeParity:
         assert isinstance(ov_ent["a"], CommaOverflowDict)
 
         dup_right = decode("a=x&a=b,c%20d,e%2Bf", ov_opts)
-        assert dup_right == {"a": ["x", {"0": "b", "1": "c d", "2": "e+f"}]}
-        assert isinstance(dup_right["a"][1], CommaOverflowDict)
+        # An oversized comma group appended to a value is spread after it, in one flat overflow mapping (6.17.2)
+        assert dup_right == {"a": {"0": "x", "1": "b", "2": "c d", "3": "e+f"}}
+        assert isinstance(dup_right["a"], OverflowDict)
 
         dup_left = decode("a=b,c%20d,e%2Bf&a=x", ov_opts)
         assert dup_left == {"a": {"0": "b", "1": "c d", "2": "e+f", "3": "x"}}
@@ -3174,8 +3239,9 @@ class TestRulesBAndDDecodeParity:
         assert decode(
             "[a]=p+q&a=",
             DecodeOptions(depth=0, duplicates=Duplicates.FIRST, list_limit=0),
-        ) == {"a": "p q"}
-        assert decode("a[]=1&a=&b[21]=x&b=") == {"a": ["1"], "b": {"21": "x"}}
+        ) == {"a": {"0": "p q", "1": ""}}
+        # An empty value is kept, like any other value, when it meets an existing one.
+        assert decode("a[]=1&a=&b[21]=x&b=") == {"a": ["1", ""], "b": {"21": "x", "22": ""}}
 
     def test_u24_interpret_numeric_entities_astral_and_bounded_ascii(self) -> None:
         opts = DecodeOptions(charset=Charset.LATIN1, interpret_numeric_entities=True)
@@ -3187,24 +3253,24 @@ class TestRulesBAndDDecodeParity:
         assert decode("a=%26%230%3B&b=%26%230000%3B", opts) == {"a": "\x00", "b": "\x00"}
         assert decode("a=%26%2300000000009786%3B", opts) == {"a": "☺"}
         assert decode(f"a=%26%23{'0' * 5000}65%3B", opts) == {"a": "A"}
-        # Out-of-range > 0x10FFFF kept literal (Decision D4) without 4300-digit ValueError
-        assert decode("a=%26%231114112%3B", opts) == {"a": "&#1114112;"}
-        assert decode("a=%26%239999999%3B", opts) == {"a": "&#9999999;"}
+        # Out-of-range > 0x10FFFF is U+FFFD (Decision A, as Node qs 6.17.2), without a 4300-digit ValueError
+        assert decode("a=%26%231114112%3B", opts) == {"a": "\ufffd"}
+        assert decode("a=%26%239999999%3B", opts) == {"a": "\ufffd"}
         huge = "9" * 5000
-        assert decode(f"a=%26%23{huge}%3B", opts) == {"a": f"&#{huge};"}
+        assert decode(f"a=%26%23{huge}%3B", opts) == {"a": "\ufffd"}
         # Non-ASCII Unicode digits (Arabic-Indic) are not matched
         arabic_entity = "&#\u0669\u0667\u0668\u0666;"
         assert decode("a=%26%23\u0669\u0667\u0668\u0666%3B", opts) == {"a": arabic_entity}
-        # UTF-16 unpaired surrogates (0xD800..=0xDFFF) stay literal (Decision D4),
+        # UTF-16 unpaired surrogates (0xD800..=0xDFFF) become U+FFFD (Decision A),
         # while adjacent valid high+low surrogate pairs combine into one Unicode astral scalar
         # (matching Latin-1 encoder output -> UTF-8 round-trip) and adjacent valid BMP scalars decode.
         assert decode("a=%26%2355295%3B&b=%26%2355296%3B&c=%26%2357343%3B&d=%26%2357344%3B", opts) == {
             "a": "\ud7ff",
-            "b": "&#55296;",
-            "c": "&#57343;",
+            "b": "\ufffd",
+            "c": "\ufffd",
             "d": "\ue000",
         }
-        assert decode("a=%26%2355296%3B", opts)["a"].encode("utf-8") == b"&#55296;"
+        assert decode("a=%26%2355296%3B", opts)["a"].encode("utf-8") == b"\xef\xbf\xbd"
         assert decode(
             "a=%26%2355296%3B%26%2356320%3B"
             "&b=%26%2355357%3B%26%2356832%3B"
@@ -3220,9 +3286,9 @@ class TestRulesBAndDDecodeParity:
             "b": "😀",
             "c": "\U0010ffff",
             "d": "pre😀post",
-            "e": "&#55357;😀",
-            "f": "&#55357;x&#56832;",
-            "g": "&#56832;&#55357;",
+            "e": "\ufffd😀",
+            "f": "\ufffdx\ufffd",
+            "g": "\ufffd\ufffd",
             "h": "plain&#notnum;",
         }
         # Latin-1 -> interpret_numeric_entities -> UTF-8 transcoding round-trip across all formats

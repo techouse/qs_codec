@@ -111,7 +111,7 @@ class TestEncodeFloats:
             encode(data, EncodeOptions(list_format=ListFormat.COMMA, encode=False))
             == "a=100000000000000000000,1e-7,2.5"
         )
-        assert encode(data, EncodeOptions(list_format=ListFormat.COMMA)) == "a=100000000000000000000%2C1e-7%2C2.5"
+        assert encode(data, EncodeOptions(list_format=ListFormat.COMMA)) == "a=100000000000000000000,1e-7,2.5"
 
     def test_formats_float_keys_like_javascript_property_keys(self) -> None:
         # JavaScript turns a numeric property key into String(key): { a: { [1e20]: 'x', [2.5]: 'y' } }.

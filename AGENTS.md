@@ -9,6 +9,7 @@
 ## Build, Test, and Development Commands
 - `python -m pip install -e .[dev]` installs the package alongside linting and typing extras.
 - `pytest -v --cov=src/qs_codec` drives the unit suite and produces the coverage XML consumed by codecov.
+- `pytest -m scaling` runs the structural scaling guard for the decoder's merge paths (it counts executed lines, so it needs no timing thresholds); it is left out of the default run. `python scripts/bench_decode_merge.py` measures wall-clock scaling.
 - `tox -e python3.13` runs tests in an isolated interpreter; swap the env name to target other supported versions.
 - `tox -e linters` chains Black, isort, flake8, pylint, bandit, pyright, and mypy to catch style or security drift before review.
 

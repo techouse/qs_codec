@@ -339,12 +339,12 @@ class TestEncode:
                 id="list-brackets",
             ),
             pytest.param(
-                {"a": ["b", "c", "d"]}, EncodeOptions(list_format=ListFormat.COMMA), "a=b%2Cc%2Cd", id="list-comma"
+                {"a": ["b", "c", "d"]}, EncodeOptions(list_format=ListFormat.COMMA), "a=b,c,d", id="list-comma"
             ),
             pytest.param(
                 {"a": ["b", "c", "d"]},
                 EncodeOptions(list_format=ListFormat.COMMA, comma_round_trip=True),
-                "a=b%2Cc%2Cd",
+                "a=b,c,d",
                 id="list-comma-round-trip",
             ),
             pytest.param({"a": ["b", "c", "d"]}, None, "a%5B0%5D=b&a%5B1%5D=c&a%5B2%5D=d", id="default-list-format"),
@@ -488,7 +488,7 @@ class TestEncode:
             pytest.param(
                 {"a": [",", "", "c,d%"]},
                 EncodeOptions(encode=True, encode_values_only=False, list_format=ListFormat.COMMA),
-                "a=%2C%2C%2Cc%2Cd%25",
+                "a=%2C,,c%2Cd%25",
                 id="all-comma",
             ),
             pytest.param(
@@ -1268,7 +1268,7 @@ class TestEncode:
             pytest.param(
                 {"a": [datetime(2024, 1, 2), "x"]},
                 {"list_format": ListFormat.COMMA},
-                "a=2024-01-02%2Cx",
+                "a=2024-01-02,x",
                 id="comma-date",
             ),
         ],
@@ -1716,7 +1716,7 @@ class TestEncodesAListValueWithOneItemVsMultipleItems:
             pytest.param(
                 {"a": ["c,d", "e"]},
                 EncodeOptions(list_format=ListFormat.COMMA),
-                "a=c%2Cd%2Ce",
+                "a=c%2Cd,e",
                 id="default-comma-no-roundtrip",
             ),
             pytest.param(
@@ -1728,7 +1728,7 @@ class TestEncodesAListValueWithOneItemVsMultipleItems:
             pytest.param(
                 {"a": ["c,d", "e"]},
                 EncodeOptions(list_format=ListFormat.COMMA, comma_round_trip=True),
-                "a=c%2Cd%2Ce",
+                "a=c%2Cd,e",
                 id="default-comma-roundtrip",
             ),
         ],
@@ -2761,8 +2761,9 @@ class TestRuleCEncodeParity:
             ("b c", Charset.LATIN1, Format.WHATWG),
             ("d+e", Charset.LATIN1, Format.WHATWG),
         ]
-        # Default encode_values_only=False still encodes joined comma separators as %2C in v6.17.1
-        assert encode({"a": ["b", "c"]}, EncodeOptions(list_format=ListFormat.COMMA)) == "a=b%2Cc"
+        # Node qs 6.17.2 writes the separator as a literal comma even without encode_values_only; each item is encoded
+        assert encode({"a": ["b", "c"]}, EncodeOptions(list_format=ListFormat.COMMA)) == "a=b,c"
+        assert encode({"a": ["b,c", "d"]}, EncodeOptions(list_format=ListFormat.COMMA)) == "a=b%2Cc,d"
 
     def test_u10_encode_dot_in_keys_preserves_structural_separators_at_depth_3(self) -> None:
         data = {"a.b": {"c.d": {"e.f": "x"}}}
@@ -2833,7 +2834,7 @@ class TestRuleCEncodeParity:
         assert encode({"a": sample}, EncodeOptions(format=Format.WHATWG)) == "a=*%7E%28%29%40%2F_+%2B%C3%A9%F0%9F%98%80"
         assert (
             encode({"a": sample}, EncodeOptions(format=Format.WHATWG, charset=Charset.LATIN1))
-            == "a=*%7E%28%29@/_+%2B%E9%26%2355357%3B%26%2356832%3B"
+            == "a=*%7E%28%29@/_+%2B%E9%26%23128512%3B"
         )
         # Format distinctions on ~, *, ()
         assert encode({"a": "~*() "}, EncodeOptions(format=Format.RFC3986)) == "a=~%2A%28%29%20"
@@ -2871,4 +2872,30 @@ class TestRuleCEncodeParity:
         assert (
             encode({"a": [3, 1, 2]}, EncodeOptions(list_format=ListFormat.COMMA, sort=lex_sort, encode=False))
             == "a=3,1,2"
+        )
+
+    def test_custom_callable_encoder_eq_is_never_invoked(self) -> None:
+        class UncomparableEncoder:
+            def __call__(
+                self,
+                value: t.Any,
+                charset: t.Optional[Charset] = None,
+                fmt: t.Optional[Format] = None,
+            ) -> str:
+                _ = charset, fmt
+                return f"custom({value})"
+
+            def __eq__(self, other: object) -> bool:
+                raise TypeError("encoder instances are not comparable")
+
+        enc = UncomparableEncoder()
+        assert encode({"a": "b"}, EncodeOptions(encoder=enc)) == "custom(a)=custom(b)"
+        assert (
+            encode({"a": [["x", "y"], "z"]}, EncodeOptions(list_format=ListFormat.COMMA, encoder=enc))
+            == "custom(a)=custom(['x', 'y']),custom(z)"
+        )
+        # Explicit default EncodeUtils.encode classmethod still joins nested comma lists.
+        assert (
+            encode({"a": [["x", "y"], "z"]}, EncodeOptions(list_format=ListFormat.COMMA, encoder=EncodeUtils.encode))
+            == "a=x%2Cy,z"
         )

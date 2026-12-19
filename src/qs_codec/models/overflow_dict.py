@@ -160,16 +160,31 @@ class OverflowDict(_IndexedDict):
     # Older pickles have no generated-index metadata.
     _generated_indices: t.Optional[t.Set[int]] = None
 
+    # An overflow mapping that holds a named key, or began as a plain mapping, is an object past the limit and no
+    # longer stands in for a list, so a list merged into it merges key by key instead of being appended.
+    _named: bool = False
+
     def __init__(
         self,
         *args: t.Any,
         max_index: t.Optional[int] = None,
         generated_indices: t.Optional[t.Set[int]] = None,
+        named: bool = False,
         **kwargs: t.Any,
     ) -> None:
         """Create a mapping with a numeric cursor and optional generated indices."""
         super().__init__(*args, max_index=max_index, **kwargs)
         self._generated_indices = set(generated_indices) if generated_indices else None
+        self._named = named
+
+    @property
+    def named(self) -> bool:
+        """Return whether this mapping holds a named key or began as an object, not as a stand-in for a list."""
+        return self._named
+
+    @named.setter
+    def named(self, value: bool) -> None:
+        self._named = value
 
     @property
     def generated_indices(self) -> t.Optional[t.Set[int]]:
@@ -261,6 +276,7 @@ class OverflowDict(_IndexedDict):
             super().copy(),
             max_index=self.max_index,
             generated_indices=self.live_generated_indices(),
+            named=self._named,
         )
 
     def __copy__(self) -> "OverflowDict":
@@ -269,7 +285,7 @@ class OverflowDict(_IndexedDict):
 
     def __deepcopy__(self, memo: t.Dict[int, t.Any]) -> "OverflowDict":
         """Return an ``OverflowDict`` deepcopy preserving overflow metadata."""
-        copied: OverflowDict = self.__class__(max_index=self.max_index)
+        copied: OverflowDict = self.__class__(max_index=self.max_index, named=self._named)
         memo[id(self)] = copied
         for key, value in self.items():
             dict.__setitem__(copied, copy.deepcopy(key, memo), copy.deepcopy(value, memo))
