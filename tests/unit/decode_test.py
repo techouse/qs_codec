@@ -1858,6 +1858,70 @@ class TestListLimit:
                 DecodeOptions(list_limit=9_007_199_254_740_993, raise_on_limit_exceeded=True),
             )
 
+    def test_named_key_of_an_overflow_source_makes_an_unnamed_overflow_target_an_object(self) -> None:
+        # Mapping input keeps the library's overflow markers (README "Decoding"); Node's `copyInput` drops them, so
+        # the values come from Node qs 6.17.2 `utils.merge` on the same marked objects:
+        #   merge(markOverflow({0: 'p', 1: 'q'}, 1), markOverflow({0: 'r', 1: 's', b: 'y'}, 1), {arrayLimit: 1})
+        #     -> {0: 'p', 1: 'q', 2: 'r', 3: 's', b: 'y'}
+        #   merge(<that>, ['z'], {arrayLimit: 1}) -> {0: {0: 'p', 1: 'z'}, 1: 'q', 2: 'r', 3: 's', b: 'y'}
+        options = DecodeOptions(list_limit=1)
+        unnamed = decode("a[]=p&a[]=q", options)["a"]
+        named = decode("a[]=r&a[]=s&a[b]=y", options)["a"]
+        assert isinstance(unnamed, OverflowDict) and not unnamed.named
+        assert isinstance(named, OverflowDict) and named.named
+
+        merged = decode({"a": unnamed, "[a]": named}, options)["a"]
+        assert merged == {"0": "p", "1": "q", "2": "r", "3": "s", "b": "y"}
+        assert isinstance(merged, OverflowDict)
+        assert merged.named and merged.max_index == 3
+        # Now an object past the limit: a list merges into it key by key instead of going after index 3.
+        assert decode({"a": merged, "[a]": ["z"]}, options) == {
+            "a": {"0": {"0": "p", "1": "z"}, "1": "q", "2": "r", "3": "s", "b": "y"}
+        }
+        assert unnamed == {"0": "p", "1": "q"} and not unnamed.named
+
+    def test_key_by_key_overflow_merge_takes_the_source_cursor_and_generated_slots(self) -> None:
+        # Indices past 2^53 - 1 are not canonical (README: intentional divergence); Node loses precision there, so
+        # there is no Node equivalent.
+        target = decode("a[0]=z&a[9007199254740991]=x&a=y&a[b]=n")["a"]
+        assert isinstance(target, OverflowDict) and target.named
+        assert target.generated_indices == {9_007_199_254_740_992}
+        source = decode("a[9007199254740992]=k1&a[9007199254740993]=k2&a[9007199254740991]=w&a=v")["a"]
+        assert isinstance(source, OverflowDict)
+        assert source.generated_indices == {9_007_199_254_740_994}
+        assert source.max_index == 9_007_199_254_740_994
+
+        merged = decode({"a": target, "[a]": source})["a"]
+        assert merged == {
+            "0": "z",
+            "9007199254740991": ["x", "w"],
+            "9007199254740992": ["y", "k1"],
+            "9007199254740993": "k2",
+            "9007199254740994": "v",
+            "b": "n",
+        }
+        assert isinstance(merged, OverflowDict)
+        # The cursor moves up to the source's generated slot, which stays generated. The target's own generated slot
+        # met an explicit key of the source, so it is pinned.
+        assert merged.max_index == 9_007_199_254_740_994
+        assert merged.generated_indices == {9_007_199_254_740_994}
+        # A scalar put in front moves the canonical and generated slots up and leaves the explicit keys where they are.
+        assert decode({"a": "prefix", "[a]": merged}) == {
+            "a": {
+                "0": "prefix",
+                "1": "z",
+                "9007199254740992": ["y", "k1"],
+                "9007199254740993": "k2",
+                "9007199254740994": ["x", "w"],
+                "9007199254740995": "v",
+                "b": "n",
+            }
+        }
+        appended = decode({"a": merged, "[a]": "tail"})["a"]
+        assert isinstance(appended, OverflowDict)
+        assert appended["9007199254740995"] == "tail"
+        assert appended.max_index == 9_007_199_254_740_995
+
     def test_comma_list_negative_limit_converts_to_overflow_dict(self) -> None:
         result = decode("a=1,2", DecodeOptions(comma=True, list_limit=-1))
 

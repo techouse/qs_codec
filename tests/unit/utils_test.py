@@ -21,6 +21,7 @@ from qs_codec.models.overflow_dict import (
 from qs_codec.models.undefined import Undefined
 from qs_codec.utils.decode_utils import DecodeUtils
 from qs_codec.utils.encode_utils import EncodeUtils
+from qs_codec.utils.merge_support import SparseList
 from qs_codec.utils.utils import Utils
 
 
@@ -568,6 +569,37 @@ class TestUtils:
         target = [Undefined(), "keep"]
         result = Utils.merge(target, source, options)
         assert result == expected
+
+    @pytest.mark.parametrize(
+        "source, expected",
+        [
+            pytest.param([Undefined()], {"1": "keep"}, id="undefined-source-keeps-sparse-dict"),
+            pytest.param(["replace"], ["replace", "keep"], id="list-source-fills-sparse-slot"),
+            pytest.param("append", {"1": "keep", "2": "append"}, id="scalar-source-appends-to-sparse-dict"),
+        ],
+    )
+    def test_merge_treats_a_sparse_list_target_like_a_list_with_holes_when_lists_disabled(
+        self, source: t.Any, expected: t.Any
+    ) -> None:
+        # `SparseList` is the internal form of `[Undefined(), "keep"]` (above): it must give the same results and stay
+        # as it was. Only a direct merge reaches this, as decoding makes no sparse list while `parse_lists` is off.
+        target = SparseList.single(1, "keep")
+        result = Utils.merge(target, source, DecodeOptions(parse_lists=False))
+        assert result == expected
+        assert target.items() == [(1, "keep")] and len(target) == 2
+
+    def test_failed_merge_puts_back_the_entries_of_a_sparse_list_target(self) -> None:
+        # Index 0 holds a list that the merge replaces with a mapping; index 19 meets a scalar, so "y" is appended at
+        # 20 and the third element breaks the strict limit. Node qs 6.17.2 throws the same RangeError but leaves the
+        # array as far as it got (`[{0: 'x', k: 'v'}, <18 holes>, 's', 'y']`); the rollback is this port's guarantee.
+        original = ["x"]
+        target = SparseList.single(0, original)
+        target[19] = "s"
+        source = [{"k": "v"}, *[Undefined()] * 18, "y"]
+        with pytest.raises(ValueError, match="List limit exceeded"):
+            Utils.merge(target, source, DecodeOptions(list_limit=2, raise_on_limit_exceeded=True))
+        assert target.items() == [(0, ["x"]), (19, "s")] and len(target) == 20
+        assert target.items()[0][1] is original
 
     def test_merges_two_dicts_with_same_key(self) -> None:
         assert Utils.merge({"a": "b"}, {"a": "c"}) == {"a": ["b", "c"]}
