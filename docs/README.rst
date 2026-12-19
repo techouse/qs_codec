@@ -79,7 +79,9 @@ values before merging or compacting the result. During copying, nested mapping
 types such as ``OrderedDict`` and ``defaultdict`` become plain ``dict`` objects,
 and list subclasses become plain ``list`` objects. The library retains its own
 overflow and conflict markers and preserves shared references and cycles within
-the copy.
+the copy, with one exception: when ``comma=True`` spreads a list that the decoder
+returned for several values into an overflow mapping, the spread entries are
+equal copies, not the same object as each other or as the other uses of that list.
 
 dictionaries
 ^^^^^^^^^^^^
@@ -482,9 +484,12 @@ builds or grows. Lists already present in mapping input are not recursively
 checked. Scalars and explicitly allowed empty lists (``a[]=`` with
 ``allow_empty_lists=True``) remain accepted even when ``list_limit <= 0``.
 A numeric-keyed overflow mapping stands for a list past the limit, so whatever
-joins it is appended after its highest index: a later value (``a[]=x``), a later
+joins it is added to it as list elements: a later value (``a[]=x``), a later
 comma group (``a=x&a=y,z``), and an oversized comma group appended to another
-one all spread into successive numeric keys of the same mapping. An index
+one all spread into numeric keys of the same mapping. They usually go after its
+highest index, but, as in Node ``qs``, they can first fill positions left vacant
+below it (``a[5]=x&a[]=y&a[]=z`` with ``list_limit=3`` is
+``{'a': {'5': 'x', '0': 'y', '1': 'z'}}``). An index
 written past the limit (``a[21]=x``) stays the key it was given, whether a
 plain value comes before it (``a=y&a[21]=x`` is ``{'a': {'0': 'y', '21': 'x'}}``)
 or after it. Empty strings, ``0``, ``False`` and ``None`` are values like any
@@ -738,7 +743,7 @@ format when you'd like to drop ``None`` entries instead of keeping empty slots (
 
 With ``COMMA``, each item is encoded on its own and the separator between items is a literal ``,``
 (``{'a': ['b,c', 'd']}`` becomes ``a=b%2Cc,d``), so a comma inside an item is still written as ``%2C``. A ``list`` nested in
-a comma list is joined into one item first, with its own commas written as ``%2C``. An array of only ``''`` writes ``a=``
+a comma list is joined into one item first, with its own commas written as ``%2C``. A list holding a single ``''`` writes ``a=`` (``['', '']`` writes ``a=,``)
 (it is not treated as ``None``). Decode such a query string with ``DecodeOptions(comma=True)``.
 
 :py:attr:`BRACKETS <qs_codec.enums.list_format.ListFormat.BRACKETS>` notation is used for encoding ``dict``\s by default:

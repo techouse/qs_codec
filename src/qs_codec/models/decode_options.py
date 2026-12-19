@@ -56,8 +56,10 @@ class DecodeOptions:
     (e.g., ``decode("a=1,2,3,4", DecodeOptions(comma=True, list_limit=3))`` and
     ``decode({"a": "1,2,3,4"}, DecodeOptions(comma=True, list_limit=3))`` both give
     ``{"a": {"0": "1", "1": "2", "2": "3", "3": "4"}}``, matching Node ``qs`` 6.17.2);
-    ``raise_on_limit_exceeded=True`` raises ``ValueError`` in both modes. Later values, indices and
-    comma groups that join such a mapping are appended after its highest index.
+    ``raise_on_limit_exceeded=True`` raises ``ValueError`` in both modes. Later values and comma
+    groups that join such a mapping become further numeric keys, usually after its highest index
+    (as in Node ``qs``, they can first fill vacant positions below it); an index past the limit
+    keeps its own key.
 
     For bracket-array assignments such as ``foo[]=1,2,3``, each comma-split payload is wrapped as one
     outer list element (``a[]=b,c&a[]=d`` yields ``{"a": [["b", "c"], "d"]}``, whereas flat

@@ -19,7 +19,7 @@ Aligns `qs-codec` decode and encode behavior with Node `qs` `6.17.2`. This is a 
 * [FIX] a bare `[]` key with no `=` always combines, whatever `duplicates` is (`b[]=1&b[]` is `{'b': ['1', '']}`)
 * [FIX] `duplicates`: keys that differ only in the hex case of a `%2e`/`%2E` that `decode_dot_in_keys` decodes are the same key
 * [FIX] `encode`: skip `None` and `Undefined` entries inside sequence `filter`s below the top level as well as at the root (upstream `893c6ace`)
-* [FIX] `decode`: preserve shared and cyclic list/dict identity across mapping inputs and custom-decoder callbacks (detaching callbacks once via `_copy_input` before compaction/merging, resolving promoted sparse lists on source reads and snapshots), remove `Undefined` holes inside tuples, use identity checks so opaque objects comparing equal to `Undefined` are not dropped, and avoid quadratic dict copying under `strict_merge=False`
+* [FIX] `decode`: preserve shared and cyclic list/dict identity across mapping inputs and custom-decoder callbacks (except for the copies made when `comma=True` spreads a shared decoder list into an overflow mapping; detaching callbacks once via `_copy_input` before compaction/merging, resolving promoted sparse lists on source reads and snapshots), remove `Undefined` holes inside tuples, use identity checks so opaque objects comparing equal to `Undefined` are not dropped, and avoid quadratic dict copying under `strict_merge=False`
 * [CHORE] pin Node `qs` comparison fixture to `6.17.2` and add structural scaling guards (`pytest -m scaling`) and cross-port regression coverage
 
 ### Migration Guide (`1.x` → `2.0.0`)
@@ -27,7 +27,7 @@ Aligns `qs-codec` decode and encode behavior with Node `qs` `6.17.2`. This is a 
 - **Comma lists on the wire.** `ListFormat.COMMA` no longer writes `%2C` between items. A consumer that splits on the literal `%2C` must split on `,` instead (then percent-decode each item); `decode(..., DecodeOptions(comma=True))` already does that. There is no switch to keep the old output. If you need it, join the items yourself and encode the `str`.
 - **Custom encoders with comma lists.** A custom `encoder` is called once per item (and once for the key), not once with the joined text. It is given each item as it is, so a list nested in the comma list arrives as that list (with its dates already serialized), not as text; only the built-in encoder joins it.
 - **ISO-8859-1.** Output for characters above `U+FFFF` changes from two surrogate-half entities to one entity (`%26%2355357%3B%26%2356832%3B` becomes `%26%23128512%3B`); the decoder still reads both.
-- **Numeric entities.** `interpret_numeric_entities` now turns an entity above `U+10FFFF` or a lone surrogate half into `U+FFFD`; it used to leave the `&#…;` text in the value. Test for `'\ufffd'` if you relied on seeing the entity.
+- **Numeric entities.** `interpret_numeric_entities` (which applies only when the effective charset is ISO-8859-1) now turns an entity above `U+10FFFF` or a lone surrogate half into `U+FFFD`; it used to leave the `&#…;` text in the value. Test for `'\ufffd'` if you relied on seeing the entity.
 - **Keys with `=`.** `a=%5B1%5D=2`-style input now keeps the encoded brackets in the value. A pair whose key really has `]=` after a `[` opened before the first `=` is unchanged.
 - **Merging past `list_limit`.** Results that used to nest (`a=x&a=y,z` with a small `list_limit`, `a=1,2,3&a[]=4`) now stay one flat overflow mapping, and an index past the limit keeps its key (`a=y&a[21]=x` has `'21'`, not `'22'`). Code that read the nested form must read the flat one.
 - **Falsy values that collide.** `m[a]=1&m=` is now a list holding the object and `''` rather than just the object. Use `strict_merge=False` to keep the 1.x behaviour for mappings.
@@ -60,7 +60,7 @@ Aligns `qs-codec` decode and encode behavior with Node `qs` `6.17.2`. This is a 
 
 ### Upgrade Notes (`1.6.x` → `1.7.0`)
 
-- **Decoded container types and identity.** `decode()` now copies containers from mapping inputs and custom decoder values. The copy normalizes nested mapping types and list subclasses to plain `dict` and `list`, except for the library's overflow and conflict markers. Shared references and cycles are preserved within the copy.
+- **Decoded container types and identity.** `decode()` now copies containers from mapping inputs and custom decoder values. The copy normalizes nested mapping types and list subclasses to plain `dict` and `list`, except for the library's overflow and conflict markers. Shared references and cycles are preserved within the copy, except that when `comma=True` spreads a list the decoder returned for several values into an overflow mapping, the spread entries are equal copies rather than the same object.
 - **Stricter limit enforcement in legacy `strict_merge=False` mode:** When merging a non-string scalar source (other than merge no-ops) into an ordinary mapping under `strict_merge=False` and `list_limit <= 1`, `1.7.0` now enforces `list_limit` (raising `ValueError` when `raise_on_limit_exceeded=True`, or degrading to `OverflowDict` in soft mode) instead of bypassing the limit.
 
 ## 1.6.3
