@@ -195,8 +195,9 @@ def decode(
       The copy converts nested mappings and list subclasses to plain ``dict`` and ``list``, preserving the
       library's overflow and conflict markers and any shared references and cycles within the copy
       (except that when ``comma=True`` spreads a list or dictionary the decoder returned for several values
-      into an overflow mapping, each spread entry is a separate copy, so later merges into one of them do
-      not show in the others).
+      into an overflow mapping that already holds earlier values, each spread entry is a separate shallow
+      copy, so later merges into one entry do not show in the others; containers nested inside the
+      entries stay shared, and a comma group that itself creates the overflow mapping shares one copy).
     """
     obj: t.Dict[str, t.Any] = {}
 
