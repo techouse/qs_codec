@@ -475,25 +475,6 @@ def _merge_into_scalar_target(target: t.Any, source: t.Any, options: DecodeOptio
     return limited
 
 
-def _find_displaced_generated_slot(
-    target: OverflowDict,
-    gen_indices: t.Set[int],
-    key: t.Any,
-    non_str_lookup: t.Optional[t.Dict[t.Any, int]],
-) -> t.Tuple[t.Optional[int], t.Optional[str], t.Optional[t.Dict[t.Any, int]]]:
-    """Return ``(gen_idx, stored_key, cache)`` if ``key`` matches a live generated slot in ``target``."""
-    if isinstance(key, str):
-        gen_idx: t.Optional[int] = target.generated_index_for_key(key)
-        return (gen_idx, key, non_str_lookup) if gen_idx is not None else (None, None, non_str_lookup)
-
-    if non_str_lookup is None:
-        non_str_lookup = {str(idx): idx for idx in gen_indices}
-    matched_idx: t.Optional[int] = non_str_lookup.get(key)
-    if matched_idx is None:
-        return None, None, non_str_lookup
-    return matched_idx, str(matched_idx), non_str_lookup
-
-
 def _plan_spread_overflow(
     target: OverflowDict,
     offset: int,
@@ -505,16 +486,13 @@ def _plan_spread_overflow(
     reserved_keys: t.Set[t.Any] = {key for key, _ in explicit}
 
     displaced: t.List[t.Tuple[int, str, t.Any]] = []
-    non_str_lookup: t.Optional[t.Dict[t.Any, int]] = None
-    gen_indices: t.Optional[t.Set[int]] = target.generated_indices
-    if gen_indices:
+    if target.generated_indices:
         for key, _ in explicit:
             if key not in target:
                 continue
-            gen_idx, stored_key, non_str_lookup = _find_displaced_generated_slot(
-                target, gen_indices, key, non_str_lookup
-            )
-            if gen_idx is not None and stored_key is not None:
+            slot: t.Optional[t.Tuple[int, str]] = target.generated_slot_for_key(key)
+            if slot is not None:
+                gen_idx, stored_key = slot
                 displaced.append((gen_idx, stored_key, target[stored_key]))
         displaced.sort(key=lambda item: item[0])
 

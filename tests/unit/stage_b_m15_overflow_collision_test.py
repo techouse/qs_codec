@@ -358,3 +358,68 @@ class TestStageBM15OverflowCollisions:
         assert left.live_generated_indices() == before_gen
         assert left.max_index == before_max
         assert left.named == before_named
+
+    def test_str_subclass_with_overridden_predicate_or_equality_relocates_generated_slot(self) -> None:
+        base = MAX_SAFE_ARRAY_INDEX
+        gen_str = str(base + 1)
+
+        class _NoDigitStr(str):
+            def isdigit(self) -> bool:
+                return False
+
+        class _AliasStr(str):
+            def __hash__(self) -> int:
+                return hash(gen_str)
+
+            def __eq__(self, other: object) -> bool:
+                return other == gen_str
+
+        for custom_key in (_NoDigitStr(gen_str), _AliasStr("alias")):
+            left = _make_generated_overflow_pair()
+            right = OverflowDict({custom_key: "e", "0": "z"}, max_index=0)
+
+            def custom_decoder(
+                value: t.Optional[str],
+                charset: t.Optional[t.Any] = None,
+                kind: t.Optional[DecodeKind] = None,
+                _left: t.Dict[str, t.Any] = left,
+                _right: OverflowDict = right,
+            ) -> t.Any:
+                if kind == DecodeKind.VALUE:
+                    if value == "L":
+                        return _left
+                    if value == "R":
+                        return _right
+                return value
+
+            result = decode("a=L&a=R", DecodeOptions(decoder=custom_decoder, list_limit=1))["a"]
+            assert isinstance(result, OverflowDict)
+            assert result[str(base)] == "x"
+            assert result[gen_str] == "e"
+            assert result[str(base + 2)] == "y"
+            assert result[str(base + 3)] == "z"
+            assert len(result) == 4
+            assert result.live_generated_indices() == {base + 2, base + 3}
+            assert any(k is custom_key for k in result)
+
+            combined = Utils.combine(_make_generated_overflow_pair(), right, DecodeOptions(list_limit=1))
+            assert isinstance(combined, OverflowDict)
+            assert combined.live_generated_indices() == {base + 2, base + 3}
+            assert any(k is custom_key for k in combined)
+
+        # Cover OverflowDict incremental _generated_keys cache across empty, delete, merge, and clear.
+        empty = OverflowDict()
+        assert empty.generated_slot_for_key("0") is None
+        d1 = _make_generated_overflow_pair()
+        assert isinstance(d1, OverflowDict)
+        assert d1.generated_slot_for_key(UserString(gen_str)) == (base + 1, gen_str)
+        d1.mark_generated(base + 2)
+        d1[str(base + 2)] = "y2"
+        d2 = OverflowDict({str(base + 3): "y3"}, max_index=base + 3, generated_indices={base + 3})
+        d1[str(base + 3)] = "y3"
+        d1.merge_generated_from(d2)
+        assert d1.generated_slot_for_key(UserString(str(base + 3))) == (base + 3, str(base + 3))
+        del d1[UserString(gen_str)]
+        assert d1.generated_slot_for_key(UserString(gen_str)) is None
+        d1.clear()
+        assert d1.generated_slot_for_key(UserString(str(base + 2))) is None

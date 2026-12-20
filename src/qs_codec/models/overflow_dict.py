@@ -159,6 +159,7 @@ class OverflowDict(_IndexedDict):
 
     # Older pickles have no generated-index metadata.
     _generated_indices: t.Optional[t.Set[int]] = None
+    _generated_keys: t.Optional[t.Dict[str, int]] = None
 
     # An overflow mapping that holds a named key, or began as a plain mapping, is an object past the limit and no
     # longer stands in for a list, so a list merged into it merges key by key instead of being appended.
@@ -175,6 +176,7 @@ class OverflowDict(_IndexedDict):
         """Create a mapping with a numeric cursor and optional generated indices."""
         super().__init__(*args, max_index=max_index, **kwargs)
         self._generated_indices = set(generated_indices) if generated_indices else None
+        self._generated_keys = None
         self._named = named
 
     @property
@@ -194,6 +196,13 @@ class OverflowDict(_IndexedDict):
     def set_generated_indices(self, indices: t.Optional[t.Set[int]]) -> None:
         """Replace tracked generated indices (normalizing empty sets to ``None``)."""
         self._generated_indices = set(indices) if indices else None
+        self._generated_keys = None
+
+    def _ensure_generated_keys(self) -> t.Dict[str, int]:
+        """Lazily build and cache the exact-spelling lookup for non-built-in-``str`` equality checks."""
+        if self._generated_keys is None:
+            self._generated_keys = {str(idx): idx for idx in self._generated_indices or ()}
+        return self._generated_keys
 
     def merge_generated_from(self, source: "OverflowDict") -> None:
         """Union live generated indices from ``source`` that are present in this dict."""
@@ -207,17 +216,27 @@ class OverflowDict(_IndexedDict):
             self._generated_indices = present
         else:
             self._generated_indices.update(present)
+        if self._generated_keys is not None:
+            for idx in present:
+                self._generated_keys[str(idx)] = idx
 
     def mark_explicit(self, key: t.Any) -> None:
         """Stop treating ``key`` as a generated slot."""
         if not self._generated_indices:
             return
-        max_digits: int = len(str(max(self.max_index, 0)))
-        idx: t.Optional[int] = parse_bounded_decimal_index(key, max_digits)
-        if idx is not None:
+        idx: t.Optional[int]
+        if type(key) is str:  # pylint: disable=unidiomatic-typecheck
+            max_digits: int = len(str(max(self.max_index, 0)))
+            idx = parse_bounded_decimal_index(key, max_digits)
+        else:
+            idx = self._ensure_generated_keys().get(key)
+        if idx is not None and idx in self._generated_indices:
             self._generated_indices.discard(idx)
+            if self._generated_keys is not None:
+                self._generated_keys.pop(str(idx), None)
             if not self._generated_indices:
                 self._generated_indices = None
+                self._generated_keys = None
 
     def mark_generated(self, idx: int) -> None:
         """Record a generated overflow index above ``MAX_SAFE_ARRAY_INDEX``."""
@@ -225,6 +244,8 @@ class OverflowDict(_IndexedDict):
             if self._generated_indices is None:
                 self._generated_indices = set()
             self._generated_indices.add(idx)
+            if self._generated_keys is not None:
+                self._generated_keys[str(idx)] = idx
 
     def generated_index_for_key(self, key: t.Any) -> t.Optional[int]:
         """Return the generated index for ``key`` if present in provenance, else ``None``."""
@@ -235,6 +256,21 @@ class OverflowDict(_IndexedDict):
         if idx is not None and idx in self._generated_indices:
             return idx
         return None
+
+    def generated_slot_for_key(self, key: t.Any) -> t.Optional[t.Tuple[int, str]]:
+        """Return ``(idx, stored_str_key)`` if ``key`` matches a generated slot by dict equality."""
+        if not self._generated_indices:
+            return None
+        if type(key) is str:  # pylint: disable=unidiomatic-typecheck
+            max_digits: int = len(str(max(self.max_index, 0)))
+            idx: t.Optional[int] = parse_bounded_decimal_index(key, max_digits)
+            if idx is not None and idx in self._generated_indices:
+                return idx, key
+            return None
+        matched: t.Optional[int] = self._ensure_generated_keys().get(key)
+        if matched is None:
+            return None
+        return matched, str(matched)
 
     def live_generated_indices(self) -> t.Optional[t.Set[int]]:
         """Return a fresh set of tracked generated indices currently present in this dict, or ``None``."""
@@ -269,6 +305,7 @@ class OverflowDict(_IndexedDict):
         """Clear all items and reset overflow provenance."""
         super().clear()
         self._generated_indices = None
+        self._generated_keys = None
 
     def copy(self) -> "OverflowDict":
         """Return an ``OverflowDict`` copy preserving overflow metadata."""

@@ -12,12 +12,14 @@ Work done inside C code (building, copying or deleting from a large list in one 
 
 import sys
 import typing as t
+from collections import UserString
 from pathlib import Path
 
 import pytest
 
 import qs_codec
 from qs_codec import DecodeKind, DecodeOptions, decode
+from qs_codec.constants.decode_constants import MAX_SAFE_ARRAY_INDEX
 from qs_codec.models.overflow_dict import OverflowDict
 
 pytestmark = pytest.mark.scaling
@@ -139,3 +141,33 @@ def test_overflow_spread_duplicate_folding_scales_linearly() -> None:
     small = run(100)
     large = run(400)
     assert large / small < _MAX_RATIO, f"overflow spread hashing grew non-linearly: {small} -> {large}"
+
+
+def test_repeated_non_str_explicit_key_above_safe_cap_scales_linearly() -> None:
+    """Repeated non-str explicit keys on an overflow target above 2^53-1 must not rebuild lookup O(n) times."""
+    base = MAX_SAFE_ARRAY_INDEX
+
+    def build_and_count(n: int) -> int:
+        seed = decode(f"a[{base}]=x&a=y", DecodeOptions(list_limit=1))["a"]
+
+        def dec(
+            value: t.Optional[str],
+            charset: t.Optional[t.Any] = None,
+            kind: t.Optional[DecodeKind] = None,
+        ) -> t.Any:
+            if kind != DecodeKind.VALUE:
+                return value
+            return seed if value == "L" else OverflowDict({UserString("tag"): 1, "0": "x"}, max_index=0)
+
+        query = "&".join(["a=L"] + ["a=x"] * (n - 1))
+        opts = DecodeOptions(list_limit=1, parameter_limit=n + 1, decoder=dec)
+        lines = _count_lines(query, opts)
+        res = decode(query, opts)["a"]
+        assert len(res) == n + 2
+        return lines
+
+    small = build_and_count(100)
+    large = build_and_count(400)
+    assert (
+        large / small < _MAX_RATIO
+    ), f"repeated non-str explicit key above safe cap grew non-linearly: {small} -> {large}"
