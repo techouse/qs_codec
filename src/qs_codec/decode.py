@@ -195,9 +195,11 @@ def decode(
       The copy converts nested mappings and list subclasses to plain ``dict`` and ``list``, preserving the
       library's overflow and conflict markers and any shared references and cycles within the copy
       (except that when ``comma=True`` spreads a list or dictionary the decoder returned for several values
-      into an overflow mapping that already holds earlier values, each spread entry is a separate shallow
+      into an overflow mapping that already holds earlier values without folding plain and ``[]`` spellings
+      together — for example ``a=x&a=S,S`` with ``list_limit=1`` — each spread entry is a separate shallow
       copy, so later merges into one entry do not show in the others; containers nested inside the
-      entries stay shared, and a comma group that itself creates the overflow mapping shares one copy).
+      entries stay shared, while a comma group that itself creates the overflow mapping or is replayed while
+      folding plain and ``[]`` spellings shares one copy).
     """
     obj: t.Dict[str, t.Any] = {}
 
@@ -451,6 +453,125 @@ def _parse_array_value(
     return value
 
 
+class _KeyTreeNode:
+    """Prefix-tree node counting how many flat keys pass through or end at a segment path."""
+
+    __slots__ = ("ends", "next", "passes")
+
+    def __init__(self) -> None:
+        self.ends: int = 0
+        self.passes: int = 0
+        self.next: t.Dict[str, _KeyTreeNode] = {}
+
+
+def _is_bracketed_ascii_digits(segment: str) -> bool:
+    r"""Return True iff ``segment`` matches JS ``/^\[\d+\]$/`` (ASCII digits ``0``-``9`` only)."""
+    return (
+        len(segment) >= 3 and segment[0] == "[" and segment[-1] == "]" and all("0" <= ch <= "9" for ch in segment[1:-1])
+    )
+
+
+def _fold_bracket_spellings(
+    obj: t.Dict[str, t.Any],
+    log: t.List[t.Tuple[str, t.Any]],
+    options: DecodeOptions,
+) -> None:
+    """Rebuild paired plain and ``[]`` spellings in arrival order under whichever spelling came first.
+
+    Follows upstream Node ``qs`` commit ``0ca5fa89`` (without JS-only ``__proto__`` substring exclusion,
+    since Python treats all string keys uniformly as data).
+    """
+    keys: t.List[str] = list(obj.keys())
+    bases: t.List[str] = [
+        key[:-2]
+        for key in keys
+        if key.endswith("[]") and len(key) > 2 and not key[:-2].endswith("[]") and key[:-2] in obj
+    ]
+    if not bases:
+        return
+
+    allow_dots: bool = t.cast(bool, options.allow_dots)
+    segments_of: t.Dict[str, t.List[str]] = {}
+    root: _KeyTreeNode = _KeyTreeNode()
+    try:
+        for k in keys:
+            segments: t.List[str] = DecodeUtils.split_key_into_segments(
+                original_key=k,
+                allow_dots=allow_dots,
+                max_depth=options.depth,
+                strict_depth=options.strict_depth,
+            )
+            segments_of[k] = segments
+            node: _KeyTreeNode = root
+            for seg in segments:
+                child: t.Optional[_KeyTreeNode] = node.next.get(seg)
+                if child is None:
+                    child = _KeyTreeNode()
+                    node.next[seg] = child
+                node = child
+                node.passes += 1
+            node.ends += 1
+    except IndexError:
+        # ``strict_depth`` raises here; leave keys intact so ``_parse_keys`` raises in original order.
+        return
+
+    vals_by_group: t.Dict[str, t.List[t.Any]] = {}
+    for base in bases:
+        base_segments: t.List[str] = segments_of[base]
+        bracket_key: str = f"{base}[]"
+        bracket_segments: t.List[str] = segments_of[bracket_key]
+        foldable: bool = (
+            len(bracket_segments) == len(base_segments) + 1
+            and bracket_segments[-1] == "[]"
+            and not _is_bracketed_ascii_digits(base_segments[-1])
+        )
+        node = root
+        if foldable:
+            for s_idx, seg in enumerate(base_segments):
+                if seg == "[]" or (s_idx > 0 and node.ends != 0):
+                    foldable = False
+                    break
+                node = node.next[seg]
+        bracket_val: t.Any = obj[bracket_key]
+        if (
+            foldable
+            and node.passes == 2
+            and not (
+                options.allow_empty_lists
+                and (bracket_val == "" or (options.strict_null_handling and bracket_val is None))
+            )
+        ):
+            vals_by_group[base] = []
+
+    if not vals_by_group:
+        return
+
+    first_by_group: t.Dict[str, str] = {}
+    for entry_key, entry_val in log:
+        group: str = entry_key[:-2] if entry_key.endswith("[]") else entry_key
+        group_vals: t.Optional[t.List[t.Any]] = vals_by_group.get(group)
+        if group_vals is not None:
+            if group not in first_by_group:
+                first_by_group[group] = entry_key
+            group_vals.append(entry_val)
+
+    for group, survivor in first_by_group.items():
+        vals: t.List[t.Any] = vals_by_group[group]
+        folded: t.Any = vals[0]
+        for v_idx in range(1, len(vals)):
+            # ``vals[0]`` can be a caller-owned container from a custom decoder, so only append in place after v_idx == 1.
+            folded = Utils.combine(
+                folded,
+                vals[v_idx],
+                options,
+                _copy_appended_values=False,
+                _own=v_idx > 1,
+            )
+        other_key: str = f"{group}[]" if survivor == group else group
+        del obj[other_key]
+        obj[survivor] = folded
+
+
 def _parse_query_string_values(value: str, options: DecodeOptions) -> t.Dict[str, t.Any]:
     """Tokenize a raw query string into a flat ``Dict[str, Any]``.
 
@@ -543,6 +664,11 @@ def _parse_query_string_values(value: str, options: DecodeOptions) -> t.Dict[str
     default_decoder = DecodeUtils.decode
     decoder_fn: t.Callable[..., t.Optional[str]] = options.decoder or default_decoder
     duplicates: Duplicates = options.duplicates
+    log: t.Optional[t.List[t.Tuple[str, t.Any]]] = (
+        [] if duplicates == Duplicates.COMBINE and options.parse_lists else None
+    )
+    has_bracket_key: bool = False
+    has_pair: bool = False
 
     # Iterate over parts and decode each key/value pair.
     for i, part in enumerate(parts):
@@ -629,6 +755,11 @@ def _parse_query_string_values(value: str, options: DecodeOptions) -> t.Dict[str
         # (typically produced by comma splitting), preserving list-of-lists semantics.
         if bracket_array_assignment and isinstance(val, (list, tuple)):
             val = [val]
+
+        # Logged before soft comma-overflow promotion below, since later duplicates grow that object in place.
+        if log is not None:
+            log.append((key, val))
+
         if options.comma and isinstance(val, (list, tuple)) and len(val) > options.list_limit:
             if options.raise_on_limit_exceeded:
                 raise ValueError(_list_limit_exceeded_message(options.list_limit))  # pragma: no cover - pre-split guard
@@ -638,6 +769,12 @@ def _parse_query_string_values(value: str, options: DecodeOptions) -> t.Dict[str
             )
 
         existing: bool = key in obj
+        if log is not None and not existing and not has_pair:
+            if key.endswith("[]"):
+                has_bracket_key = True
+                has_pair = key[:-2] in obj
+            elif has_bracket_key:
+                has_pair = f"{key}[]" in obj
         part_duplicates: Duplicates = Duplicates.COMBINE if bracket_array_assignment else duplicates
 
         # Combine/overwrite according to the configured duplicates policy.
@@ -653,6 +790,9 @@ def _parse_query_string_values(value: str, options: DecodeOptions) -> t.Dict[str
             combined[key] = obj[key]
         elif not existing or part_duplicates == Duplicates.LAST:
             obj[key] = val
+
+    if has_pair and log is not None:
+        _fold_bracket_spellings(obj, log, options)
 
     # Classmethod lookups bind a new method object to the same underlying function.
     decoder_function = getattr(decoder_fn, "__func__", decoder_fn)

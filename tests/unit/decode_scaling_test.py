@@ -80,6 +80,16 @@ _WORKLOADS: t.Dict[str, t.Tuple[t.Callable[[int], t.Any], t.Dict[str, t.Any]]] =
         {"strict_merge": False},
     ),
     "strided sparse indices": (lambda n: _query(f"a[{i * 1024}]=v" for i in range(n)), {"list_limit": _HIGH}),
+    "many folded plain and bracket pairs": (
+        lambda n: _query(
+            [*(f"k{i}=0" for i in range(n)), *(f"k{i}[]=1" for i in range(n)), *(f"k{i}=2" for i in range(n))]
+        ),
+        {"list_limit": _HIGH},
+    ),
+    "one hot folded plain and bracket pair": (
+        lambda n: _query(f"a={i}" if i % 2 == 0 else f"a[]={i}" for i in range(n)),
+        {"list_limit": _HIGH},
+    ),
 }
 
 

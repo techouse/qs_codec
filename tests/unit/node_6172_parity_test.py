@@ -697,5 +697,274 @@ class TestPlainAndBracketSpellingsOfOneKey:
         def decoder(value: t.Optional[str], charset: t.Optional[Charset] = None, *, kind: DecodeKind) -> t.Any:
             return shared if kind == DecodeKind.VALUE and value == "S" else value
 
-        assert decode("a=S&a[]=x&a=S", DecodeOptions(decoder=decoder)) == {"a": ["s", "s", "x"]}
+        # Updated from Node qs 6.17.2 (["s", "s", "x"]) to upstream 0ca5fa89 (["s", "x", "s"]).
+        assert decode("a=S&a[]=x&a=S", DecodeOptions(decoder=decoder)) == {"a": ["s", "x", "s"]}
         assert shared == ["s"]
+
+
+class TestPlainAndBracketInputOrder0ca5fa89:
+    """Upstream Node ``qs`` commit ``0ca5fa89``: keep input order when plain and ``[]`` values share a key.
+
+    Expected values are verified against Node ``qs`` at ``0ca5fa89e37c973dfbabb3697bd01b8f9cd25b30`` (which
+    intentionally differs from pinned ``6.17.2`` for interleaved plain and ``[]`` spellings).
+    Cases requiring unreleased post-6.17.2 options (``strictEmptyHandling``/``emptyValue``) or JS non-string
+    key coercion (``numericDecoder`` returning ``int``) are excluded.
+    """
+
+    @pytest.mark.parametrize(
+        "query, options, expected",
+        [
+            pytest.param("a[]=x&a=y&a[]=z", DecodeOptions(), {"a": ["x", "y", "z"]}, id="plain-between-brackets"),
+            pytest.param("a=x&a[]=y&a=z", DecodeOptions(), {"a": ["x", "y", "z"]}, id="bracket-between-plains"),
+            pytest.param(
+                "a[]=x&a=y&a[]=z&a[]=w",
+                DecodeOptions(),
+                {"a": ["x", "y", "z", "w"]},
+                id="several-brackets-after-plain",
+            ),
+            pytest.param(
+                "a[]=x&a=y&a[]=z",
+                DecodeOptions(list_limit=1),
+                {"a": {"0": "x", "1": "y", "2": "z"}},
+                id="past-limit-brackets-first",
+            ),
+            pytest.param(
+                "a=x&a[]=y&a=z&a=w",
+                DecodeOptions(list_limit=1),
+                {"a": {"0": "x", "1": "y", "2": "z", "3": "w"}},
+                id="past-limit-plain-first",
+            ),
+            pytest.param("a[b]=x&a[b][]=y&a[b]=z", DecodeOptions(), {"a": {"b": ["x", "y", "z"]}}, id="nested-key"),
+            pytest.param(
+                "a[x]&a[x][]&a[x]=",
+                DecodeOptions(strict_null_handling=True),
+                {"a": {"x": [None, None, ""]}},
+                id="bare-and-empty-strict-null",
+            ),
+            pytest.param(
+                "a=v0&a[]=v1,v2&a=v3",
+                DecodeOptions(comma=True),
+                {"a": ["v0", ["v1", "v2"], "v3"]},
+                id="comma-group-under-brackets",
+            ),
+            pytest.param(
+                "a=1,2&a[]=x&a=3",
+                DecodeOptions(comma=True),
+                {"a": ["1", "2", "x", "3"]},
+                id="comma-first-then-bracket-then-plain",
+            ),
+            pytest.param(
+                "a[]=1,2&a=x&a[]=3,4",
+                DecodeOptions(comma=True),
+                {"a": [["1", "2"], "x", ["3", "4"]]},
+                id="bracket-comma-plain-bracket-comma",
+            ),
+            pytest.param(
+                "a=1,2,3&a[]=x&a=y",
+                DecodeOptions(comma=True, list_limit=2),
+                {"a": {"0": "1", "1": "2", "2": "3", "3": "x", "4": "y"}},
+                id="comma-overflow-then-mixed",
+            ),
+            pytest.param("b=x&b[]=y&b=z&=w", DecodeOptions(), {"b": ["x", "y", "z"]}, id="empty-key-elsewhere"),
+            pytest.param(
+                "a.b=x&a.b[]=y&a.b=z",
+                DecodeOptions(allow_dots=True),
+                {"a": {"b": ["x", "y", "z"]}},
+                id="allow-dots-interleaved",
+            ),
+            pytest.param(
+                "a[b%252ec]=x&a[b%252Ec][]=y&a[b%252ec]=z",
+                DecodeOptions(decode_dot_in_keys=True),
+                {"a": {"b.c": ["x", "y", "z"]}},
+                id="decode-dot-in-keys-escaped-case",
+            ),
+            pytest.param(
+                "a[]&a=x&a[]=y",
+                DecodeOptions(allow_empty_lists=True),
+                {"a": ["", "x", "y"]},
+                id="allow-empty-lists-multi",
+            ),
+            pytest.param(
+                "a[]&a=x&a[]",
+                DecodeOptions(allow_empty_lists=True, strict_null_handling=True),
+                {"a": [None, "x", None]},
+                id="allow-empty-lists-strict-null-multi",
+            ),
+            pytest.param(
+                "a=x&a[]=y&a=z",
+                DecodeOptions(list_limit=0),
+                {"a": {"0": "x", "1": "y", "2": "z"}},
+                id="list-limit-zero",
+            ),
+            pytest.param(
+                "5[]=x&b=1&5=y",
+                DecodeOptions(),
+                {"5": ["x", "y"], "b": "1"},
+                id="two-token-numeric-key-brackets-first",
+            ),
+            pytest.param(
+                "a[\u0661]=x&a[\u0661][]=y&a[\u0661]=z",
+                DecodeOptions(),
+                {"a": {"\u0661": ["x", "y", "z"]}},
+                id="arabic-indic-digit-folds-ascii-only-guard",
+            ),
+            # Python treats prototype-named keys and substrings uniformly as ordinary string keys.
+            pytest.param(
+                "__proto__[]=x&__proto__=y&__proto__[]=z",
+                DecodeOptions(),
+                {"__proto__": ["x", "y", "z"]},
+                id="proto-key-uniform-ordinary-folding",
+            ),
+            pytest.param(
+                "x__proto__y=1&x__proto__y[]=2&x__proto__y=3",
+                DecodeOptions(),
+                {"x__proto__y": ["1", "2", "3"]},
+                id="embedded-proto-substring-uniform-ordinary-folding",
+            ),
+            # Non-folding controls (must stay identical to 6.17.2 and 0ca5fa89).
+            pytest.param(
+                "a[]=x&a=y&a[]=z",
+                DecodeOptions(duplicates=Duplicates.FIRST),
+                {"a": ["x", "z", "y"]},
+                id="control-duplicates-first",
+            ),
+            pytest.param(
+                "a=x&a[]=y&a=z",
+                DecodeOptions(duplicates=Duplicates.LAST),
+                {"a": ["z", "y"]},
+                id="control-duplicates-last",
+            ),
+            pytest.param(
+                "a=x&a[]=y&a=z",
+                DecodeOptions(parse_lists=False),
+                {"a": {"0": ["x", "y"], "1": "z"}},
+                id="control-parse-lists-false",
+            ),
+            pytest.param(
+                "a[]&a=x",
+                DecodeOptions(allow_empty_lists=True, strict_null_handling=True),
+                {"a": ["x"]},
+                id="control-allow-empty-lists-single-strict-null",
+            ),
+            pytest.param(
+                "a[0]=x&a[0][]=y&a[0]=z",
+                DecodeOptions(),
+                {"a": [["x", "z", "y"]]},
+                id="control-ascii-index-not-folded",
+            ),
+            pytest.param(
+                "a[01]=x&a[01][]=y&a[01]=z",
+                DecodeOptions(),
+                {"a": {"01": ["x", "z", "y"]}},
+                id="control-leading-zero-digits-not-folded",
+            ),
+            pytest.param(
+                "a=w&a[b]=x&a[b][]=y&a[b]=z",
+                DecodeOptions(),
+                {"a": {"0": "w", "1": {"b": ["x", "z"]}, "b": ["y"]}},
+                id="control-ancestor-ends-not-folded",
+            ),
+            pytest.param(
+                "a[b]=x&a[b][]=y&a[b]=z",
+                DecodeOptions(depth=1),
+                {"a": {"b": {"0": "x", "1": "z", "[]": "y"}}},
+                id="control-depth-truncation-not-folded",
+            ),
+            pytest.param(
+                "a[]=x&a=y&a[]=z&a[b]=w",
+                DecodeOptions(),
+                {"a": {"0": "x", "1": "z", "2": "y", "b": "w"}},
+                id="control-named-sibling-not-folded",
+            ),
+            pytest.param(
+                "a[][b]=x&a[][b][]=y&a[][b]=z",
+                DecodeOptions(),
+                {"a": [{"b": ["x", "z", "y"]}]},
+                id="control-inner-brackets-not-folded",
+            ),
+        ],
+    )
+    def test_interleaved_plain_and_bracket_cases(self, query: str, options: DecodeOptions, expected: t.Any) -> None:
+        assert decode(query, options) == expected
+
+    def test_survivor_preserves_insertion_order_with_surrounding_keys(self) -> None:
+        r1 = decode("a[]=x&b=1&a=y&a[]=z&c=2")
+        assert list(r1.keys()) == ["a", "b", "c"]
+        assert r1 == {"a": ["x", "y", "z"], "b": "1", "c": "2"}
+
+        r2 = decode("b=1&a=x&c=2&a[]=y&a=z")
+        assert list(r2.keys()) == ["b", "a", "c"]
+        assert r2 == {"b": "1", "a": ["x", "y", "z"], "c": "2"}
+
+    def test_simultaneous_folded_groups_preserve_order(self) -> None:
+        res = decode("p[]=1&q=a&p=2&r=ok&q[]=b&p[]=3&q=c")
+        assert list(res.keys()) == ["p", "q", "r"]
+        assert res == {"p": ["1", "2", "3"], "q": ["a", "b", "c"], "r": "ok"}
+
+    def test_renaming_decoder_to_bracket_spelling(self) -> None:
+        from qs_codec.utils.decode_utils import DecodeUtils
+
+        def renaming(value: t.Optional[str], charset: t.Optional[Charset] = None, *, kind: DecodeKind) -> t.Any:
+            decoded = DecodeUtils.decode(value, charset=charset)
+            return "a[]" if kind == DecodeKind.KEY and decoded == "x" else decoded
+
+        assert decode("a[]=1&a=2&x=3", DecodeOptions(decoder=renaming)) == {"a": ["1", "2", "3"]}
+
+    def test_strict_depth_and_limit_error_precedence(self) -> None:
+        with pytest.raises(ValueError, match="List limit exceeded"):
+            decode("a=x&a[]=y&a=z", DecodeOptions(list_limit=2, raise_on_limit_exceeded=True))
+
+        with pytest.raises(ValueError, match="List limit exceeded"):
+            decode(
+                "a[]=x&a=y&b[c][d]=1",
+                DecodeOptions(depth=1, strict_depth=True, list_limit=1, raise_on_limit_exceeded=True),
+            )
+
+        with pytest.raises(IndexError):
+            decode(
+                "b[c][d]=1&a[]=x&a=y",
+                DecodeOptions(depth=1, strict_depth=True, list_limit=1, raise_on_limit_exceeded=True),
+            )
+
+    def test_comma_spread_alias_identity_unfolded_vs_folded(self) -> None:
+        # M17/M23: unfolded `a=0&a=S,S` shallow-copies each spread entry via CommaOverflowDict,
+        # whereas folded `a=S,S&a[]=x` and `a=0&a[]=x&a=S,S` replay the pre-overflow list [S, S]
+        # so `_copy_input` preserves shared alias identity across the copied entries (detaching caller).
+        nested = [1]
+        shared = {"k": nested}
+
+        def decoder(value: t.Optional[str], charset: t.Optional[Charset] = None, *, kind: DecodeKind) -> t.Any:
+            return shared if kind == DecodeKind.VALUE and value == "S" else value
+
+        opts = DecodeOptions(comma=True, list_limit=1, decoder=decoder)
+
+        unfolded = decode("a=0&a=S,S", opts)
+        assert unfolded == {"a": {"0": "0", "1": {"k": [1]}, "2": {"k": [1]}}}
+        assert unfolded["a"]["1"] is not shared
+        assert unfolded["a"]["1"] is not unfolded["a"]["2"]
+        assert unfolded["a"]["1"]["k"] is unfolded["a"]["2"]["k"]
+        assert unfolded["a"]["1"]["k"] is not nested
+
+        folded_first = decode("a=S,S&a[]=x", opts)
+        assert folded_first == {"a": {"0": {"k": [1]}, "1": {"k": [1]}, "2": "x"}}
+        assert folded_first["a"]["0"] is not shared
+        assert folded_first["a"]["0"] is folded_first["a"]["1"]
+        assert folded_first["a"]["0"]["k"] is not nested
+
+        folded_later = decode("a=0&a[]=x&a=S,S", opts)
+        assert folded_later == {"a": {"0": "0", "1": "x", "2": {"k": [1]}, "3": {"k": [1]}}}
+        assert folded_later["a"]["2"] is not shared
+        assert folded_later["a"]["2"] is folded_later["a"]["3"]
+        assert folded_later["a"]["2"]["k"] is not nested
+        assert shared == {"k": [1]}
+        assert nested == [1]
+
+    def test_borrowed_overflow_dict_as_first_folded_value_is_not_mutated(self) -> None:
+        borrowed = decode("a=1,2", DecodeOptions(comma=True, list_limit=1))["a"]
+
+        def decoder(value: t.Optional[str], charset: t.Optional[Charset] = None, *, kind: DecodeKind) -> t.Any:
+            return borrowed if kind == DecodeKind.VALUE and value == "B" else value
+
+        res = decode("a=B&a[]=x&a=y", DecodeOptions(list_limit=1, decoder=decoder))
+        assert res == {"a": {"0": "1", "1": "2", "2": "x", "3": "y"}}
+        assert borrowed == {"0": "1", "1": "2"}
