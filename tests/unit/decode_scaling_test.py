@@ -17,7 +17,8 @@ from pathlib import Path
 import pytest
 
 import qs_codec
-from qs_codec import DecodeOptions, decode
+from qs_codec import DecodeKind, DecodeOptions, decode
+from qs_codec.models.overflow_dict import OverflowDict
 
 pytestmark = pytest.mark.scaling
 
@@ -102,3 +103,39 @@ def test_decode_work_grows_linearly_with_the_input(name: str) -> None:
     large = _count_lines(build(_LARGE), options)
 
     assert large / small < _MAX_RATIO, f"{name}: {small} lines for {_SMALL} entries, {large} for {_LARGE}"
+
+
+def test_overflow_spread_duplicate_folding_scales_linearly() -> None:
+    """Repeated overflow-dict duplicates must probe target directly instead of rescanning all target keys."""
+    hash_calls = 0
+
+    class _CountingKey:
+        def __hash__(self) -> int:
+            nonlocal hash_calls
+            hash_calls += 1
+            return id(self)
+
+        def __eq__(self, other: object) -> bool:
+            return self is other
+
+    def run(n: int) -> int:
+        nonlocal hash_calls
+        hash_calls = 0
+
+        def dec(
+            value: t.Optional[str],
+            charset: t.Optional[t.Any] = None,
+            kind: t.Optional[DecodeKind] = None,
+        ) -> t.Any:
+            if kind == DecodeKind.VALUE:
+                return OverflowDict({_CountingKey(): 1, "0": "x"}, max_index=0)
+            return value
+
+        query = "&".join("a=x" for _ in range(n))
+        res = decode(query, DecodeOptions(list_limit=1, parameter_limit=n + 1, decoder=dec))["a"]
+        assert len(res) == 2 * n
+        return hash_calls
+
+    small = run(100)
+    large = run(400)
+    assert large / small < _MAX_RATIO, f"overflow spread hashing grew non-linearly: {small} -> {large}"

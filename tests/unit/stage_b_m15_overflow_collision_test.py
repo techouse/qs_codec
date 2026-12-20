@@ -1,12 +1,14 @@
 """Stage B3 regression tests for public M15 generated-key collision handling (DEC-14 Option A)."""
 
 import typing as t
+from collections import UserString
 
 import pytest
 
 from qs_codec import DecodeKind, DecodeOptions, decode
 from qs_codec.constants.decode_constants import MAX_SAFE_ARRAY_INDEX
 from qs_codec.models.overflow_dict import OverflowDict
+from qs_codec.utils.merge_support import _spread_overflow
 from qs_codec.utils.utils import Utils
 
 
@@ -276,3 +278,83 @@ class TestStageBM15OverflowCollisions:
         with pytest.raises(ValueError, match="List limit exceeded"):
             Utils.combine(left, plain_right, DecodeOptions(list_limit=1, raise_on_limit_exceeded=True), _own=True)
         assert dict(left) == before
+
+    def test_userstring_equal_key_relocates_generated_slot_and_preserves_incoming_key(self) -> None:
+        base = MAX_SAFE_ARRAY_INDEX
+        gen_str = str(base + 1)
+        left = _make_generated_overflow_pair()
+        incoming_key = UserString(gen_str)
+        right = OverflowDict({incoming_key: "e", "0": "z"}, max_index=0)
+
+        def custom_decoder(
+            value: t.Optional[str],
+            charset: t.Optional[t.Any] = None,
+            kind: t.Optional[DecodeKind] = None,
+        ) -> t.Any:
+            if kind == DecodeKind.VALUE:
+                if value == "L":
+                    return left
+                if value == "R":
+                    return right
+            return value
+
+        result = decode("a=L&a=R", DecodeOptions(decoder=custom_decoder, list_limit=1))["a"]
+        assert isinstance(result, OverflowDict)
+        assert result[str(base)] == "x"
+        assert result[gen_str] == "e"
+        assert result[str(base + 2)] == "y"
+        assert result[str(base + 3)] == "z"
+        assert len(result) == 4
+        # Provenance: incoming UserString is explicit and preserved as the stored key object.
+        assert result.generated_index_for_key(gen_str) is None
+        assert result.generated_index_for_key(str(base + 2)) == base + 2
+        assert result.generated_index_for_key(str(base + 3)) == base + 3
+        stored_keys = [k for k in result.keys() if k == gen_str]
+        assert len(stored_keys) == 1
+        assert isinstance(stored_keys[0], UserString)
+
+        # Direct Utils.combine check + subsequent spread treats b+1 as explicit.
+        combined = Utils.combine(left, right, DecodeOptions(list_limit=1))
+        assert isinstance(combined, OverflowDict)
+        assert combined.live_generated_indices() == {base + 2, base + 3}
+        follow = Utils.combine(combined, OverflowDict({gen_str: "e2"}, max_index=-1), DecodeOptions(list_limit=1))
+        assert isinstance(follow, OverflowDict)
+        assert follow[gen_str] == "e2"
+        assert follow[str(base + 2)] == "y"
+        assert len(follow) == 4
+
+        # Non-str explicit key that does not collide with any generated slot takes the miss path cleanly.
+        miss_key = UserString("not_generated")
+        left_miss = _make_generated_overflow_pair()
+        assert isinstance(left_miss, OverflowDict)
+        left_miss[miss_key] = "old"
+        right_miss = OverflowDict({UserString("not_generated"): "new", "0": "z"}, max_index=0)
+        res_miss = Utils.combine(left_miss, right_miss, DecodeOptions(list_limit=1))
+        assert isinstance(res_miss, OverflowDict)
+        assert res_miss["not_generated"] == "new"
+        assert res_miss[gen_str] == "y"
+        assert res_miss[str(base + 2)] == "z"
+
+    def test_spread_overflow_copy_failure_leaves_target_unmutated(self) -> None:
+        base = MAX_SAFE_ARRAY_INDEX
+        gen_key = str(base + 1)
+
+        class _FailingCopyDict(dict):  # type: ignore[type-arg]
+            def __copy__(self) -> "_FailingCopyDict":
+                raise ValueError("copy failed")
+
+        left = _make_generated_overflow_pair()
+        assert isinstance(left, OverflowDict)
+        before_items = dict(left)
+        before_gen = left.live_generated_indices()
+        before_max = left.max_index
+        before_named = left.named
+
+        bad_right = OverflowDict({gen_key: "e", "0": _FailingCopyDict(k="v")}, max_index=0)
+        with pytest.raises(ValueError, match="copy failed"):
+            _spread_overflow(left, base + 2, bad_right)
+
+        assert dict(left) == before_items
+        assert left.live_generated_indices() == before_gen
+        assert left.max_index == before_max
+        assert left.named == before_named
