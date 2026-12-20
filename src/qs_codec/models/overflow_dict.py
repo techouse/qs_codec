@@ -248,14 +248,9 @@ class OverflowDict(_IndexedDict):
                 self._generated_keys[str(idx)] = idx
 
     def generated_index_for_key(self, key: t.Any) -> t.Optional[int]:
-        """Return the generated index for ``key`` if present in provenance, else ``None``."""
-        if not self._generated_indices:
-            return None
-        max_digits: int = len(str(max(self.max_index, 0)))
-        idx: t.Optional[int] = parse_bounded_decimal_index(key, max_digits)
-        if idx is not None and idx in self._generated_indices:
-            return idx
-        return None
+        """Return the generated index for ``key`` if present in provenance by dict equality, else ``None``."""
+        slot: t.Optional[t.Tuple[int, str]] = self.generated_slot_for_key(key)
+        return slot[0] if slot is not None else None
 
     def generated_slot_for_key(self, key: t.Any) -> t.Optional[t.Tuple[int, str]]:
         """Return ``(idx, stored_str_key)`` if ``key`` matches a generated slot by dict equality."""

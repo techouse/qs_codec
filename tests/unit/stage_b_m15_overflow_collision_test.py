@@ -423,3 +423,71 @@ class TestStageBM15OverflowCollisions:
         assert d1.generated_slot_for_key(UserString(gen_str)) is None
         d1.clear()
         assert d1.generated_slot_for_key(UserString(str(base + 2))) is None
+
+    def test_reusing_spread_result_with_aliasing_str_subclass_preserves_explicit_key(self) -> None:
+        base = MAX_SAFE_ARRAY_INDEX
+        k1 = str(base + 1)
+        k2 = str(base + 2)
+        opt = DecodeOptions(list_limit=1)
+
+        class _AliasB2AsB1(str):
+            def __hash__(self) -> int:
+                return hash(k1)
+
+            def __eq__(self, other: object) -> bool:
+                return k1 == other if type(other) is str else self is other
+
+        key = _AliasB2AsB1(k2)
+        first = Utils.combine(_make_generated_overflow_pair(), OverflowDict({key: "e", "0": "z"}, max_index=0), opt)
+        assert isinstance(first, OverflowDict)
+        assert first[k1] == "e"
+        assert first[k2] == "y"
+        assert first.live_generated_indices() == {base + 2, base + 3}
+        assert first.generated_index_for_key(key) is None
+        assert first.generated_slot_for_key(key) is None
+
+        def custom_decoder(
+            value: t.Optional[str],
+            charset: t.Optional[t.Any] = None,
+            kind: t.Optional[DecodeKind] = None,
+        ) -> t.Any:
+            if kind == DecodeKind.VALUE:
+                if value == "L":
+                    return _make_generated_overflow_pair()
+                if value == "R":
+                    return first
+            return value
+
+        decoded = decode("a=L&a=R", DecodeOptions(list_limit=1, decoder=custom_decoder))["a"]
+        combined = Utils.combine(_make_generated_overflow_pair(), first, opt)
+        for res in (decoded, combined):
+            assert isinstance(res, OverflowDict)
+            assert res[str(base)] == "x"
+            assert res[k1] == "e"
+            assert res[k2] == "y"
+            assert any(k is key for k in res)
+            assert len(res) == 6
+            # Only the three numeric entries from `first` shift; `key` stays explicit and target `y` moves to b+2.
+            assert res.generated_index_for_key(key) is None
+            assert res.generated_index_for_key(k1) is None
+            assert res.generated_index_for_key(k2) == base + 2
+            assert res.live_generated_indices() == {
+                base + 2,
+                2 * base + 2,
+                2 * base + 4,
+                2 * base + 5,
+            }
+
+        # Complementary control: manually supplied source provenance matches non-str / str-subclass keys by equality.
+        class _NoDigitStr(str):
+            def isdigit(self) -> bool:
+                return False
+
+        for src_key in (_NoDigitStr(k1), _AliasB2AsB1("alias"), UserString(k1)):
+            src = OverflowDict({src_key: "gen_val"}, max_index=base + 1, generated_indices={base + 1})
+            assert src.generated_index_for_key(src_key) == base + 1
+            merged = Utils.combine(_make_generated_overflow_pair(), src, opt)
+            assert isinstance(merged, OverflowDict)
+            assert merged[k1] == "y"
+            assert merged[str(2 * base + 3)] == "gen_val"
+            assert merged.live_generated_indices() == {base + 1, 2 * base + 3}
