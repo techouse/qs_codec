@@ -252,6 +252,24 @@ class OverflowDict(_IndexedDict):
         slot: t.Optional[t.Tuple[int, str]] = self.generated_slot_for_key(key)
         return slot[0] if slot is not None else None
 
+    def overflow_index_for_key(self, key: t.Any) -> t.Optional[int]:
+        """Return the canonical or generated overflow index for ``key``.
+
+        Built-in ``str`` keys take the bounded canonical parser fast path first. Subclasses and non-``str``
+        keys resolve live generated provenance by dict equality before falling back to canonical parsing,
+        and a subclass only counts as canonical when it equals its own canonical spelling.
+        """
+        if type(key) is str:  # pylint: disable=unidiomatic-typecheck
+            idx: t.Optional[int] = parse_canonical_index(key)
+            return idx if idx is not None else self.generated_index_for_key(key)
+        gen_idx: t.Optional[int] = self.generated_index_for_key(key)
+        if gen_idx is not None:
+            return gen_idx
+        idx = parse_canonical_index(key)
+        if idx is not None and key == str(idx):
+            return idx
+        return None
+
     def generated_slot_for_key(self, key: t.Any) -> t.Optional[t.Tuple[int, str]]:
         """Return ``(idx, stored_str_key)`` if ``key`` matches a generated slot by dict equality."""
         if not self._generated_indices:

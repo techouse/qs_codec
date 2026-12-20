@@ -164,9 +164,7 @@ def _overflow_index_pairs(mapping: OverflowDict) -> t.List[t.Tuple[int, t.Any]]:
     """Return ``(index, key)`` pairs for canonical or generated overflow indices."""
     pairs: t.List[t.Tuple[int, t.Any]] = []
     for key in mapping:
-        idx: t.Optional[int] = parse_canonical_index(key)
-        if idx is None:
-            idx = mapping.generated_index_for_key(key)
+        idx: t.Optional[int] = mapping.overflow_index_for_key(key)
         if idx is not None:
             pairs.append((idx, key))
     return pairs
@@ -253,9 +251,7 @@ def _partition_overflow_shift_keys(
     explicit_string_keys: t.Set[str] = {"0"} if has_target else set()
 
     for entry_pos, (key, _) in enumerate(source_items):
-        old_idx: t.Optional[int] = parse_canonical_index(key)
-        if old_idx is None:
-            old_idx = source_of.generated_index_for_key(key)
+        old_idx: t.Optional[int] = source_of.overflow_index_for_key(key)
         if old_idx is not None:
             shiftable_entries.append((old_idx, entry_pos))
         elif isinstance(key, str):
@@ -539,9 +535,7 @@ def _spread_overflow(
     explicit: t.List[t.Tuple[t.Any, t.Any]] = []
     indexed: t.List[t.Tuple[int, t.Any, t.Any]] = []
     for key, value in _overflow_source_items(source):
-        idx: t.Optional[int] = parse_canonical_index(key)
-        if idx is None:
-            idx = source.generated_index_for_key(key)
+        idx: t.Optional[int] = source.overflow_index_for_key(key)
         if idx is None:
             explicit.append((key, value))
         else:

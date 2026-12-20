@@ -491,3 +491,50 @@ class TestStageBM15OverflowCollisions:
             assert merged[k1] == "y"
             assert merged[str(2 * base + 3)] == "gen_val"
             assert merged.live_generated_indices() == {base + 1, 2 * base + 3}
+
+        # Canonical-looking subclass text ("1") with live generated provenance prefers equality lookup
+        # over canonical parsing for both ordering and spreading on decode and Utils.combine.
+        canon_alias = _AliasB2AsB1("1")
+        mixed_src = OverflowDict({canon_alias: "gen", "2": "two"}, max_index=base + 1, generated_indices={base + 1})
+        assert mixed_src.generated_index_for_key(canon_alias) == base + 1
+        assert mixed_src.live_generated_indices() == {base + 1}
+
+        def mixed_decoder(
+            value: t.Optional[str],
+            charset: t.Optional[t.Any] = None,
+            kind: t.Optional[DecodeKind] = None,
+        ) -> t.Any:
+            if kind == DecodeKind.VALUE:
+                if value == "L":
+                    return _make_generated_overflow_pair()
+                if value == "R":
+                    return mixed_src
+            return value
+
+        mixed_decoded = decode("a=L&a=R", DecodeOptions(list_limit=1, decoder=mixed_decoder))["a"]
+        mixed_combined = Utils.combine(_make_generated_overflow_pair(), mixed_src, opt)
+        expected_items = [
+            (str(base), "x"),
+            (k1, "y"),
+            (str(base + 4), "two"),
+            (str(2 * base + 3), "gen"),
+        ]
+        for res in (mixed_decoded, mixed_combined):
+            assert isinstance(res, OverflowDict)
+            assert list(res.items()) == expected_items
+            assert res.live_generated_indices() == {base + 1, base + 4, 2 * base + 3}
+
+        # Explicit AliasStr("1") without generated provenance is NOT misclassified as canonical index 1;
+        # a plain str subclass equal to "1" still resolves as canonical index 1.
+        class _PlainSubStr(str):
+            pass
+
+        explicit_canon_alias = OverflowDict({canon_alias: "e", _PlainSubStr("1"): "p1"}, max_index=1)
+        assert explicit_canon_alias.overflow_index_for_key(canon_alias) is None
+        assert explicit_canon_alias.overflow_index_for_key(_PlainSubStr("1")) == 1
+        res_explicit_alias = Utils.combine(_make_generated_overflow_pair(), explicit_canon_alias, opt)
+        assert isinstance(res_explicit_alias, OverflowDict)
+        assert res_explicit_alias[k1] == "e"
+        assert res_explicit_alias[k2] == "y"
+        assert res_explicit_alias[str(base + 3)] == "p1"
+        assert any(k is canon_alias for k in res_explicit_alias)

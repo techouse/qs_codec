@@ -467,11 +467,12 @@ class Utils:
 
                     dict.__setitem__(overflow_merge_target, ov_key, ov_value)
                     overflow_merge_target.mark_explicit(ov_key)
-                    ov_index: t.Optional[int] = parse_canonical_index(ov_key)
-                    if ov_index is None and isinstance(frame.source, OverflowDict):
-                        ov_index = frame.source.generated_index_for_key(ov_key)
-                        if ov_index is not None:
+                    if isinstance(frame.source, OverflowDict):
+                        ov_index: t.Optional[int] = frame.source.overflow_index_for_key(ov_key)
+                        if ov_index is not None and frame.source.generated_index_for_key(ov_key) is not None:
                             overflow_merge_target.mark_generated(ov_index)
+                    else:
+                        ov_index = parse_canonical_index(ov_key)
                     if ov_index is None:
                         overflow_merge_target.named = True
                     elif ov_index > overflow_merge_target.max_index:
