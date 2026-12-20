@@ -475,40 +475,93 @@ def _merge_into_scalar_target(target: t.Any, source: t.Any, options: DecodeOptio
     return limited
 
 
+def _plan_spread_overflow(
+    target: OverflowDict,
+    offset: int,
+    explicit: t.List[t.Tuple[t.Any, t.Any]],
+    indexed: t.List[t.Tuple[int, t.Any, t.Any]],
+    options: t.Optional[DecodeOptions],
+) -> t.Tuple[t.List[t.Tuple[t.Any, int, t.Any]], t.List[t.Tuple[int, t.Any]], int]:
+    """Plan generated-slot relocations and shifted destinations before mutating ``target``."""
+    reserved_keys: t.Set[t.Any] = set(target.keys())
+    reserved_keys.update(key for key, _ in explicit)
+
+    displaced: t.List[t.Tuple[int, t.Any, t.Any]] = []
+    for key, _ in explicit:
+        if key not in target:
+            continue
+        gen_idx: t.Optional[int] = target.generated_index_for_key(key)
+        if gen_idx is not None:
+            displaced.append((gen_idx, key, target[key]))
+    displaced.sort(key=lambda item: item[0])
+
+    last_dest: int = offset - 1
+    max_dest: int = target.max_index
+    planned_relocations: t.List[t.Tuple[t.Any, int, t.Any]] = []
+    for _, old_key, old_val in displaced:
+        dest: int = last_dest + 1
+        while str(dest) in reserved_keys:
+            dest += 1
+        if options is not None and options.raise_on_limit_exceeded and dest >= options.list_limit:
+            raise ValueError(_list_limit_exceeded_message(options.list_limit))
+        reserved_keys.add(str(dest))
+        planned_relocations.append((old_key, dest, old_val))
+        last_dest = dest
+        if dest > max_dest:
+            max_dest = dest
+
+    planned_shifts: t.List[t.Tuple[int, t.Any]] = []
+    for idx, _, value in indexed:
+        dest = max(offset + idx, last_dest + 1)
+        while str(dest) in reserved_keys:
+            dest += 1
+        if options is not None and options.raise_on_limit_exceeded and dest >= options.list_limit:
+            raise ValueError(_list_limit_exceeded_message(options.list_limit))
+        reserved_keys.add(str(dest))
+        planned_shifts.append((dest, value))
+        last_dest = dest
+        if dest > max_dest:
+            max_dest = dest
+
+    return planned_relocations, planned_shifts, max_dest
+
+
 def _spread_overflow(
     target: OverflowDict, offset: int, source: OverflowDict, options: t.Optional[DecodeOptions] = None
 ) -> None:
     """Append the entries of an overflow mapping to ``target``, their indices moved up by ``offset``.
 
-    Entries keep their order. A slot that is already taken moves on to the next free one, and any key that is not an
-    index is carried over as it is.
+    Entries keep their order. Explicit non-index keys from ``source`` keep their exact spellings; if an incoming
+    explicit key collides with a live generated slot in ``target``, that generated occupant is relocated to the next
+    free index above ``offset`` before writing the explicit key. Shifted slots skip any already-taken or reserved key.
     """
+    explicit: t.List[t.Tuple[t.Any, t.Any]] = []
     indexed: t.List[t.Tuple[int, t.Any, t.Any]] = []
     for key, value in _overflow_source_items(source):
         idx: t.Optional[int] = parse_canonical_index(key)
         if idx is None:
             idx = source.generated_index_for_key(key)
         if idx is None:
-            # Carried over first, so that no moved slot can take its place.
-            dict.__setitem__(target, key, value)
-            target.named = True
+            explicit.append((key, value))
         else:
             indexed.append((idx, key, value))
 
-    last_dest: int = offset - 1
-    max_dest: int = target.max_index
-    for idx, _, value in indexed:
-        dest: int = max(offset + idx, last_dest + 1)
-        while str(dest) in target:
-            dest += 1
-        if options is not None and options.raise_on_limit_exceeded and dest >= options.list_limit:
-            raise ValueError(_list_limit_exceeded_message(options.list_limit))
+    planned_relocations, planned_shifts, max_dest = _plan_spread_overflow(target, offset, explicit, indexed, options)
+
+    for old_key, dest, old_val in planned_relocations:
+        target.mark_explicit(old_key)
+        dict.__setitem__(target, str(dest), old_val)
+        target.mark_generated(dest)
+
+    for key, value in explicit:
+        dict.__setitem__(target, key, value)
+        target.mark_explicit(key)
+        target.named = True
+
+    for dest, value in planned_shifts:
         dict.__setitem__(target, str(dest), _copy_overflow_append_value(value))
-        last_dest = dest
-        if dest > max_dest:
-            max_dest = dest
-        if dest > MAX_SAFE_ARRAY_INDEX:
-            target.mark_generated(dest)
+        target.mark_generated(dest)
+
     target.max_index = max(max_dest, offset + source.max_index)
 
 
