@@ -245,20 +245,20 @@ def _partition_overflow_shift_keys(
     source_of: OverflowDict,
     source_items: t.Sequence[t.Tuple[t.Any, t.Any]],
     has_target: bool,
-) -> t.Tuple[t.List[t.Tuple[int, int]], t.Set[str]]:
-    """Order numeric slots for shifting and collect string keys reserved in the result."""
+) -> t.Tuple[t.List[t.Tuple[int, int]], t.Set[t.Any]]:
+    """Order numeric slots for shifting and collect all explicit keys reserved in the result."""
     shiftable_entries: t.List[t.Tuple[int, int]] = []
-    explicit_string_keys: t.Set[str] = {"0"} if has_target else set()
+    explicit_keys: t.Set[t.Any] = {"0"} if has_target else set()
 
     for entry_pos, (key, _) in enumerate(source_items):
         old_idx: t.Optional[int] = source_of.overflow_index_for_key(key)
         if old_idx is not None:
             shiftable_entries.append((old_idx, entry_pos))
-        elif isinstance(key, str):
-            explicit_string_keys.add(key)
+        else:
+            explicit_keys.add(key)
 
     shiftable_entries.sort()
-    return shiftable_entries, explicit_string_keys
+    return shiftable_entries, explicit_keys
 
 
 def _shift_overflow_source(target: t.Any, source_of: OverflowDict, options: DecodeOptions) -> OverflowDict:
@@ -272,7 +272,7 @@ def _shift_overflow_source(target: t.Any, source_of: OverflowDict, options: Deco
         (key, val) for key, val in source_of.items() if not isinstance(val, Undefined)
     ]
     shift: int = 1 if has_target and any(key == "0" for key, _ in source_items) else 0
-    shiftable_entries, explicit_string_keys = _partition_overflow_shift_keys(source_of, source_items, has_target)
+    shiftable_entries, explicit_keys = _partition_overflow_shift_keys(source_of, source_items, has_target)
     dest_key_by_entry_pos: t.Dict[int, str] = {}
     result_generated: t.Optional[t.Set[int]] = None
     result_max: int = max(source_of.max_index, -1) + shift
@@ -281,7 +281,7 @@ def _shift_overflow_source(target: t.Any, source_of: OverflowDict, options: Deco
     for old_idx, entry_pos in shiftable_entries:
         dest: int = max(old_idx + shift, last_assigned_dest + 1)
         dest_str: str = str(dest)
-        while dest_str in explicit_string_keys:
+        while dest_str in explicit_keys:
             dest += 1
             dest_str = str(dest)
         dest_key_by_entry_pos[entry_pos] = dest_str

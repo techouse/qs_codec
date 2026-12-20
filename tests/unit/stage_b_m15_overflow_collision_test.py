@@ -538,3 +538,19 @@ class TestStageBM15OverflowCollisions:
         assert res_explicit_alias[k2] == "y"
         assert res_explicit_alias[str(base + 3)] == "p1"
         assert any(k is canon_alias for k in res_explicit_alias)
+
+        # Scalar-first merge reserves non-str explicit keys (e.g. UserString) equal to shifted destinations.
+        explicit_dest = UserString(str(base + 2))
+        pairs: t.List[t.Tuple[t.Any, t.Any]] = [(canon_alias, "gen"), (explicit_dest, "explicit")]
+        for order in (pairs, pairs[::-1]):
+            src_shift = OverflowDict({"0": "zero", **dict(order)}, max_index=base + 1, generated_indices={base + 1})
+            shifted = Utils.merge("s", src_shift, opt)
+            assert isinstance(shifted, OverflowDict)
+            assert shifted["0"] == "s"
+            assert shifted["1"] == "zero"
+            assert shifted[str(base + 2)] == "explicit"
+            assert shifted[str(base + 3)] == "gen"
+            assert len(shifted) == 4
+            assert any(k is explicit_dest for k in shifted)
+            assert shifted.max_index == base + 3
+            assert shifted.live_generated_indices() == {base + 3}
