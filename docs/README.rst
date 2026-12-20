@@ -79,7 +79,18 @@ values before merging or compacting the result. During copying, nested mapping
 types such as ``OrderedDict`` and ``defaultdict`` become plain ``dict`` objects,
 and list subclasses become plain ``list`` objects. The library retains its own
 overflow and conflict markers and preserves shared references and cycles within
-the copy.
+the copy, with one exception: when ``comma=True`` spreads a list or dictionary
+that the decoder returned for several values into an overflow mapping that
+already holds earlier values without folding plain and ``[]`` spellings together
+(``a=x&a=S,S`` with ``list_limit=1``), each spread
+entry is a separate shallow copy, so a later merge into one entry (for example
+``a[1][new]=z``) does not show in the other entries or in other uses of that
+container; containers nested inside those entries are still shared. When the
+comma group itself creates the overflow mapping (``a=S,S,S`` with
+``list_limit=1``), or when a folded plain/``[]`` pair replays the pre-overflow
+list (``a=0&a[]=x&a=S,S`` with ``list_limit=1``), its entries share one copy,
+like any other repeated value.
+The caller's container is never changed.
 
 dictionaries
 ^^^^^^^^^^^^
@@ -470,8 +481,8 @@ With ``comma=True``, raw query-string comma values on non-``[]=`` keys (both
 flat ``a=1,2,3,4`` and nested ``a[b]=1,2,3,4``) promote to numeric-keyed
 mappings above ``list_limit`` when ``raise_on_limit_exceeded=False`` (whereas on
 pre-tokenized ``Mapping`` inputs, ``qs.decode({'a': '1,2,3,4'}, DecodeOptions(comma=True, list_limit=3))``
-keeps ``{'a': ['1', '2', '3', '4']}`` in soft mode, matching Node.js ``qs``;
-``raise_on_limit_exceeded=True`` raises ``ValueError`` in both modes). A value
+converts to ``{'a': {'0': '1', '1': '2', '2': '3', '3': '4'}}`` the same way, matching
+Node.js ``qs``; ``raise_on_limit_exceeded=True`` raises ``ValueError`` in both modes). A value
 assigned through ``[]=`` counts as one outer list element, so
 ``a[]=b,c&a[]=d`` decodes to ``{'a': [['b', 'c'], 'd']}``, whereas flat
 ``a=b,c&a=d`` decodes to ``{'a': ['b', 'c', 'd']}``. Without raising, an
@@ -481,10 +492,18 @@ group raises too. ``list_limit`` applies independently to the lists the decoder
 builds or grows. Lists already present in mapping input are not recursively
 checked. Scalars and explicitly allowed empty lists (``a[]=`` with
 ``allow_empty_lists=True``) remain accepted even when ``list_limit <= 0``.
-When duplicate comma values extend an already-overflowed numeric-keyed mapping,
-an incoming list or tuple spreads into successive numeric keys. If a later comma
-group also exceeds ``list_limit``, it becomes an overflow mapping stored under
-one key instead. Bracketed comma groups in raw query strings remain one nested
+A numeric-keyed overflow mapping stands for a list past the limit, so whatever
+joins it is added to it as list elements: a later value (``a[]=x``), a later
+comma group (``a=x&a=y,z``), and an oversized comma group appended to another
+one all spread into numeric keys of the same mapping. They usually go after its
+highest index, but, as in Node ``qs``, they can first fill positions left vacant
+below it (``a[5]=x&a[]=y&a[]=z`` with ``list_limit=3`` is
+``{'a': {'5': 'x', '0': 'y', '1': 'z'}}``). An index
+written past the limit (``a[21]=x``) stays the key it was given, whether a
+plain value comes before it (``a=y&a[21]=x`` is ``{'a': {'0': 'y', '21': 'x'}}``)
+or after it. Empty strings, ``0``, ``False`` and ``None`` are values like any
+other when they meet an existing value, so ``m[a]=1&m=`` decodes to
+``{'m': [{'a': '1'}, '']}``. Bracketed comma groups in raw query strings remain one nested
 value apiece (whereas on pre-tokenized ``Mapping`` inputs, ``qs.decode({'a[]': 'b,c'}, DecodeOptions(comma=True))``
 returns ``{'a': ['b', 'c']}``, matching Node.js ``qs``).
 
@@ -730,6 +749,11 @@ format of the output ``list``:
 Set :py:attr:`comma_compact_nulls <qs_codec.models.encode_options.EncodeOptions.comma_compact_nulls>` to ``True`` with the same
 format when you'd like to drop ``None`` entries instead of keeping empty slots (e.g.
 ``[True, False, None, True]`` becomes ``true,false,true``).
+
+With ``COMMA``, each item is encoded on its own and the separator between items is a literal ``,``
+(``{'a': ['b,c', 'd']}`` becomes ``a=b%2Cc,d``), so a comma inside an item is still written as ``%2C``. A ``list`` nested in
+a comma list is joined into one item first, with its own commas written as ``%2C``. A list holding a single ``''`` writes ``a=`` (``['', '']`` writes ``a=,``)
+(it is not treated as ``None``). Decode such a query string with ``DecodeOptions(comma=True)``.
 
 :py:attr:`BRACKETS <qs_codec.enums.list_format.ListFormat.BRACKETS>` notation is used for encoding ``dict``\s by default:
 
@@ -1163,14 +1187,15 @@ The default :py:attr:`format <qs_codec.models.encode_options.EncodeOptions.forma
        qs.EncodeOptions(format=qs.Format.WHATWG)
    ) == 'a=%7E*%28%29+'
 
-Security & compatibility notes (``qs`` v6.17.1)
+Security & compatibility notes (``qs`` v6.17.2)
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
 - **Parser-differential guidance:** ``decode`` splits each ``key=value`` part on
-  the first ``]=`` before falling back to ``=`` (after normalizing ``%5B`` /
-  ``%5D`` to literal brackets), matching Node ``qs``. Inputs such as
-  ``a=b[c]=d``, ``q=%5B1%5D=2``, ``role=guest%5Bx%5Dy%5D=z``, or
-  ``role=guest%5D=admin`` therefore split at ``]=`` rather than the first ``=``.
+  a ``]=`` only when a bracket group opens before the first ``=`` (including
+  ``%5B`` / ``%5D``) or when the raw input contains a literal ``]=``, matching
+  Node ``qs`` v6.17.2. Inputs such as ``a=b[c]=d`` still split at the literal
+  ``]=``, whereas percent-encoded brackets after the first ``=`` (such as
+  ``q=%5B1%5D=2`` or ``role=guest%5D=admin``) stay in the value.
   Avoid parsing the same query string with both a flat parser (such as a proxy
   or ``urllib.parse.parse_qs``) and ``qs_codec`` for security decisions; keep
   ``parameter_limit``, ``depth`` (with ``strict_depth=True``), and ``list_limit``
@@ -1181,13 +1206,13 @@ Security & compatibility notes (``qs`` v6.17.1)
   (including ``2^53`` and 4,300+ digit keys) stay ordinary dictionary string
   keys, avoiding IEEE-754 precision-loss overwrites and Python 3.11+ ``int``
   string-digit conversion limits.
-- **Numeric entities (out-of-range and surrogates — intentional divergence):**
-  ``interpret_numeric_entities=True`` matches ASCII ``&#[0-9]+;``, decodes
-  Unicode scalar values in ``0..=0x10FFFF`` (including astral code points) and
+- **Numeric entities:**
+  ``interpret_numeric_entities=True`` matches ASCII ``&#[0-9]+;`` and, as Node ``qs`` 6.17.2 does,
+  decodes Unicode scalar values in ``0..=0x10FFFF`` (including astral code points) and
   combines adjacent UTF-16 surrogate pairs (e.g., ``&#55357;&#56832;`` → ``😀``)
-  into a single scalar character, while keeping unpaired surrogate entities
-  (``0xD800..=0xDFFF``) and values above ``0x10FFFF`` verbatim so decoded
-  strings remain valid UTF-8.
+  into a single scalar character. A lone surrogate half (``0xD800..=0xDFFF``) and any value above
+  ``0x10FFFF`` become ``U+FFFD``, however many digits it has (parsing is bounded, so a 5,000-digit
+  entity is cheap), so decoded strings remain valid UTF-8.
 - **Cyclic merge guard (post-v6.17.1 safety exception):**
   ``Utils.merge`` tracks active container pairs along the current merge path
   (derived from upstream ``ljharb/qs`` commit ``6b64e77``). This lets it merge
@@ -1202,8 +1227,9 @@ Security & compatibility notes (``qs`` v6.17.1)
   ``"length"`` keys or JS ``Array.prototype`` members (Decision D10); and under
   ``strict_merge=False``, non-string scalar sources merging into an ordinary
   (non-overflow) mapping that are not merge no-ops (merge no-ops are ``None``,
-  ``Undefined``, ``False``, ``0``, ``0.0``, ``NaN``, and ``""``; overflow
-  mappings append at the next numeric index) preserve the ``1.x``
+  ``False``, ``0``, ``0.0``, ``NaN``, and ``""``; with the default
+  ``strict_merge=True`` they are values to keep, as in Node.js ``qs`` 6.17.2;
+  overflow mappings append at the next numeric index) preserve the ``1.x``
   ``[target, source]`` wrapping behavior while enforcing ``list_limit`` and
   ``raise_on_limit_exceeded`` (degrading to ``OverflowDict`` in soft mode or
   raising ``ValueError`` in strict mode).

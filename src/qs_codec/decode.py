@@ -14,6 +14,7 @@ so that behavior across ports stays predictable and easy to verify with shared t
 
 from __future__ import annotations
 
+import copy
 import re
 import typing as t
 from collections.abc import Mapping
@@ -26,9 +27,38 @@ from .enums.sentinel import Sentinel
 from .models.decode_options import DecodeOptions
 from .models.overflow_dict import CommaOverflowDict, ConflictDict, ConflictList, OverflowDict, parse_canonical_index
 from .models.structured_key_scan import StructuredKeyScan
-from .models.undefined import UNDEFINED
 from .utils.decode_utils import DecodeUtils
+from .utils.merge_support import SparseList
 from .utils.utils import Utils
+
+# Percent escapes are case-insensitive, so the sentinels are compared lower-cased.
+_CHARSET_SENTINEL: str = Sentinel.CHARSET.encoded.lower()
+_ISO_SENTINEL: str = Sentinel.ISO.encoded.lower()
+_MAX_JS_ARRAY_INDEX: int = 4_294_967_294  # 2^32 - 2
+
+
+def _js_ordered_items(mapping: t.Mapping[str, t.Any]) -> t.List[t.Tuple[str, t.Any]]:
+    """Return mapping items in JS ``Object.keys`` order: array indices ``0..2^32-2`` ascending, then insertion order."""
+    indexed: t.List[t.Tuple[int, str, t.Any]] = []
+    others: t.List[t.Tuple[str, t.Any]] = []
+    ordered: bool = True
+    previous: int = 0
+
+    for key, val in mapping.items():
+        index: t.Optional[int] = parse_canonical_index(key)
+        if index is not None and index <= _MAX_JS_ARRAY_INDEX:
+            if others or (indexed and index < previous):
+                ordered = False
+            previous = index
+            indexed.append((index, key, val))
+        else:
+            others.append((key, val))
+
+    if not indexed:
+        return others
+    if not ordered:
+        indexed.sort(key=lambda item: item[0])
+    return [(key, val) for _, key, val in indexed] + others
 
 
 def _list_limit_exceeded_message(limit: int) -> str:
@@ -38,7 +68,7 @@ def _list_limit_exceeded_message(limit: int) -> str:
 def _alloc_copy_shell(src: t.Any) -> t.Any:
     """Allocate an empty detached container shell matching ``src``'s merge/overflow kind."""
     if isinstance(src, OverflowDict):
-        return src.__class__(max_index=src.max_index)
+        return src.__class__(max_index=src.max_index, named=src.named)
     if isinstance(src, ConflictDict):
         return ConflictDict(max_index=src.max_index)
     if isinstance(src, Mapping):
@@ -163,7 +193,13 @@ def decode(
       merging lists without changing the configured list-parsing mode.
     - Containers in mapping inputs and custom decoder values are copied before merging or compacting.
       The copy converts nested mappings and list subclasses to plain ``dict`` and ``list``, preserving the
-      library's overflow and conflict markers and any shared references and cycles within the copy.
+      library's overflow and conflict markers and any shared references and cycles within the copy
+      (except that when ``comma=True`` spreads a list or dictionary the decoder returned for several values
+      into an overflow mapping that already holds earlier values without folding plain and ``[]`` spellings
+      together — for example ``a=x&a=S,S`` with ``list_limit=1`` — each spread entry is a separate shallow
+      copy, so later merges into one entry do not show in the others; containers nested inside the
+      entries stay shared, while a comma group that itself creates the overflow mapping or is replayed while
+      folding plain and ``[]`` spellings shares one copy).
     """
     obj: t.Dict[str, t.Any] = {}
 
@@ -191,8 +227,12 @@ def decode(
     if decode_from_string and not structured_scan.has_any_structured_syntax:
         return Utils.compact(temp_obj)
 
+    # Track lists promoted to `SparseList` so aliases and cycles keep one list identity across merges and compaction.
+    sparse_by_origin: t.Dict[int, SparseList] = {}
+
     # The copied mapping can also be a nested merge target if the input references its root.
-    tokens = temp_obj.items() if decode_from_string else list(temp_obj.items())
+    # For string queries, follow JS `Object.keys(tempObj)` order (array indices 0..2^32-2 ascending, then others).
+    tokens = _js_ordered_items(temp_obj) if decode_from_string else list(temp_obj.items())
     for key, val in tokens:
         if (
             decode_from_string
@@ -203,20 +243,26 @@ def decode(
             # If a structured key already materialized the same key, preserve
             # historical merge semantics instead of overwriting.
             if key in obj:
-                obj = Utils.merge(obj, {key: val}, opts)  # type: ignore [assignment]
+                obj = Utils.merge(  # type: ignore [assignment]
+                    obj, {key: val}, opts, _own=True, _sparse_by_origin=sparse_by_origin
+                )
             else:
                 obj[key] = val
             continue
 
-        new_obj: t.Any = _parse_keys(key, val, opts, decode_from_string, parse_lists=opts.parse_lists)
+        new_obj: t.Any = _parse_keys(
+            key, val, opts, decode_from_string, parse_lists=opts.parse_lists, _sparse_by_origin=sparse_by_origin
+        )
 
-        if not obj and isinstance(new_obj, dict):
+        if not obj and isinstance(new_obj, dict) and not isinstance(new_obj, (OverflowDict, ConflictDict)):
             obj = new_obj
             continue
 
-        obj = Utils.merge(obj, new_obj, opts)  # type: ignore [assignment]
+        obj = Utils.merge(  # type: ignore [assignment]
+            obj, new_obj, opts, _own=True, _sparse_by_origin=sparse_by_origin
+        )
 
-    return Utils.compact(obj)
+    return Utils.compact(obj, _sparse_by_origin=sparse_by_origin)
 
 
 # Alias for decode function
@@ -306,11 +352,19 @@ def _scan_structured_keys(temp_obj: Mapping[str, t.Any], options: DecodeOptions)
     )
 
 
-_NUMERIC_ENTITY_RE: t.Pattern[str] = re.compile(r"&#([0-9]+);")
+# The lookahead reads the next entity, if one follows directly, without consuming it, so a high surrogate half can
+# see whether a low half comes right after it.
+_NUMERIC_ENTITY_RE: t.Pattern[str] = re.compile(r"&#([0-9]+);(?=(?:&#([0-9]+);)?)")
+
+_REPLACEMENT_CHARACTER: str = "\ufffd"
 
 
 def _parse_numeric_entity_code_point(digits_raw: str) -> t.Optional[int]:
-    """Parse an ASCII decimal numeric entity into ``0..=0x10FFFF`` before ``int()`` conversion."""
+    """Parse an ASCII decimal numeric entity into ``0..=0x10FFFF`` before ``int()`` conversion.
+
+    More than seven digits (after leading zeros) is above ``0x10FFFF`` whatever the digits are, so the digit run is
+    never converted: a 5,000-digit entity costs one comparison, not a big-integer parse.
+    """
     digits: str = digits_raw.lstrip("0") or "0"
     if len(digits) > 7:
         return None
@@ -322,61 +376,37 @@ def _interpret_numeric_entities(value: str) -> str:
     """Convert HTML numeric entities (e.g., ``&#169;``) to their character equivalents.
 
     Only used when ``options.interpret_numeric_entities`` is True and the effective charset
-    is Latin-1; matches ASCII digits ``[0-9]+``, decodes Unicode scalar values in ``0..=0x10FFFF``
-    (including astral code points) and adjacent UTF-16 surrogate pairs (e.g.,
-    ``&#55357;&#56832;`` -> ``😀``), and leaves unpaired surrogates (``0xD800..=0xDFFF``) and
-    values above ``0x10FFFF`` verbatim so decoded strings remain valid UTF-8 scalar sequences.
+    is Latin-1; matches ASCII digits ``[0-9]+`` and follows Node ``qs`` 6.17.2:
+
+    - a code point in ``0..=0x10FFFF`` becomes that character (including astral ones such as ``&#128512;``),
+    - a high surrogate half directly followed by a low surrogate half (``&#55357;&#56832;``, which older ``qs`` wrote
+      for an astral character in ISO-8859-1 mode) becomes the one character they spell,
+    - any other surrogate half (``&#55296;``..``&#57343;``) and any value above ``0x10FFFF``, however many digits it
+      has, becomes ``U+FFFD``, as HTML does.
     """
     if "&#" not in value:
         return value
 
-    match_iter: t.Iterator[t.Match[str]] = _NUMERIC_ENTITY_RE.finditer(value)
-    match: t.Optional[t.Match[str]] = next(match_iter, None)
-    if match is None:
-        return value
+    skip_low_surrogate: t.List[bool] = [False]
 
-    out: t.List[str] = []
-    cursor: int = 0
-    pending: t.Optional[t.Match[str]] = None
-
-    while match is not None:
-        if match.start() > cursor:
-            out.append(value[cursor : match.start()])
-
+    def replace(match: t.Match[str]) -> str:
+        if skip_low_surrogate[0]:
+            # the low half was consumed together with the high half before it
+            skip_low_surrogate[0] = False
+            return ""
         code_point: t.Optional[int] = _parse_numeric_entity_code_point(match.group(1))
         if code_point is None:
-            out.append(match.group(0))
-            cursor = match.end()
-        elif 0xD800 <= code_point <= 0xDBFF:
-            nxt: t.Optional[t.Match[str]] = next(match_iter, None)
-            if nxt is not None and nxt.start() == match.end():
-                low_cp: t.Optional[int] = _parse_numeric_entity_code_point(nxt.group(1))
-                if low_cp is not None and 0xDC00 <= low_cp <= 0xDFFF:
-                    astral: int = 0x10000 + ((code_point - 0xD800) << 10) + (low_cp - 0xDC00)
-                    out.append(chr(astral))
-                    cursor = nxt.end()
-                    match = next(match_iter, None)
-                    continue
-            out.append(match.group(0))
-            cursor = match.end()
-            pending = nxt
-        elif 0xDC00 <= code_point <= 0xDFFF:
-            out.append(match.group(0))
-            cursor = match.end()
-        else:
-            out.append(chr(code_point))
-            cursor = match.end()
+            return _REPLACEMENT_CHARACTER
+        if 0xD800 <= code_point <= 0xDFFF:
+            next_digits: t.Optional[str] = match.group(2)
+            low: t.Optional[int] = _parse_numeric_entity_code_point(next_digits) if next_digits else None
+            if code_point <= 0xDBFF and low is not None and 0xDC00 <= low <= 0xDFFF:
+                skip_low_surrogate[0] = True
+                return chr(0x10000 + ((code_point - 0xD800) << 10) + (low - 0xDC00))
+            return _REPLACEMENT_CHARACTER
+        return chr(code_point)
 
-        if pending is not None:
-            match = pending
-            pending = None
-        else:
-            match = next(match_iter, None)
-
-    if cursor < len(value):
-        out.append(value[cursor:])
-
-    return "".join(out)
+    return _NUMERIC_ENTITY_RE.sub(replace, value)
 
 
 def _is_truthy_for_entity_interpretation(value: t.Any) -> bool:
@@ -423,6 +453,125 @@ def _parse_array_value(
     return value
 
 
+class _KeyTreeNode:
+    """Prefix-tree node counting how many flat keys pass through or end at a segment path."""
+
+    __slots__ = ("ends", "next", "passes")
+
+    def __init__(self) -> None:
+        self.ends: int = 0
+        self.passes: int = 0
+        self.next: t.Dict[str, _KeyTreeNode] = {}
+
+
+def _is_bracketed_ascii_digits(segment: str) -> bool:
+    r"""Return True iff ``segment`` matches JS ``/^\[\d+\]$/`` (ASCII digits ``0``-``9`` only)."""
+    return (
+        len(segment) >= 3 and segment[0] == "[" and segment[-1] == "]" and all("0" <= ch <= "9" for ch in segment[1:-1])
+    )
+
+
+def _fold_bracket_spellings(
+    obj: t.Dict[str, t.Any],
+    log: t.List[t.Tuple[str, t.Any]],
+    options: DecodeOptions,
+) -> None:
+    """Rebuild paired plain and ``[]`` spellings in arrival order under whichever spelling came first.
+
+    Follows upstream Node ``qs`` commit ``0ca5fa89`` (without JS-only ``__proto__`` substring exclusion,
+    since Python treats all string keys uniformly as data).
+    """
+    keys: t.List[str] = list(obj.keys())
+    bases: t.List[str] = [
+        key[:-2]
+        for key in keys
+        if key.endswith("[]") and len(key) > 2 and not key[:-2].endswith("[]") and key[:-2] in obj
+    ]
+    if not bases:
+        return
+
+    allow_dots: bool = t.cast(bool, options.allow_dots)
+    segments_of: t.Dict[str, t.List[str]] = {}
+    root: _KeyTreeNode = _KeyTreeNode()
+    try:
+        for k in keys:
+            segments: t.List[str] = DecodeUtils.split_key_into_segments(
+                original_key=k,
+                allow_dots=allow_dots,
+                max_depth=options.depth,
+                strict_depth=options.strict_depth,
+            )
+            segments_of[k] = segments
+            node: _KeyTreeNode = root
+            for seg in segments:
+                child: t.Optional[_KeyTreeNode] = node.next.get(seg)
+                if child is None:
+                    child = _KeyTreeNode()
+                    node.next[seg] = child
+                node = child
+                node.passes += 1
+            node.ends += 1
+    except IndexError:
+        # ``strict_depth`` raises here; leave keys intact so ``_parse_keys`` raises in original order.
+        return
+
+    vals_by_group: t.Dict[str, t.List[t.Any]] = {}
+    for base in bases:
+        base_segments: t.List[str] = segments_of[base]
+        bracket_key: str = f"{base}[]"
+        bracket_segments: t.List[str] = segments_of[bracket_key]
+        foldable: bool = (
+            len(bracket_segments) == len(base_segments) + 1
+            and bracket_segments[-1] == "[]"
+            and not _is_bracketed_ascii_digits(base_segments[-1])
+        )
+        node = root
+        if foldable:
+            for s_idx, seg in enumerate(base_segments):
+                if seg == "[]" or (s_idx > 0 and node.ends != 0):
+                    foldable = False
+                    break
+                node = node.next[seg]
+        bracket_val: t.Any = obj[bracket_key]
+        if (
+            foldable
+            and node.passes == 2
+            and not (
+                options.allow_empty_lists
+                and (bracket_val == "" or (options.strict_null_handling and bracket_val is None))
+            )
+        ):
+            vals_by_group[base] = []
+
+    if not vals_by_group:
+        return
+
+    first_by_group: t.Dict[str, str] = {}
+    for entry_key, entry_val in log:
+        group: str = entry_key[:-2] if entry_key.endswith("[]") else entry_key
+        group_vals: t.Optional[t.List[t.Any]] = vals_by_group.get(group)
+        if group_vals is not None:
+            if group not in first_by_group:
+                first_by_group[group] = entry_key
+            group_vals.append(entry_val)
+
+    for group, survivor in first_by_group.items():
+        vals: t.List[t.Any] = vals_by_group[group]
+        folded: t.Any = vals[0]
+        for v_idx in range(1, len(vals)):
+            # ``vals[0]`` can be a caller-owned container from a custom decoder, so only append in place after v_idx == 1.
+            folded = Utils.combine(
+                folded,
+                vals[v_idx],
+                options,
+                _copy_appended_values=False,
+                _own=v_idx > 1,
+            )
+        other_key: str = f"{group}[]" if survivor == group else group
+        del obj[other_key]
+        obj[survivor] = folded
+
+
 def _parse_query_string_values(value: str, options: DecodeOptions) -> t.Dict[str, t.Any]:
     """Tokenize a raw query string into a flat ``Dict[str, Any]``.
 
@@ -446,8 +595,11 @@ def _parse_query_string_values(value: str, options: DecodeOptions) -> t.Dict[str
     ``_parse_keys`` / ``_parse_object``.
     """
     obj: t.Dict[str, t.Any] = {}
+    # the container `Utils.combine` returned for a key: nothing else references it, so it can grow in place
+    combined: t.Dict[str, t.Any] = {}
 
     clean_str: str = value.replace("?", "", 1) if options.ignore_query_prefix else value
+    raw_str: str = clean_str
     # Normalize %5B/%5D to literal brackets before splitting (case-insensitive).
     # Note: this operates on the entire query string (keys *and* values). That’s
     # intentional: it keeps the splitter simple, and value tokens are subsequently
@@ -461,31 +613,34 @@ def _parse_query_string_values(value: str, options: DecodeOptions) -> t.Dict[str
     if limit is not None and limit <= 0:
         raise ValueError("Parameter limit must be a positive integer.")
 
-    parts: t.List[str]
-    if limit is None:
-        # Unlimited parameters: split fully
-        if isinstance(options.delimiter, re.Pattern):
-            parts = re.split(options.delimiter, clean_str)
-        else:
-            parts = clean_str.split(options.delimiter)
-    else:
+    def split_parts(text: str) -> t.List[str]:
+        if limit is None:
+            # Unlimited parameters: split fully
+            if isinstance(options.delimiter, re.Pattern):
+                return re.split(options.delimiter, text)
+            return text.split(options.delimiter)
         if options.raise_on_limit_exceeded:
             # Split to at most limit+1 parts so we can detect overflow
             if isinstance(options.delimiter, re.Pattern):
-                parts = re.split(options.delimiter, clean_str, maxsplit=limit)
-            else:
-                parts = clean_str.split(options.delimiter, limit)
-            if len(parts) > limit:
-                raise ValueError(
-                    f"Parameter limit exceeded: Only {limit} parameter{'s' if limit != 1 else ''} allowed."
-                )
-        else:
-            # Silent degrade: split fully, then take the first `limit` parts
-            if isinstance(options.delimiter, re.Pattern):
-                parts = re.split(options.delimiter, clean_str)
-            else:
-                parts = clean_str.split(options.delimiter)
-            parts = parts[:limit]
+                return re.split(options.delimiter, text, maxsplit=limit)
+            return text.split(options.delimiter, limit)
+        # Silent degrade: split fully, then take the first `limit` parts
+        if isinstance(options.delimiter, re.Pattern):
+            return re.split(options.delimiter, text)[:limit]
+        return text.split(options.delimiter)[:limit]
+
+    parts: t.List[str] = split_parts(clean_str)
+    if limit is not None and options.raise_on_limit_exceeded and len(parts) > limit:
+        raise ValueError(f"Parameter limit exceeded: Only {limit} parameter{'s' if limit != 1 else ''} allowed.")
+
+    # Only a literal `]=` still ends the key after the first `=`; the raw string is split only for a part that needs it.
+    raw_parts: t.Optional[t.List[str]] = None
+
+    def has_literal_bracket_equals(index: int) -> bool:
+        nonlocal raw_parts
+        if raw_parts is None:
+            raw_parts = split_parts(raw_str)
+        return len(raw_parts) != len(parts) or "]=" in raw_parts[index]
 
     skip_index: int = -1  # Keep track of where the utf8 sentinel was found
     i: int
@@ -496,9 +651,11 @@ def _parse_query_string_values(value: str, options: DecodeOptions) -> t.Dict[str
     if options.charset_sentinel:
         for i, _part in enumerate(parts):
             if _part.startswith("utf8="):
-                if _part == Sentinel.CHARSET.encoded:
+                # percent escapes are case-insensitive, so the sentinel matches in either hex case
+                sentinel: str = _part.lower()
+                if sentinel == _CHARSET_SENTINEL:
                     charset = Charset.UTF8
-                elif _part == Sentinel.ISO.encoded:
+                elif sentinel == _ISO_SENTINEL:
                     charset = Charset.LATIN1
                 skip_index = i
                 break
@@ -507,6 +664,11 @@ def _parse_query_string_values(value: str, options: DecodeOptions) -> t.Dict[str
     default_decoder = DecodeUtils.decode
     decoder_fn: t.Callable[..., t.Optional[str]] = options.decoder or default_decoder
     duplicates: Duplicates = options.duplicates
+    log: t.Optional[t.List[t.Tuple[str, t.Any]]] = (
+        [] if duplicates == Duplicates.COMBINE and options.parse_lists else None
+    )
+    has_bracket_key: bool = False
+    has_pair: bool = False
 
     # Iterate over parts and decode each key/value pair.
     for i, part in enumerate(parts):
@@ -515,10 +677,21 @@ def _parse_query_string_values(value: str, options: DecodeOptions) -> t.Dict[str
 
         if not part:
             continue
+        # `]=` lets a bracket group contain `=` (`a[>=]=23`), but only a group that opens before the first `=`.
+        equals_pos: int = part.find("=")
         bracket_equals_pos: int = part.find("]=")
-        pos: int = part.find("=") if bracket_equals_pos == -1 else (bracket_equals_pos + 1)
-        # `[]` belongs to the key, so anchor strictly at the key/value split point (not in values or bare keys).
-        bracket_array_assignment: bool = pos > 1 and part[pos - 2 : pos] == "[]"
+        pos: int = (
+            equals_pos
+            if (
+                bracket_equals_pos == -1
+                or bracket_equals_pos + 1 == equals_pos
+                or (part.rfind("[", 0, equals_pos) == -1 and not has_literal_bracket_equals(i))
+            )
+            else bracket_equals_pos + 1
+        )
+        # `[]` belongs to the key, so anchor strictly at the key/value split point (the end of a bare key), not in values.
+        key_end: int = len(part) if pos == -1 else pos
+        bracket_array_assignment: bool = key_end > 1 and part[key_end - 2 : key_end] == "[]"
 
         # Decode key and value with a key-aware decoder; skip pairs whose key decodes to None
         raw_key: str = ""
@@ -529,6 +702,9 @@ def _parse_query_string_values(value: str, options: DecodeOptions) -> t.Dict[str
             key: str = key_decoded
             if not key:
                 continue
+            if options.decode_dot_in_keys and "%2e" in key:
+                # these escapes are decoded case-insensitively later, so give each one a single spelling for `duplicates`
+                key = key.replace("%2e", "%2E")
             val: t.Any = None if options.strict_null_handling else ""
         else:
             raw_key = part[:pos]
@@ -538,6 +714,9 @@ def _parse_query_string_values(value: str, options: DecodeOptions) -> t.Dict[str
             key = key_decoded
             if not key:
                 continue
+            if options.decode_dot_in_keys and "%2e" in key:
+                # these escapes are decoded case-insensitively later, so give each one a single spelling for `duplicates`
+                key = key.replace("%2e", "%2E")
             current_len: int = (
                 len(obj[key])
                 if key in obj
@@ -576,6 +755,11 @@ def _parse_query_string_values(value: str, options: DecodeOptions) -> t.Dict[str
         # (typically produced by comma splitting), preserving list-of-lists semantics.
         if bracket_array_assignment and isinstance(val, (list, tuple)):
             val = [val]
+
+        # Logged before soft comma-overflow promotion below, since later duplicates grow that object in place.
+        if log is not None:
+            log.append((key, val))
+
         if options.comma and isinstance(val, (list, tuple)) and len(val) > options.list_limit:
             if options.raise_on_limit_exceeded:
                 raise ValueError(_list_limit_exceeded_message(options.list_limit))  # pragma: no cover - pre-split guard
@@ -585,14 +769,30 @@ def _parse_query_string_values(value: str, options: DecodeOptions) -> t.Dict[str
             )
 
         existing: bool = key in obj
+        if log is not None and not existing and not has_pair:
+            if key.endswith("[]"):
+                has_bracket_key = True
+                has_pair = key[:-2] in obj
+            elif has_bracket_key:
+                has_pair = f"{key}[]" in obj
         part_duplicates: Duplicates = Duplicates.COMBINE if bracket_array_assignment else duplicates
 
         # Combine/overwrite according to the configured duplicates policy.
         if existing and part_duplicates == Duplicates.COMBINE:
             # The callback container graph is copied together after parsing.
-            obj[key] = Utils.combine(obj[key], val, options, _copy_appended_values=False)
+            obj[key] = Utils.combine(
+                obj[key],
+                val,
+                options,
+                _copy_appended_values=False,
+                _own=key in combined and obj[key] is combined[key],
+            )
+            combined[key] = obj[key]
         elif not existing or part_duplicates == Duplicates.LAST:
             obj[key] = val
+
+    if has_pair and log is not None:
+        _fold_bracket_spellings(obj, log, options)
 
     # Classmethod lookups bind a new method object to the same underlying function.
     decoder_function = getattr(decoder_fn, "__func__", decoder_fn)
@@ -612,6 +812,7 @@ def _parse_object(
     values_parsed: bool,
     *,
     parse_lists: t.Optional[bool] = None,
+    _sparse_by_origin: t.Optional[t.Dict[int, SparseList]] = None,
 ) -> t.Any:
     """Fold a flat key-path chain into nested containers.
 
@@ -643,6 +844,9 @@ def _parse_object(
     parse_lists_enabled: bool = options.parse_lists if parse_lists is None else parse_lists
     current_list_length: int = 0
 
+    if isinstance(val, list) and _sparse_by_origin:
+        val = _sparse_by_origin.get(id(val), val)
+
     # If the chain ends with an empty list marker `[]`, check whether the joined parent segments form a
     # canonical non-negative numeric index into a list/tuple `val` (matching Node `qs` `lib/parse.js`,
     # independent of `parse_lists`). Measure length for `list`/`tuple` (element count) and `str`
@@ -651,24 +855,43 @@ def _parse_object(
     if bool(chain) and chain[-1] == "[]":
         parent_key: t.Optional[int] = parse_canonical_index("".join(chain[0:-1]))
 
-        if parent_key is not None and isinstance(val, (list, tuple)) and 0 <= parent_key < len(val):
+        if parent_key is not None and isinstance(val, (list, tuple, SparseList)) and 0 <= parent_key < len(val):
             entry: t.Any = val[parent_key]
-            if isinstance(entry, (list, tuple)):
+            if isinstance(entry, list) and _sparse_by_origin:
+                entry = _sparse_by_origin.get(id(entry), entry)
+            if isinstance(entry, (list, tuple, SparseList)):
                 current_list_length = len(entry)
             elif isinstance(entry, str):
                 current_list_length = sum(2 if ord(ch) > 0xFFFF else 1 for ch in entry)
 
     leaf: t.Any = val if values_parsed else _parse_array_value(val, options, current_list_length)
+    if leaf is not val and isinstance(leaf, list) and len(leaf) > options.list_limit:
+        # A comma-split value (object input) past the limit becomes an overflow mapping, as in a query string.
+        leaf = CommaOverflowDict({str(idx): item for idx, item in enumerate(leaf)}, max_index=len(leaf) - 1)
 
     # Walk the chain from the leaf to the root, building nested containers on the way out.
     i: int
     for i in reversed(range(len(chain))):
-        obj: t.Optional[t.Union[t.Dict[str, t.Any], t.List[t.Any]]]
+        obj: t.Optional[t.Union[t.Dict[str, t.Any], t.List[t.Any], SparseList]]
         root: str = chain[i]
 
         if root == "[]" and parse_lists_enabled:
+            # An inner `a[5]` is already detached (`origin is None`); a promoted alias keeps `c[]` snapshot semantics
+            # without materializing holes, while still enforcing `list_limit` on its length.
             if Utils.is_overflow(leaf):
                 obj = leaf
+            elif isinstance(leaf, SparseList):
+                if len(leaf) > options.list_limit:
+                    if options.raise_on_limit_exceeded:
+                        raise ValueError(_list_limit_exceeded_message(options.list_limit))
+                    obj = OverflowDict({str(idx): x for idx, x in leaf.items()}, max_index=len(leaf) - 1)
+                elif leaf.origin is not None or leaf.conflict:
+                    # Detach a promoted/conflict list with ordinary list semantics, matching dense `list(leaf)`.
+                    snapshot: SparseList = copy.copy(leaf)
+                    snapshot.conflict = False
+                    obj = snapshot
+                else:
+                    obj = leaf
             elif options.allow_empty_lists and (leaf == "" or (options.strict_null_handling and leaf is None)):
                 obj = []
             else:
@@ -700,8 +923,8 @@ def _parse_object(
                 obj = {"0": leaf}
             elif index is not None and root != decoded_root and parse_lists_enabled:
                 if index < options.list_limit:
-                    obj = [UNDEFINED for _ in range(index + 1)]
-                    obj[index] = leaf
+                    # The holes before `index` are not materialized: see `SparseList`.
+                    obj = [leaf] if index == 0 else SparseList.single(index, leaf)
                 elif options.raise_on_limit_exceeded:
                     raise ValueError(_list_limit_exceeded_message(options.list_limit))
                 else:
@@ -723,6 +946,7 @@ def _parse_keys(
     values_parsed: bool,
     *,
     parse_lists: t.Optional[bool] = None,
+    _sparse_by_origin: t.Optional[t.Dict[int, SparseList]] = None,
 ) -> t.Any:
     """Split a full key string into segments and dispatch to ``_parse_object``.
 
@@ -738,4 +962,6 @@ def _parse_keys(
         strict_depth=options.strict_depth,
     )
 
-    return _parse_object(keys, val, options, values_parsed, parse_lists=parse_lists)
+    return _parse_object(
+        keys, val, options, values_parsed, parse_lists=parse_lists, _sparse_by_origin=_sparse_by_origin
+    )
