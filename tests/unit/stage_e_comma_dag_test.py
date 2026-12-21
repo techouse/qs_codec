@@ -616,9 +616,18 @@ class TestStageECommaDag:
         assert nested_results == ["b=N"]
 
     @pytest.mark.parametrize("row_type", [UntrustedList, list])
-    def test_removed_date_is_collectible_before_visiting_weak_proxy(self, row_type: type) -> None:
+    @pytest.mark.parametrize("temporary_type", [False, True], ids=["instance", "class-cycle"])
+    def test_removed_date_is_collectible_before_visiting_weak_proxy(self, row_type: type, temporary_type: bool) -> None:
         """The first serialized date can be collected once the live iterator moves on."""
-        row = row_type([MutatingDatetime(2026, 1, 1), "skip", datetime(2028, 1, 1)])
+        row = row_type(
+            [
+                (type("TemporaryDate", (datetime,), {}) if temporary_type else MutatingDatetime)(2026, 1, 1),
+                "skip",
+                datetime(2028, 1, 1),
+            ]
+        )
+        if temporary_type:
+            type(row[0]).sample = row[0]
         row.append(proxy(row[0]))
         calls: t.List[int] = []
 
@@ -628,6 +637,8 @@ class TestStageECommaDag:
                 del row[0]
             elif value.year == 2028:
                 gc.collect()
+                if temporary_type:
+                    gc.collect()
             return str(value.year)
 
         opts = EncodeOptions(list_format=ListFormat.COMMA, encode_values_only=True, serialize_date=serialize_date)
@@ -636,11 +647,22 @@ class TestStageECommaDag:
         assert calls == [2026, 2028]
 
     @pytest.mark.parametrize("row_type", [UntrustedList, list])
-    def test_collected_date_can_mutate_sibling_before_its_second_visit(self, row_type: type) -> None:
+    @pytest.mark.parametrize("temporary_type", [False, True], ids=["instance", "class"])
+    def test_collected_date_can_mutate_sibling_before_its_second_visit(
+        self, row_type: type, temporary_type: bool
+    ) -> None:
         """A weakref callback can append a date that the resumed walk must serialize."""
         sibling = ["x"] * 150
-        row = row_type([sibling, MutatingDatetime(2026, 1, 1), "skip", datetime(2028, 1, 1), sibling])
-        watched = ref(row[1], lambda _: sibling.append(datetime(2030, 1, 1)))
+        row = row_type(
+            [
+                sibling,
+                (type("TemporaryDate", (datetime,), {}) if temporary_type else MutatingDatetime)(2026, 1, 1),
+                "skip",
+                datetime(2028, 1, 1),
+                sibling,
+            ]
+        )
+        watched = ref(type(row[1]) if temporary_type else row[1], lambda _: sibling.append(datetime(2030, 1, 1)))
         calls: t.List[int] = []
 
         def serialize_date(value: datetime) -> str:
@@ -658,6 +680,47 @@ class TestStageECommaDag:
         # The first visit kept the original sibling, whose new raw datetime renders empty.
         assert output == "a=" + "%2C".join(["x"] * 150 + ["", "2026", "2028"] + ["x"] * 150 + ["2030"])
         assert watched() is None
+
+    @pytest.mark.parametrize("row_type", [UntrustedList, list])
+    @pytest.mark.parametrize("next_child", [False, True], ids=["before-pop", "after-pop"])
+    def test_handoff_preserves_completed_child_lifetime(self, row_type: type, next_child: bool) -> None:
+        """A completed cyclic child can be collected after another child finishes."""
+
+        class Anchor:
+            pass
+
+        sibling: t.List[datetime] = []
+        row = row_type([[], datetime(2026, 1, 1), "skip"])
+        if next_child:
+            row.append([])
+        row.extend([datetime(2028, 1, 1), sibling])
+        row[0].append(row[0])
+        watched = None
+        calls: t.List[int] = []
+
+        def serialize_date(value: datetime) -> str:
+            nonlocal watched
+            calls.append(value.year)
+            if value.year == 2026:
+                anchor = Anchor()
+                row[0].append(anchor)
+                watched = ref(anchor, lambda _: sibling.append(datetime(2030, 1, 1)))
+                del row[0]
+            elif value.year == 2028:
+                gc.collect()
+                gc.collect()
+            return str(value.year)
+
+        opts = EncodeOptions(list_format=ListFormat.COMMA, encode_values_only=True, serialize_date=serialize_date)
+        output = encode({"a": [row]}, opts)
+        assert watched is not None
+        if next_child:
+            assert output == "a=%2C2026%2C%2C2028%2C2030"
+            assert calls == [2026, 2028, 2030]
+            assert watched() is None
+        else:
+            assert output == "a=%2C2026%2C2028%2C"
+            assert calls == [2026, 2028]
 
     def test_custom_subclasses_and_datetime_subclass_invalidate_and_taint_ancestors(self) -> None:
         """Custom list/tuple/datetime subclasses are never cached and invalidate sibling caches."""
@@ -724,15 +787,15 @@ class TestStageECommaDag:
             == "a=a%2Cb%2C,a%2Cb%2C"
         )
 
-        # The first visit is eligible for caching before the exact datetime invalidates the walk.
+        # Reuse the cached sibling once before the exact datetime invalidates the walk.
         clean_sib = ["k"] * 127
         exact_dt = datetime(2026, 5, 6, 7, 8, 9, tzinfo=timezone.utc)
         out_mixed = encode(
-            {"a": [[clean_sib, exact_dt, clean_sib]]},
+            {"a": [[clean_sib, clean_sib, exact_dt, clean_sib]]},
             EncodeOptions(list_format=ListFormat.COMMA, encode_values_only=True),
         )
         expected_sib = "%2C".join(clean_sib)
-        assert out_mixed == f"a={expected_sib}%2C2026-05-06T07%3A08%3A09%2B00%3A00%2C{expected_sib}"
+        assert out_mixed == f"a={expected_sib}%2C{expected_sib}%2C2026-05-06T07%3A08%3A09%2B00%3A00%2C{expected_sib}"
 
         # Custom list subclass with nested list, self-cycle, and datetime exercises untrusted branch fully.
         nested_dt = datetime(2026, 3, 4, tzinfo=timezone.utc)
