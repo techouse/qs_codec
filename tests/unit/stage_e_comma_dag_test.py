@@ -5,6 +5,7 @@ from __future__ import annotations
 import typing as t
 from collections import namedtuple
 from datetime import datetime, timezone
+from importlib import import_module
 
 import pytest
 
@@ -239,9 +240,8 @@ class TestStageECommaDag:
         prepared_mut_big = _serialize_nested_dates([s_mut_big, mut_big, s_mut_big], lambda dt: f"M{dt.year}")
         assert prepared_mut_big[2] == ["k"] * 130 + ["M2027"]
 
-    def test_astra_h1_custom_tzinfo_and_h2_dynamic_class_hooks_and_m1_cache_release(self) -> None:
-        """Custom tzinfo, dynamic __class__ descriptors, and post-prep cache release match parent exactly."""
-        import sys
+    def test_custom_tzinfo_and_dynamic_class_hooks(self) -> None:
+        """Custom tzinfo and dynamic __class__ descriptors match baseline behavior."""
         from collections import UserList
         from datetime import timedelta, tzinfo
 
@@ -353,40 +353,15 @@ class TestStageECommaDag:
         assert st.cache_disabled is True
         assert not st.clean
 
-        # M1: Strong references in _CommaDatePrepState are released BEFORE encoder/later filters run
-        big_clean: t.List[t.Any] = ["x"] * 150
-        inner_holder: t.List[t.Any] = [big_clean, big_clean]
-        base_refcount = sys.getrefcount(big_clean)
-        refcounts_during_sibling: t.List[int] = []
-        payload: t.Dict[str, t.Any] = {"a": inner_holder, "b": "later"}
-
-        def check_release(prefix: str, value: t.Any) -> t.Any:
-            if prefix == "b":
-                # Drop caller references; if _CommaDatePrepState leaked strong refs, refcount stays inflated.
-                payload.pop("a", None)
-                inner_holder.clear()
-                refcounts_during_sibling.append(sys.getrefcount(big_clean))
-            return value
-
-        encode(
-            payload,
-            EncodeOptions(
-                list_format=ListFormat.COMMA,
-                encode_values_only=True,
-                filter=check_release,
-                encoder=lambda _v, _c, _f: ".",
-            ),
-        )
-        assert refcounts_during_sibling == [base_refcount - 2]
-
         # Cover cache hit while parent frame already materialized (entries is not None) due to earlier cycle
         cyc_item: t.List[t.Any] = ["c"]
         cyc_item.append(cyc_item)
+        cyc_item.append("tail")
         shared_big: t.List[t.Any] = ["y"] * 150
         mixed_holder: t.List[t.Any] = [cyc_item, shared_big, shared_big]
         res_mixed = _serialize_nested_dates(mixed_holder, lambda dt: dt.isoformat())
         assert isinstance(res_mixed, list)
-        assert res_mixed[0] == ["c", ""]
+        assert res_mixed[0] == ["c", "", "tail"]
         assert res_mixed[1] is shared_big
         assert res_mixed[2] is shared_big
 
@@ -473,6 +448,56 @@ class TestStageECommaDag:
         )
         assert flip_obj.isoformat_called is False
         assert flip_obj.reads >= 2
+
+    def test_comma_prep_releases_cache_before_rendering_and_later_filter(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Check retained cache entries directly, regardless of interpreter GC timing."""
+        from qs_codec.encode import _CommaDatePrepState
+
+        clean_child = ["x"] * 150
+        prepared_child: t.Optional[t.List[str]] = None
+        invalidations: t.List[t.Tuple[_CommaDatePrepState, bool]] = []
+        checked: t.List[str] = []
+
+        class RecordingState(_CommaDatePrepState):
+            def invalidate(self) -> None:
+                invalidations.append(
+                    (self, prepared_child is not None and self.clean.get(id(prepared_child)) is prepared_child)
+                )
+                super().invalidate()
+
+        monkeypatch.setattr(import_module("qs_codec.encode"), "_CommaDatePrepState", RecordingState)
+
+        def check_release(stage: str) -> None:
+            assert len(invalidations) == 1
+            state, had_child = invalidations[0]
+            assert had_child
+            assert state.cache_disabled and not state.clean
+            checked.append(stage)
+
+        def render(value: t.Any, _c: t.Any, _f: t.Any) -> str:
+            if value is prepared_child:
+                check_release("encoder")
+            return "."
+
+        def filter_value(prefix: str, value: t.Any) -> t.Any:
+            nonlocal prepared_child
+            if prefix == "":
+                prepared_child = value["a"][0]
+                assert value["a"][1] is prepared_child
+            elif prefix == "b":
+                check_release("filter")
+            return value
+
+        assert (
+            encode(
+                {"a": [clean_child, clean_child], "b": "later"},
+                EncodeOptions(
+                    list_format=ListFormat.COMMA, encode_values_only=True, filter=filter_value, encoder=render
+                ),
+            )
+            == "a=.,.&b=."
+        )
+        assert checked == ["encoder", "encoder", "filter"]
 
     def test_callback_mutations_remove_replace_cycle_deepen_another_date_ancestor_throw_reentrant(self) -> None:
         """All callback mutation, throw, and re-entrant encode scenarios preserve exact semantics."""
