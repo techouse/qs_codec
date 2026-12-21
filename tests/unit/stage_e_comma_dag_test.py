@@ -216,9 +216,9 @@ class TestStageECommaDag:
         assert prepared[1] == "T1"
         assert prepared[2] == ["T2"]
 
-        # Above cache work threshold (>= 16 elements): s definitely enters cache on visit #1,
+        # Above cache work threshold (>= 128 elements): s definitely enters cache on visit #1,
         # then callback appends a date and visit #2 MUST observe the mutation (no stale cache hit!).
-        s_cached: t.List[t.Any] = ["k"] * 20
+        s_cached: t.List[t.Any] = ["k"] * 130
         calls_cached: t.List[int] = []
 
         def sd_cached(dt: datetime) -> str:
@@ -231,13 +231,164 @@ class TestStageECommaDag:
         assert calls_cached == [2026, 2027]
         assert prepared_cached[0] is s_cached
         assert prepared_cached[1] == "C1"
-        assert prepared_cached[2] == ["k"] * 20 + ["C2"]
+        assert prepared_cached[2] == ["k"] * 130 + ["C2"]
 
-        # Clean 20-element sibling cached then invalidated by mutating custom list subclass.
-        s_mut_big: t.List[t.Any] = ["k"] * 20
-        mut_big = MutatingList(["m"], lambda: s_mut_big.append(d2) if len(s_mut_big) == 20 else None)
+        # Clean 130-element sibling cached then invalidated by mutating custom list subclass.
+        s_mut_big: t.List[t.Any] = ["k"] * 130
+        mut_big = MutatingList(["m"], lambda: s_mut_big.append(d2) if len(s_mut_big) == 130 else None)
         prepared_mut_big = _serialize_nested_dates([s_mut_big, mut_big, s_mut_big], lambda dt: f"M{dt.year}")
-        assert prepared_mut_big[2] == ["k"] * 20 + ["M2027"]
+        assert prepared_mut_big[2] == ["k"] * 130 + ["M2027"]
+
+    def test_astra_h1_custom_tzinfo_and_h2_dynamic_class_hooks_and_m1_cache_release(self) -> None:
+        """Custom tzinfo, dynamic __class__ descriptors, and post-prep cache release match parent exactly."""
+        import sys
+        from collections import UserList
+        from datetime import timedelta, tzinfo
+
+        from qs_codec.encode import _CommaDatePrepState
+
+        # H1: Custom tzinfo whose utcoffset() mutates both ancestor prefix and a cached sibling
+        s_tz: t.List[t.Any] = ["x"] * 130
+        a_tz: t.List[t.Any] = ["orig"]
+
+        class MutatingZone(tzinfo):
+            """Timezone whose utcoffset mutates sibling and ancestor."""
+
+            def utcoffset(self, dt: t.Optional[datetime]) -> timedelta:
+                """Mutate ancestor slot 0 and append a date to sibling."""
+                a_tz[0] = "MUTATED"
+                if len(s_tz) == 130:
+                    s_tz.append(datetime(2027, 1, 1))
+                return timedelta(0)
+
+            def dst(self, dt: t.Optional[datetime]) -> timedelta:
+                """Return zero DST offset."""
+                return timedelta(0)
+
+            def tzname(self, dt: t.Optional[datetime]) -> str:
+                """Return static zone name."""
+                return "MZ"
+
+        a_tz.append(datetime(2026, 1, 1, tzinfo=MutatingZone()))
+        out_tz = encode(
+            {"a": [s_tz, a_tz, s_tz]},
+            EncodeOptions(list_format=ListFormat.COMMA, encode_values_only=True),
+        )
+        assert "orig%2C2026-01-01T00%3A00%3A00%2B00%3A00" in out_tz
+        assert "MUTATED" not in out_tz
+        assert out_tz.endswith("2027-01-01T00%3A00%3A00")
+
+        # H2a: Dynamic __class__ property clearing the open list must not raise IndexError
+        a_clear: t.List[t.Any] = []
+
+        class ClearingProxy:
+            """Proxy object whose __class__ clears the enclosing list."""
+
+            @property
+            def __class__(self) -> type:
+                """Clear the enclosing list on dynamic classification."""
+                a_clear.clear()
+                return ClearingProxy
+
+        a_clear.extend([ClearingProxy(), 1])
+        assert (
+            encode(
+                {"a": [a_clear]},
+                EncodeOptions(list_format=ListFormat.COMMA, encode_values_only=True, encoder=lambda *_: "."),
+            )
+            == "a=."
+        )
+
+        # H2b: Dynamic __class__ property inside a 130-item list must NOT be skipped on repeat
+        class CountingProxy:
+            """Proxy object counting __class__ accesses."""
+
+            reads = 0
+
+            @property
+            def __class__(self) -> type:
+                """Increment read counter."""
+                CountingProxy.reads += 1
+                return CountingProxy
+
+        p_list: t.List[t.Any] = ["x"] * 130 + [CountingProxy()]
+        encode(
+            {"a": [p_list, p_list]},
+            EncodeOptions(list_format=ListFormat.COMMA, encode_values_only=True, encoder=lambda *_: "."),
+        )
+        assert CountingProxy.reads >= 4
+
+        # H2c: Outer dispatch dynamic __class__ hook mutating cached sibling [s, p, s]
+        s_outer: t.List[t.Any] = ["x"] * 130
+        outer_reads = 0
+
+        class OuterMutatingProxy:
+            """Proxy whose second __class__ read appends a datetime to a cached sibling."""
+
+            @property
+            def __class__(self) -> type:
+                """Append a date on second read (after top-level datetime pass)."""
+                nonlocal outer_reads
+                outer_reads += 1
+                if outer_reads == 2:
+                    s_outer.append(datetime(2027, 1, 1))
+                return OuterMutatingProxy
+
+        captured_outer: t.List[t.Any] = []
+        encode(
+            {"a": [s_outer, OuterMutatingProxy(), s_outer]},
+            EncodeOptions(
+                list_format=ListFormat.COMMA,
+                encode_values_only=True,
+                encoder=lambda v, _c, _f: (captured_outer.append(v), ".")[1],
+            ),
+        )
+        assert captured_outer[2][-1] == "2027-01-01T00:00:00"
+
+        # H2d: Opaque custom container (UserList / generator) taints ancestor and is never cached
+        ul = UserList(["x"])
+        parent_ul: t.List[t.Any] = ["x"] * 130 + [ul]
+        st = _CommaDatePrepState()
+        _serialize_nested_dates(parent_ul, lambda dt: dt.isoformat(), st)
+        assert st.cache_disabled is True
+        assert not st.clean
+
+        # M1: Strong references in _CommaDatePrepState are released BEFORE encoder/later filters run
+        big_clean: t.List[t.Any] = ["x"] * 150
+        inner_holder: t.List[t.Any] = [big_clean, big_clean]
+        base_refcount = sys.getrefcount(big_clean)
+        refcounts_during_sibling: t.List[int] = []
+        payload: t.Dict[str, t.Any] = {"a": inner_holder, "b": "later"}
+
+        def check_release(prefix: str, value: t.Any) -> t.Any:
+            if prefix == "b":
+                # Drop caller references; if _CommaDatePrepState leaked strong refs, refcount stays inflated.
+                payload.pop("a", None)
+                inner_holder.clear()
+                refcounts_during_sibling.append(sys.getrefcount(big_clean))
+            return value
+
+        encode(
+            payload,
+            EncodeOptions(
+                list_format=ListFormat.COMMA,
+                encode_values_only=True,
+                filter=check_release,
+                encoder=lambda _v, _c, _f: ".",
+            ),
+        )
+        assert refcounts_during_sibling == [base_refcount - 2]
+
+        # Cover cache hit while parent frame already materialized (entries is not None) due to earlier cycle
+        cyc_item: t.List[t.Any] = ["c"]
+        cyc_item.append(cyc_item)
+        shared_big: t.List[t.Any] = ["y"] * 150
+        mixed_holder: t.List[t.Any] = [cyc_item, shared_big, shared_big]
+        res_mixed = _serialize_nested_dates(mixed_holder, lambda dt: dt.isoformat())
+        assert isinstance(res_mixed, list)
+        assert res_mixed[0] == ["c", ""]
+        assert res_mixed[1] is shared_big
+        assert res_mixed[2] is shared_big
 
     def test_callback_mutations_remove_replace_cycle_deepen_another_date_ancestor_throw_reentrant(self) -> None:
         """All callback mutation, throw, and re-entrant encode scenarios preserve exact semantics."""

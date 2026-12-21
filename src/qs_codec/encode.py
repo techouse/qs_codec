@@ -312,8 +312,8 @@ def _pop_current_node(state: CycleState, node_key: t.Any) -> None:
         del state.entries[key_id]
 
 
-_default_serialize_date: t.Callable[[datetime], str] = EncodeUtils.serialize_date
-_MIN_CACHE_SUBTREE_WORK: int = 16
+_INERT_COMMA_SCALAR_TYPES: t.FrozenSet[t.Type[t.Any]] = frozenset({str, int, float, bool, bytes, type(None)})
+_MIN_CACHE_SUBTREE_WORK: int = 128
 
 
 class _CommaDatePrepState:
@@ -328,22 +328,45 @@ class _CommaDatePrepState:
         self.cache_disabled: bool = False
 
     def invalidate(self) -> None:
-        """Disable memoisation for the remainder of the current COMMA walk."""
+        """Disable memoisation and release cached references immediately."""
         self.cache_disabled = True
         if self.clean:
             self.clean.clear()
 
 
-def _is_trusted_comma_sequence(value: t.Any) -> bool:
-    value_type = type(value)
-    return value_type is list or value_type is tuple
-
-
 def _materialize_open_date_frames(stack: t.List[t.List[t.Any]]) -> None:
     """Snapshot already-accepted prefixes of lazy frames before running user code."""
     for open_frame in stack:
-        if open_frame[5] is None:
-            open_frame[5] = list(open_frame[0][: open_frame[4]])
+        if open_frame[2] is None:
+            open_frame[2] = list(open_frame[0][: open_frame[5]])
+
+
+def _serialize_comma_items_dates(
+    comma_items: t.List[t.Any],
+    serialize_date: t.Union[t.Callable[[datetime], t.Optional[str]], str],
+) -> t.List[t.Any]:
+    """Prepare nested dates across top-level comma items with strictly scoped cache lifetime."""
+    state = _CommaDatePrepState()
+    inert_types = _INERT_COMMA_SCALAR_TYPES
+    list_or_tuple = (list, tuple)
+    result: t.List[t.Any] = []
+    try:
+        for item in comma_items:
+            item_type = type(item)
+            if item_type is list or item_type is tuple:
+                result.append(_serialize_nested_dates(item, serialize_date, state))
+            elif item_type in inert_types:
+                result.append(item)
+            else:
+                if not state.cache_disabled:
+                    state.invalidate()
+                if isinstance(item, list_or_tuple):
+                    result.append(_serialize_nested_dates(item, serialize_date, state))
+                else:
+                    result.append(item)
+        return result
+    finally:
+        state.invalidate()
 
 
 def _serialize_nested_dates(
@@ -358,190 +381,152 @@ def _serialize_nested_dates(
 
     Trusted exact ``list``/``tuple`` subgraphs that finish acyclic, unchanged, and free of user-code interactions are
     memoised by object identity for the lifetime of the preparation pass only (when subtree work reaches the threshold
-    that amortises dictionary overhead). Any user callback or untrusted sequence subclass invalidates the cache
-    immediately so mutations to previously visited siblings are always observed.
+    that amortises dictionary overhead). Any date formatting, untrusted sequence subclass, or non-inert object that
+    requires dynamic ``isinstance`` classification snapshots open prefixes and invalidates the cache immediately so
+    mutations to previously visited siblings or open ancestors are always observed.
     """
-    state: _CommaDatePrepState = _state if _state is not None else _CommaDatePrepState()
+    owns_state: bool = _state is None
+    state: _CommaDatePrepState = _CommaDatePrepState() if _state is None else _state
     clean = state.clean
     root_id: int = id(value)
     if not state.cache_disabled and root_id in clean:
         return value
 
-    root_trusted: bool = _is_trusted_comma_sequence(value)
-    if not root_trusted:
+    root_type = type(value)
+    root_trusted: bool = root_type is list or root_type is tuple
+    if not root_trusted and not state.cache_disabled:
         state.invalidate()
 
     root_cacheable: bool = root_trusted and not state.cache_disabled
     active: t.Set[int] = {root_id}
-    # Frame layout: [source, source_id, trusted, iterator, index, entries, changed, cacheable, work]
+    # Frame layout: [source, iterator, entries_or_None, changed, cacheable, accepted_count, work, source_id]
     stack: t.List[t.List[t.Any]] = [
-        [
-            value,
-            root_id,
-            root_trusted,
-            None if root_trusted else iter(value),
-            0,
-            None if root_cacheable else [],
-            False,
-            root_cacheable,
-            1,
-        ]
+        [value, iter(value), None if root_cacheable else [], False, root_cacheable, 0, 1, root_id]
     ]
+    inert_types = _INERT_COMMA_SCALAR_TYPES
     list_or_tuple = (list, tuple)
-    default_sd = _default_serialize_date
+    min_work = _MIN_CACHE_SUBTREE_WORK
 
-    while True:
-        frame = stack[-1]
-        source = frame[0]
-        idx: int = frame[4]
-        entries: t.Optional[t.List[t.Any]] = frame[5]
+    try:
+        while True:
+            frame = stack[-1]
+            entries: t.Optional[t.List[t.Any]] = frame[2]
+            accepted: int = frame[5]
+            work: int = frame[6]
 
-        if frame[2]:
-            source_len: int = len(source)
-            while idx < source_len:
-                entry = source[idx]
+            for entry in frame[1]:
                 entry_type = type(entry)
-                if entry_type is str or entry_type is int or entry is None or entry_type is float or entry_type is bool:
+                if entry_type in inert_types:
                     if entries is not None:
                         entries.append(entry)
-                    idx += 1
-                    frame[8] += 1
+                    accepted += 1
+                    work += 1
                     continue
-                if entry_type is list or entry_type is tuple or isinstance(entry, list_or_tuple):
-                    frame[4] = idx
+
+                if entry_type is list or entry_type is tuple:
                     entry_id: int = id(entry)
                     if entry_id in active:
                         if entries is None:
-                            entries = list(source[:idx])
-                            frame[5] = entries
+                            entries = list(frame[0][:accepted])
+                            frame[2] = entries
                         entries.append("")
-                        frame[6] = True
-                        frame[7] = False
-                        idx += 1
-                        frame[8] += 1
+                        frame[3] = True
+                        frame[4] = False
+                        accepted += 1
+                        work += 1
                         continue
                     if not state.cache_disabled and clean and entry_id in clean:
                         if entries is not None:
                             entries.append(entry)
-                        idx += 1
-                        frame[8] += _MIN_CACHE_SUBTREE_WORK
+                        accepted += 1
+                        work += min_work
                         continue
-                    child_trusted: bool = entry_type is list or entry_type is tuple
-                    if not child_trusted:
-                        if not state.cache_disabled:
-                            _materialize_open_date_frames(stack)
-                            state.invalidate()
-                            entries = frame[5]
-                        frame[7] = False
-                    child_cacheable: bool = child_trusted and not state.cache_disabled
+                    frame[5] = accepted
+                    frame[6] = work
+                    child_cacheable: bool = not state.cache_disabled
                     active.add(entry_id)
                     stack.append(
                         [
                             entry,
-                            entry_id,
-                            child_trusted,
-                            None if child_trusted else iter(entry),
-                            0,
+                            iter(entry),
                             None if child_cacheable else [],
                             False,
                             child_cacheable,
+                            0,
                             1,
+                            entry_id,
                         ]
                     )
                     break
-                if isinstance(entry, datetime):
-                    frame[4] = idx
-                    if not state.cache_disabled and (
-                        serialize_date is not default_sd
-                        or entry_type is not datetime  # pylint: disable=unidiomatic-typecheck
-                    ):
-                        _materialize_open_date_frames(stack)
-                        state.invalidate()
-                        entries = frame[5]
+
+                # Any non-inert, non-exact-list/tuple object (including exact datetime whose tzinfo
+                # may execute user code, datetime/list/tuple subclasses, or objects with dynamic
+                # __class__ descriptors) must snapshot accepted prefixes and invalidate the cache
+                # BEFORE dynamic classification or formatting runs.
+                frame[5] = accepted
+                frame[6] = work
+                if not state.cache_disabled:
+                    _materialize_open_date_frames(stack)
+                    state.invalidate()
+                    entries = frame[2]
+                elif entries is None:  # pragma: no cover - defensive invariant
+                    entries = list(frame[0][:accepted])
+                    frame[2] = entries
+                frame[4] = False
+                out_entries: t.List[t.Any] = t.cast(t.List[t.Any], entries)
+                entries = out_entries
+
+                if entry_type is datetime or isinstance(entry, datetime):
                     serialized: t.Any = serialize_date(entry) if callable(serialize_date) else entry.isoformat()
-                    if entries is None:
-                        entries = list(source[:idx])
-                        frame[5] = entries
-                    entries.append(serialized)
-                    frame[6] = True
-                    frame[7] = False
-                    idx += 1
-                    frame[8] += 1
-                    source_len = len(source)
+                    out_entries.append(serialized)
+                    frame[3] = True
+                    accepted += 1
+                    work += 1
                     continue
-                if entries is not None:
-                    entries.append(entry)
-                idx += 1
-                frame[8] += 1
-            else:
-                frame[4] = idx
-                done = stack.pop()
-                active.discard(done[1])
-                result: t.Union[t.List[t.Any], t.Tuple[t.Any, ...]] = done[0]
-                if done[6]:
-                    done_entries: t.List[t.Any] = done[5]
-                    result = tuple(done_entries) if isinstance(done[0], tuple) else done_entries
-                elif done[7] and not state.cache_disabled and done[8] >= _MIN_CACHE_SUBTREE_WORK:
-                    clean[done[1]] = done[0]
-                if not stack:
-                    return result
-                parent = stack[-1]
-                parent[8] += done[8]
-                if done[6] or result is not done[0]:
-                    if parent[5] is None:
-                        parent[5] = list(parent[0][: parent[4]])
-                    parent[5].append(result)
-                    parent[6] = True
-                    parent[7] = False
-                else:
-                    if parent[5] is not None:
-                        parent[5].append(result)
-                    if not done[7]:
-                        parent[7] = False
-                parent[4] += 1
-        else:
-            for entry in frame[3]:
+
                 if isinstance(entry, list_or_tuple):
                     entry_id = id(entry)
                     if entry_id in active:
-                        frame[5].append("")
-                        frame[6] = True
+                        out_entries.append("")
+                        frame[3] = True
+                        accepted += 1
+                        work += 1
                         continue
-                    child_trusted = _is_trusted_comma_sequence(entry)
                     active.add(entry_id)
-                    stack.append(
-                        [
-                            entry,
-                            entry_id,
-                            child_trusted,
-                            None if child_trusted else iter(entry),
-                            0,
-                            [],
-                            False,
-                            False,
-                            1,
-                        ]
-                    )
+                    stack.append([entry, iter(entry), [], False, False, 0, 1, entry_id])
                     break
-                if isinstance(entry, datetime):
-                    frame[5].append(serialize_date(entry) if callable(serialize_date) else entry.isoformat())
-                    frame[6] = True
-                else:
-                    frame[5].append(entry)
+
+                out_entries.append(entry)
+                accepted += 1
+                work += 1
             else:
                 done = stack.pop()
-                active.discard(done[1])
-                result = tuple(done[5]) if done[6] and isinstance(done[0], tuple) else (done[5] if done[6] else done[0])
+                active.discard(done[7])
+                result: t.Union[t.List[t.Any], t.Tuple[t.Any, ...]] = done[0]
+                if done[3]:
+                    done_entries: t.List[t.Any] = done[2]
+                    result = tuple(done_entries) if isinstance(done[0], tuple) else done_entries
+                elif done[4] and not state.cache_disabled and work >= min_work:
+                    clean[done[7]] = done[0]
                 if not stack:
                     return result
                 parent = stack[-1]
-                if done[6]:
-                    parent[5].append(result)
-                    parent[6] = True
+                parent[6] += work
+                if done[3] or result is not done[0]:
+                    if parent[2] is None:
+                        parent[2] = list(parent[0][: parent[5]])
+                    parent[2].append(result)
+                    parent[3] = True
+                    parent[4] = False
                 else:
-                    parent[5].append(result)
-                parent[7] = False
-                parent[4] += 1
+                    if parent[2] is not None:
+                        parent[2].append(result)
+                    if not done[4]:
+                        parent[4] = False
+                parent[5] += 1
+    finally:
+        if owns_state:
+            state.invalidate()
 
 
 def _join_nested_list(items: t.Union[t.List[t.Any], t.Tuple[t.Any, ...]], leaf_text: t.Callable[[t.Any], str]) -> str:
@@ -1191,15 +1176,7 @@ def _encode(
 
                 # Each item is encoded on its own and the separator is a literal comma, as in Node qs 6.17.2. The
                 # encoder is given the item itself; the default one joins a nested list, so its commas are encoded.
-                comma_prep_state = _CommaDatePrepState()
-                comma_values: t.List[t.Any] = [
-                    (
-                        _serialize_nested_dates(item, frame.serialize_date, comma_prep_state)
-                        if isinstance(item, (list, tuple))
-                        else item
-                    )
-                    for item in comma_items
-                ]
+                comma_values: t.List[t.Any] = _serialize_comma_items_dates(comma_items, frame.serialize_date)
                 if callable(frame.encoder):
                     obj_keys_value: str = ",".join(
                         "" if item is None else str(frame.encoder(item, frame.charset, frame.format))
