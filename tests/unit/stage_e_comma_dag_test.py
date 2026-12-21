@@ -1,0 +1,456 @@
+"""Regression and invariant tests for Stage E PY-M13 (COMMA shared-sublist preprocessing)."""
+
+from __future__ import annotations
+
+import typing as t
+from collections import namedtuple
+from datetime import datetime, timezone
+
+import pytest
+
+from qs_codec import EncodeOptions, ListFormat, encode
+from qs_codec.encode import _serialize_nested_dates
+
+
+def _make_dag(depth: int, leaf: t.Any = "x") -> t.List[t.Any]:
+    node: t.List[t.Any] = [leaf]
+    for _ in range(depth):
+        node = [node, node]
+    return node
+
+
+class CountingList(list):
+    """Custom list subclass that tracks every __iter__ invocation."""
+
+    def __init__(self, items: t.Iterable[t.Any] = ()) -> None:
+        """Initialize the counting list with optional elements."""
+        super().__init__(items)
+        self.iter_calls = 0
+
+    def __iter__(self) -> t.Iterator[t.Any]:
+        """Count iteration and delegate to list.__iter__."""
+        self.iter_calls += 1
+        return super().__iter__()
+
+
+class CountingTuple(tuple):
+    """Custom tuple subclass that tracks every __iter__ invocation."""
+
+    iter_calls: int = 0
+
+    def __iter__(self) -> t.Iterator[t.Any]:
+        """Count iteration and delegate to tuple.__iter__."""
+        self.iter_calls += 1
+        return super().__iter__()
+
+
+class MutatingList(list):
+    """Custom list subclass whose __iter__ mutates an external target list."""
+
+    def __init__(self, items: t.Iterable[t.Any], on_iter: t.Callable[[], None]) -> None:
+        """Initialize the mutating list with an iteration hook."""
+        super().__init__(items)
+        self._on_iter = on_iter
+
+    def __iter__(self) -> t.Iterator[t.Any]:
+        """Invoke the mutation hook before delegating to list.__iter__."""
+        self._on_iter()
+        return super().__iter__()
+
+
+class MutatingDatetime(datetime):
+    """datetime subclass whose isoformat() mutates a sibling container."""
+
+    on_isoformat: t.ClassVar[t.Optional[t.Callable[[], None]]] = None
+
+    def isoformat(self, sep: str = "T", timespec: str = "auto") -> str:
+        """Invoke the isoformat hook before delegating to datetime.isoformat."""
+        cb = type(self).on_isoformat
+        if cb is not None:
+            cb()
+        return super().isoformat(sep=sep, timespec=timespec)
+
+
+class TestStageECommaDag:
+    """Stage E PY-M13 COMMA DAG preprocessing invariants."""
+
+    def test_clean_shared_dag_linear_depth_and_original_identity(self) -> None:
+        """Clean shared list/tuple DAGs stay linear and preserve original identity."""
+        # Depth 40 would require 2^41 - 1 (~2.2 trillion) visits without memoisation.
+        dag = _make_dag(40)
+        received: t.List[t.Any] = []
+
+        def const_encoder(v: t.Any, _c: t.Any, _f: t.Any) -> str:
+            received.append(v)
+            return "."
+
+        out = encode(
+            {"a": [dag]},
+            EncodeOptions(list_format=ListFormat.COMMA, encode_values_only=True, encoder=const_encoder),
+        )
+        assert out == "a=."
+        assert len(received) == 1
+        assert received[0] is dag
+
+        # Tuple DAG also preserves exact identity.
+        tup: t.Tuple[t.Any, ...] = ("x",)
+        for _ in range(40):
+            tup = (tup, tup)
+        received.clear()
+        out_tup = encode(
+            {"a": [tup]},
+            EncodeOptions(list_format=ListFormat.COMMA, encode_values_only=True, encoder=const_encoder),
+        )
+        assert out_tup == "a=."
+        assert received[0] is tup
+
+    def test_wide_shared_child_and_equal_non_identical_lists(self) -> None:
+        """Wide repeated children and equal non-identical lists preserve object identity."""
+        child = ["x"] * 200
+        wide = [child] * 200
+        received: t.List[t.Any] = []
+
+        out = encode(
+            {"a": wide},
+            EncodeOptions(
+                list_format=ListFormat.COMMA,
+                encode_values_only=True,
+                encoder=lambda v, _c, _f: (received.append(v), ".")[1],
+            ),
+        )
+        assert len(received) == 200
+        assert all(item is child for item in received)
+        assert out == "a=" + ",".join(["."] * 200)
+
+        e1 = ["x", "y"]
+        e2 = ["x", "y"]
+        received.clear()
+        out_eq = encode(
+            {"a": [e1, e2]},
+            EncodeOptions(
+                list_format=ListFormat.COMMA,
+                encode_values_only=True,
+                encoder=lambda v, _c, _f: (received.append(v), ".")[1],
+            ),
+        )
+        assert out_eq == "a=.,."
+        assert received[0] is e1
+        assert received[1] is e2
+        assert received[0] is not received[1]
+
+    def test_shared_subgraph_containing_dates_invokes_callback_per_logical_occurrence(self) -> None:
+        """Shared subgraphs containing dates invoke serialize_date once per logical occurrence."""
+        d = datetime(2026, 1, 1, tzinfo=timezone.utc)
+        dag = _make_dag(6, leaf=d)  # 2^6 = 64 logical occurrences
+        count = 0
+
+        def ser(_dt: datetime) -> str:
+            nonlocal count
+            count += 1
+            return f"D{count}"
+
+        out = encode(
+            {"a": [dag]},
+            EncodeOptions(
+                list_format=ListFormat.COMMA,
+                encode_values_only=True,
+                serialize_date=ser,
+                encoder=lambda _v, _c, _f: ".",
+            ),
+        )
+        assert out == "a=."
+        assert count == 64
+
+    def test_astra_counterexample_mutating_sibling_append_date(self) -> None:
+        """Mutating a visited sibling during serialize_date invalidates the cache immediately."""
+        d1 = datetime(2026, 1, 1, tzinfo=timezone.utc)
+        d2 = datetime(2027, 1, 1, tzinfo=timezone.utc)
+
+        # Nested trigger: [s, [date], s]
+        s_nested: t.List[t.Any] = []
+        calls_nested: t.List[int] = []
+
+        def sd_nested(dt: datetime) -> str:
+            calls_nested.append(dt.year)
+            if len(calls_nested) == 1:
+                s_nested.append(d2)
+            return f"T{len(calls_nested)}"
+
+        out_nested = encode(
+            {"a": [s_nested, [d1], s_nested]},
+            EncodeOptions(list_format=ListFormat.COMMA, encode_values_only=True, serialize_date=sd_nested),
+        )
+        assert calls_nested == [2026, 2027]
+        assert out_nested == "a=,T1,T2"
+
+        # Top-level trigger: [s, date, s] (Python serializes top-level dates before nested lists)
+        s_top: t.List[t.Any] = []
+        calls_top: t.List[int] = []
+
+        def sd_top(dt: datetime) -> str:
+            calls_top.append(dt.year)
+            if len(calls_top) == 1:
+                s_top.append(d2)
+            return f"T{len(calls_top)}"
+
+        out_top = encode(
+            {"a": [s_top, d1, s_top]},
+            EncodeOptions(list_format=ListFormat.COMMA, encode_values_only=True, serialize_date=sd_top),
+        )
+        assert calls_top == [2026, 2027, 2027]
+        assert out_top == "a=T2,T1,T3"
+
+        # Single-root nested container: [[s, date, s]]
+        s_inner: t.List[t.Any] = []
+        calls_inner: t.List[int] = []
+
+        def sd_inner(dt: datetime) -> str:
+            calls_inner.append(dt.year)
+            if len(calls_inner) == 1:
+                s_inner.append(d2)
+            return f"T{len(calls_inner)}"
+
+        prepared = _serialize_nested_dates([s_inner, d1, s_inner], sd_inner)
+        assert calls_inner == [2026, 2027]
+        assert prepared[0] is s_inner
+        assert prepared[1] == "T1"
+        assert prepared[2] == ["T2"]
+
+        # Above cache work threshold (>= 16 elements): s definitely enters cache on visit #1,
+        # then callback appends a date and visit #2 MUST observe the mutation (no stale cache hit!).
+        s_cached: t.List[t.Any] = ["k"] * 20
+        calls_cached: t.List[int] = []
+
+        def sd_cached(dt: datetime) -> str:
+            calls_cached.append(dt.year)
+            if len(calls_cached) == 1:
+                s_cached.append(d2)
+            return f"C{len(calls_cached)}"
+
+        prepared_cached = _serialize_nested_dates([s_cached, d1, s_cached], sd_cached)
+        assert calls_cached == [2026, 2027]
+        assert prepared_cached[0] is s_cached
+        assert prepared_cached[1] == "C1"
+        assert prepared_cached[2] == ["k"] * 20 + ["C2"]
+
+        # Clean 20-element sibling cached then invalidated by mutating custom list subclass.
+        s_mut_big: t.List[t.Any] = ["k"] * 20
+        mut_big = MutatingList(["m"], lambda: s_mut_big.append(d2) if len(s_mut_big) == 20 else None)
+        prepared_mut_big = _serialize_nested_dates([s_mut_big, mut_big, s_mut_big], lambda dt: f"M{dt.year}")
+        assert prepared_mut_big[2] == ["k"] * 20 + ["M2027"]
+
+    def test_callback_mutations_remove_replace_cycle_deepen_another_date_ancestor_throw_reentrant(self) -> None:
+        """All callback mutation, throw, and re-entrant encode scenarios preserve exact semantics."""
+        d1 = datetime(2026, 1, 1, tzinfo=timezone.utc)
+        d2 = datetime(2027, 1, 1, tzinfo=timezone.utc)
+
+        # 1. Remove elements from visited sibling
+        s_rm: t.List[t.Any] = ["keep", "drop"]
+        seen_rm: t.List[t.Any] = []
+
+        def sd_rm(_dt: datetime) -> str:
+            s_rm.pop()
+            return "T"
+
+        out_rm = encode(
+            {"a": [s_rm, [d1], s_rm]},
+            EncodeOptions(
+                list_format=ListFormat.COMMA,
+                encode_values_only=True,
+                serialize_date=sd_rm,
+                encoder=lambda v, _c, _f: (seen_rm.append(list(v) if isinstance(v, list) else v), ".")[1],
+            ),
+        )
+        assert out_rm == "a=.,.,."
+        assert seen_rm == [["keep"], ["T"], ["keep"]]
+
+        # 2. Replace nested container inside visited sibling with date-holding container
+        s_rep: t.List[t.Any] = [["clean"]]
+        calls_rep = 0
+
+        def sd_rep(_dt: datetime) -> str:
+            nonlocal calls_rep
+            calls_rep += 1
+            if calls_rep == 1:
+                s_rep[0] = [d2]
+            return f"R{calls_rep}"
+
+        prepared_rep = _serialize_nested_dates([s_rep, d1, s_rep], sd_rep)
+        assert calls_rep == 2
+        assert prepared_rep[2] == [["R2"]]
+
+        # 3. Introduce a cycle into visited sibling
+        s_cyc: t.List[t.Any] = ["x"]
+
+        def sd_cyc(_dt: datetime) -> str:
+            s_cyc.append(s_cyc)
+            return "C"
+
+        prepared_cyc = _serialize_nested_dates([s_cyc, d1, s_cyc], sd_cyc)
+        assert prepared_cyc[1] == "C"
+        assert prepared_cyc[2] == ["x", ""]
+
+        # 4. Deepen previously visited sibling with nested date
+        s_deep: t.List[t.Any] = ["v"]
+        calls_deep = 0
+
+        def sd_deep(_dt: datetime) -> str:
+            nonlocal calls_deep
+            calls_deep += 1
+            if calls_deep == 1:
+                s_deep.append([[d2]])
+            return f"P{calls_deep}"
+
+        prepared_deep = _serialize_nested_dates([s_deep, d1, s_deep], sd_deep)
+        assert calls_deep == 2
+        assert prepared_deep[2] == ["v", [["P2"]]]
+
+        # 5. Mutate active ancestor's already-visited element (must preserve pre-callback prefix)
+        anc: t.List[t.Any] = ["orig", d1, "tail"]
+
+        def sd_anc(_dt: datetime) -> str:
+            anc[0] = "MUTATED"
+            return "A"
+
+        prepared_anc = _serialize_nested_dates(anc, sd_anc)
+        assert prepared_anc == ["orig", "A", "tail"]
+
+        # 6. Callback throws exception
+        def sd_throw(_dt: datetime) -> str:
+            raise RuntimeError("boom")
+
+        with pytest.raises(RuntimeError, match="boom"):
+            encode(
+                {"a": [["clean"], [d1], ["clean"]]},
+                EncodeOptions(list_format=ListFormat.COMMA, serialize_date=sd_throw),
+            )
+
+        # 7. Nested re-entrant encode() inside callback (cache isolation)
+        nested_results: t.List[str] = []
+        inner_dag = _make_dag(25)
+
+        def sd_reentrant(_dt: datetime) -> str:
+            nested_results.append(
+                encode(
+                    {"b": [inner_dag]},
+                    EncodeOptions(
+                        list_format=ListFormat.COMMA,
+                        encode_values_only=True,
+                        encoder=lambda _v, _c, _f: "N",
+                    ),
+                )
+            )
+            return "OUTER"
+
+        out_re = encode(
+            {"a": [[d1]]},
+            EncodeOptions(list_format=ListFormat.COMMA, encode_values_only=True, serialize_date=sd_reentrant),
+        )
+        assert out_re == "a=OUTER"
+        assert nested_results == ["b=N"]
+
+    def test_custom_subclasses_and_datetime_subclass_invalidate_and_taint_ancestors(self) -> None:
+        """Custom list/tuple/datetime subclasses are never cached and invalidate sibling caches."""
+        # Custom list subclass is never cached and taints its parent.
+        cl = CountingList(["x", "y"])
+        parent_cl = [cl]
+        out_cl = encode(
+            {"a": [parent_cl, parent_cl]},
+            EncodeOptions(list_format=ListFormat.COMMA, encode_values_only=True, encoder=lambda _v, _c, _f: "."),
+        )
+        assert out_cl == "a=.,."
+        assert cl.iter_calls == 2
+
+        # Custom tuple subclass and namedtuple are never cached.
+        ct = CountingTuple(("x", "y"))
+        encode(
+            {"a": [[ct], [ct]]},
+            EncodeOptions(list_format=ListFormat.COMMA, encode_values_only=True, encoder=lambda _v, _c, _f: "."),
+        )
+        assert ct.iter_calls == 2
+
+        Pair = namedtuple("Pair", ["first", "second"])
+        pair = Pair("x", "y")
+        out_nt = encode({"a": [pair, pair]}, EncodeOptions(list_format=ListFormat.COMMA, encode_values_only=True))
+        assert out_nt == "a=x%2Cy,x%2Cy"
+
+        # Mutating custom list subclass invalidates previously cached clean sibling without serialize_date!
+        d2 = datetime(2027, 1, 1, tzinfo=timezone.utc)
+        sib: t.List[t.Any] = []
+        mut_list = MutatingList(["m"], lambda: sib.append(d2) if not sib else None)
+        prepared_mut = _serialize_nested_dates([sib, mut_list, sib], lambda dt: f"Y{dt.year}")
+        assert prepared_mut[2] == ["Y2027"]
+
+        # Mutating datetime subclass isoformat() invalidates clean sibling under default serializer!
+        sib_dt: t.List[t.Any] = []
+        sub_dt = MutatingDatetime(2026, 1, 1, tzinfo=timezone.utc)
+        MutatingDatetime.on_isoformat = lambda: sib_dt.append(d2) if not sib_dt else None
+        try:
+            out_sub_dt = encode(
+                {"a": [sib_dt, [sub_dt], sib_dt]},
+                EncodeOptions(list_format=ListFormat.COMMA, encode_values_only=True),
+            )
+        finally:
+            MutatingDatetime.on_isoformat = None
+        assert "2027-01-01" in out_sub_dt
+        assert out_sub_dt == "a=,2026-01-01T00%3A00%3A00%2B00%3A00,2027-01-01T00%3A00%3A00%2B00%3A00"
+
+    def test_cycles_and_deep_narrow_stack_safety(self) -> None:
+        """Self-cycles, indirect cycles, and deep chains remain iterative and uncached."""
+        cyc: t.List[t.Any] = ["x"]
+        cyc.append(cyc)
+        assert (
+            encode({"a": [cyc, "y"]}, EncodeOptions(list_format=ListFormat.COMMA, encode_values_only=True))
+            == "a=x%2C,y"
+        )
+
+        # Indirect cycle repeated twice must still substitute cycles properly every time.
+        ca: t.List[t.Any] = ["a"]
+        cb: t.List[t.Any] = ["b"]
+        ca.append(cb)
+        cb.append(ca)
+        assert (
+            encode({"a": [ca, ca]}, EncodeOptions(list_format=ListFormat.COMMA, encode_values_only=True))
+            == "a=a%2Cb%2C,a%2Cb%2C"
+        )
+
+        # Shared clean sibling (>= 16 elements so it enters cache) after an exact default-serialized datetime.
+        clean_sib = ["k"] * 20
+        exact_dt = datetime(2026, 5, 6, 7, 8, 9, tzinfo=timezone.utc)
+        out_mixed = encode(
+            {"a": [[clean_sib, exact_dt, clean_sib]]},
+            EncodeOptions(list_format=ListFormat.COMMA, encode_values_only=True),
+        )
+        expected_sib = "%2C".join(["k"] * 20)
+        assert out_mixed == f"a={expected_sib}%2C2026-05-06T07%3A08%3A09%2B00%3A00%2C{expected_sib}"
+
+        # Custom list subclass with nested list, self-cycle, and datetime exercises untrusted branch fully.
+        nested_dt = datetime(2026, 3, 4, tzinfo=timezone.utc)
+        cl_rich = CountingList(["a", ["b"], nested_dt])
+        cl_rich.append(cl_rich)
+        out_cl_rich = encode(
+            {"a": [cl_rich]},
+            EncodeOptions(
+                list_format=ListFormat.COMMA, encode_values_only=True, serialize_date=lambda dt: f"U{dt.year}"
+            ),
+        )
+        assert out_cl_rich == "a=a%2Cb%2CU2026%2C"
+
+        # Untrusted list nested inside trusted list with a changed date returns copied parent.
+        cl_inner_dt = CountingList([nested_dt])
+        assert _serialize_nested_dates([cl_inner_dt], lambda dt: f"I{dt.year}") == [["I2026"]]
+
+        # Untrusted tuple subclass containing a datetime returns a tuple.
+        ct_dt = CountingTuple((nested_dt, "z"))
+        assert _serialize_nested_dates(ct_dt, lambda dt: f"T{dt.year}") == ("T2026", "z")
+
+        # Non-primitive inert scalar inside trusted list (e.g. bytes/object) is preserved cleanly.
+        marker = object()
+        assert _serialize_nested_dates([marker], lambda dt: dt.isoformat())[0] is marker
+        assert _serialize_nested_dates([["x"] * 20, nested_dt, ["x"] * 20, marker], lambda dt: "D")[-1] is marker
+
+        # Deep narrow chain (iterative, no recursion limit hit).
+        deep: t.List[t.Any] = ["z"]
+        for _ in range(3000):
+            deep = [deep]
+        assert encode({"a": [deep]}, EncodeOptions(list_format=ListFormat.COMMA, encode_values_only=True)) == "a=z"
