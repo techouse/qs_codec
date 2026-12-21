@@ -506,7 +506,9 @@ def _serialize_nested_dates(
                 frame[4] = accepted
                 _materialize_open_date_frames(stack)
                 state.invalidate()
-                frame[1] = itertools.chain((entry,), frame[1])
+                # The tuple iterator drops the replayed entry when it advances past it.
+                frame[1] = itertools.chain(iter((entry,)), frame[1])
+                del entry
                 return _serialize_uncached_dates(stack, active, serialize_date)
             else:
                 done = stack.pop()

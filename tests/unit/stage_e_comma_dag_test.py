@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import gc
 import typing as t
 from collections import namedtuple
 from datetime import datetime, timezone
 from importlib import import_module
+from weakref import proxy, ref
 
 import pytest
 
@@ -70,6 +72,10 @@ class MutatingDatetime(datetime):
         if cb is not None:
             cb()
         return super().isoformat(sep=sep, timespec=timespec)
+
+
+class UntrustedList(list):
+    """Use normal list iteration while starting COMMA preparation with caching disabled."""
 
 
 class TestStageECommaDag:
@@ -609,6 +615,50 @@ class TestStageECommaDag:
         assert out_re == "a=OUTER"
         assert nested_results == ["b=N"]
 
+    @pytest.mark.parametrize("row_type", [UntrustedList, list])
+    def test_removed_date_is_collectible_before_visiting_weak_proxy(self, row_type: type) -> None:
+        """The first serialized date can be collected once the live iterator moves on."""
+        row = row_type([MutatingDatetime(2026, 1, 1), "skip", datetime(2028, 1, 1)])
+        row.append(proxy(row[0]))
+        calls: t.List[int] = []
+
+        def serialize_date(value: datetime) -> str:
+            calls.append(value.year)
+            if value.year == 2026:
+                del row[0]
+            elif value.year == 2028:
+                gc.collect()
+            return str(value.year)
+
+        opts = EncodeOptions(list_format=ListFormat.COMMA, encode_values_only=True, serialize_date=serialize_date)
+        with pytest.raises(ReferenceError):
+            encode({"a": [row]}, opts)
+        assert calls == [2026, 2028]
+
+    @pytest.mark.parametrize("row_type", [UntrustedList, list])
+    def test_collected_date_can_mutate_sibling_before_its_second_visit(self, row_type: type) -> None:
+        """A weakref callback can append a date that the resumed walk must serialize."""
+        sibling = ["x"] * 150
+        row = row_type([sibling, MutatingDatetime(2026, 1, 1), "skip", datetime(2028, 1, 1), sibling])
+        watched = ref(row[1], lambda _: sibling.append(datetime(2030, 1, 1)))
+        calls: t.List[int] = []
+
+        def serialize_date(value: datetime) -> str:
+            calls.append(value.year)
+            if value.year == 2026:
+                del row[1]
+            elif value.year == 2028:
+                gc.collect()
+                gc.collect()
+            return str(value.year)
+
+        opts = EncodeOptions(list_format=ListFormat.COMMA, encode_values_only=True, serialize_date=serialize_date)
+        output = encode({"a": [row]}, opts)
+        assert calls == [2026, 2028, 2030]
+        # The first visit kept the original sibling, whose new raw datetime renders empty.
+        assert output == "a=" + "%2C".join(["x"] * 150 + ["", "2026", "2028"] + ["x"] * 150 + ["2030"])
+        assert watched() is None
+
     def test_custom_subclasses_and_datetime_subclass_invalidate_and_taint_ancestors(self) -> None:
         """Custom list/tuple/datetime subclasses are never cached and invalidate sibling caches."""
         # Custom list subclass is never cached and taints its parent.
@@ -634,14 +684,14 @@ class TestStageECommaDag:
         out_nt = encode({"a": [pair, pair]}, EncodeOptions(list_format=ListFormat.COMMA, encode_values_only=True))
         assert out_nt == "a=x%2Cy,x%2Cy"
 
-        # Mutating custom list subclass invalidates previously cached clean sibling without serialize_date!
+        # The custom iterator can append a date to a previously visited empty sibling.
         d2 = datetime(2027, 1, 1, tzinfo=timezone.utc)
         sib: t.List[t.Any] = []
         mut_list = MutatingList(["m"], lambda: sib.append(d2) if not sib else None)
         prepared_mut = _serialize_nested_dates([sib, mut_list, sib], lambda dt: f"Y{dt.year}")
         assert prepared_mut[2] == ["Y2027"]
 
-        # Mutating datetime subclass isoformat() invalidates clean sibling under default serializer!
+        # Default serialization observes mutations made by a datetime subclass's isoformat().
         sib_dt: t.List[t.Any] = []
         sub_dt = MutatingDatetime(2026, 1, 1, tzinfo=timezone.utc)
         MutatingDatetime.on_isoformat = lambda: sib_dt.append(d2) if not sib_dt else None
@@ -674,14 +724,14 @@ class TestStageECommaDag:
             == "a=a%2Cb%2C,a%2Cb%2C"
         )
 
-        # Shared clean sibling (>= 16 elements so it enters cache) after an exact default-serialized datetime.
-        clean_sib = ["k"] * 20
+        # The first visit is eligible for caching before the exact datetime invalidates the walk.
+        clean_sib = ["k"] * 127
         exact_dt = datetime(2026, 5, 6, 7, 8, 9, tzinfo=timezone.utc)
         out_mixed = encode(
             {"a": [[clean_sib, exact_dt, clean_sib]]},
             EncodeOptions(list_format=ListFormat.COMMA, encode_values_only=True),
         )
-        expected_sib = "%2C".join(["k"] * 20)
+        expected_sib = "%2C".join(clean_sib)
         assert out_mixed == f"a={expected_sib}%2C2026-05-06T07%3A08%3A09%2B00%3A00%2C{expected_sib}"
 
         # Custom list subclass with nested list, self-cycle, and datetime exercises untrusted branch fully.
