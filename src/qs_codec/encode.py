@@ -312,7 +312,6 @@ def _pop_current_node(state: CycleState, node_key: t.Any) -> None:
         del state.entries[key_id]
 
 
-_INERT_COMMA_SCALAR_TYPES: t.FrozenSet[t.Type[t.Any]] = frozenset({str, int, float, bool, bytes, type(None)})
 _MIN_CACHE_SUBTREE_WORK: int = 128
 
 
@@ -347,7 +346,6 @@ def _serialize_comma_items_dates(
 ) -> t.List[t.Any]:
     """Prepare nested dates across top-level comma items with strictly scoped cache lifetime."""
     state = _CommaDatePrepState()
-    inert_types = _INERT_COMMA_SCALAR_TYPES
     list_or_tuple = (list, tuple)
     result: t.List[t.Any] = []
     try:
@@ -355,7 +353,14 @@ def _serialize_comma_items_dates(
             item_type = type(item)
             if item_type is list or item_type is tuple:
                 result.append(_serialize_nested_dates(item, serialize_date, state))
-            elif item_type in inert_types:
+            elif (
+                item_type is str
+                or item_type is int
+                or item_type is float
+                or item_type is bool
+                or item_type is bytes
+                or item is None
+            ):
                 result.append(item)
             else:
                 if not state.cache_disabled:
@@ -403,7 +408,6 @@ def _serialize_nested_dates(
     stack: t.List[t.List[t.Any]] = [
         [value, iter(value), None if root_cacheable else [], False, root_cacheable, 0, 1, root_id]
     ]
-    inert_types = _INERT_COMMA_SCALAR_TYPES
     list_or_tuple = (list, tuple)
     min_work = _MIN_CACHE_SUBTREE_WORK
 
@@ -416,7 +420,14 @@ def _serialize_nested_dates(
 
             for entry in frame[1]:
                 entry_type = type(entry)
-                if entry_type in inert_types:
+                if (
+                    entry_type is str
+                    or entry_type is int
+                    or entry_type is float
+                    or entry_type is bool
+                    or entry_type is bytes
+                    or entry is None
+                ):
                     if entries is not None:
                         entries.append(entry)
                     accepted += 1
@@ -476,15 +487,9 @@ def _serialize_nested_dates(
                 out_entries: t.List[t.Any] = t.cast(t.List[t.Any], entries)
                 entries = out_entries
 
-                if entry_type is datetime or isinstance(entry, datetime):
-                    serialized: t.Any = serialize_date(entry) if callable(serialize_date) else entry.isoformat()
-                    out_entries.append(serialized)
-                    frame[3] = True
-                    accepted += 1
-                    work += 1
-                    continue
-
-                if isinstance(entry, list_or_tuple):
+                # Preserve baseline dynamic classification order: (list, tuple) BEFORE datetime.
+                # Exact built-in datetime cannot match (list, tuple) and invokes no user code.
+                if entry_type is not datetime and isinstance(entry, list_or_tuple):
                     entry_id = id(entry)
                     if entry_id in active:
                         out_entries.append("")
@@ -495,6 +500,14 @@ def _serialize_nested_dates(
                     active.add(entry_id)
                     stack.append([entry, iter(entry), [], False, False, 0, 1, entry_id])
                     break
+
+                if entry_type is datetime or isinstance(entry, datetime):
+                    serialized: t.Any = serialize_date(entry) if callable(serialize_date) else entry.isoformat()
+                    out_entries.append(serialized)
+                    frame[3] = True
+                    accepted += 1
+                    work += 1
+                    continue
 
                 out_entries.append(entry)
                 accepted += 1

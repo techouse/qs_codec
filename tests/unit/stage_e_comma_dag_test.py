@@ -390,6 +390,90 @@ class TestStageECommaDag:
         assert res_mixed[1] is shared_big
         assert res_mixed[2] is shared_big
 
+        # Metaclass __hash__/__eq__ must NOT run before cache invalidation (outer and inner)
+        s_meta_outer: t.List[t.Any] = ["x"] * 130
+        meta_outer_hashes = 0
+
+        class HashMutatingOuterMeta(type):
+            """Metaclass whose __hash__ mutates a previously cached sibling."""
+
+            def __hash__(cls) -> int:
+                """Append a date to the cached sibling if hashed."""
+                nonlocal meta_outer_hashes
+                meta_outer_hashes += 1
+                if len(s_meta_outer) == 130:
+                    s_meta_outer.append(datetime(2027, 1, 1))
+                return object.__hash__(cls)
+
+        class MetaOuterObj(metaclass=HashMutatingOuterMeta):
+            """Scalar instance with custom metaclass __hash__."""
+
+        out_meta_outer = encode(
+            {"a": [s_meta_outer, MetaOuterObj(), s_meta_outer]},
+            EncodeOptions(list_format=ListFormat.COMMA, encode_values_only=True),
+        )
+        assert meta_outer_hashes == 0
+        assert "2027" not in out_meta_outer
+
+        s_meta_inner: t.List[t.Any] = ["x"] * 130
+        meta_inner_hashes = 0
+
+        class HashMutatingInnerMeta(type):
+            """Metaclass whose __hash__ mutates a cached sibling inside nested lists."""
+
+            def __hash__(cls) -> int:
+                """Append a date to the cached sibling if hashed."""
+                nonlocal meta_inner_hashes
+                meta_inner_hashes += 1
+                if len(s_meta_inner) == 130:
+                    s_meta_inner.append(datetime(2027, 1, 1))
+                return object.__hash__(cls)
+
+        class MetaInnerObj(metaclass=HashMutatingInnerMeta):
+            """Nested scalar instance with custom metaclass __hash__."""
+
+        out_meta_inner = encode(
+            {"a": [[s_meta_inner, [MetaInnerObj()], s_meta_inner]]},
+            EncodeOptions(list_format=ListFormat.COMMA, encode_values_only=True),
+        )
+        assert meta_inner_hashes == 0
+        assert "2027" not in out_meta_inner
+
+        # Dynamic __class__ check order must preserve baseline: (list, tuple) BEFORE datetime
+        class FlipClassObj:
+            """Object whose __class__ returns datetime on first read and list on second."""
+
+            def __init__(self) -> None:
+                """Initialize read counter and isoformat call flag."""
+                self.reads = 0
+                self.isoformat_called = False
+
+            @property
+            def __class__(self) -> type:
+                """Return datetime on read 1, list on read 2, and FlipClassObj thereafter."""
+                self.reads += 1
+                if self.reads == 1:
+                    return datetime
+                if self.reads == 2:
+                    return list
+                return FlipClassObj
+
+            def isoformat(self) -> str:
+                """Mark if erroneously treated as datetime on first check."""
+                self.isoformat_called = True
+                return "as_datetime"
+
+        flip_obj = FlipClassObj()
+        assert (
+            encode(
+                {"a": [[flip_obj]]},
+                EncodeOptions(list_format=ListFormat.COMMA, encode_values_only=True),
+            )
+            == "a="
+        )
+        assert flip_obj.isoformat_called is False
+        assert flip_obj.reads >= 2
+
     def test_callback_mutations_remove_replace_cycle_deepen_another_date_ancestor_throw_reentrant(self) -> None:
         """All callback mutation, throw, and re-entrant encode scenarios preserve exact semantics."""
         d1 = datetime(2026, 1, 1, tzinfo=timezone.utc)
