@@ -214,6 +214,21 @@ of its places (for example ``a[1][new]=z`` after ``a=x&a=S,S`` with
 ``list_limit=1``) shows in all of them.
 The caller's container is never changed.
 
+When a merge would grow a shared list past ``list_limit`` and
+``raise_on_limit_exceeded`` is off, only the key being merged into becomes an
+overflow ``dict``; other places that hold the list keep it as it was before that
+merge (Node ``qs`` leaves them grown):
+
+.. code:: python
+
+   import qs_codec as qs
+
+   items = ['p']
+   assert qs.decode(
+       {'x': items, 'y': items, '[x]': ['a', 'b']},
+       qs.DecodeOptions(list_limit=2),
+   ) == {'x': {'0': 'p', '1': 'a', '2': 'b'}, 'y': ['p']}
+
 dictionaries
 ^^^^^^^^^^^^
 
@@ -639,6 +654,11 @@ By default, all values are parsed as ``str``\ings.
 
 Encoding
 ~~~~~~~~
+
+The default encoder reads ``bytes`` values as UTF-8, whichever ``charset`` is
+selected, and raises ``UnicodeDecodeError`` for bytes that are not valid UTF-8
+(Node ``qs`` writes ``U+FFFD`` instead). Decode them yourself, for example with
+``errors='replace'``, if they may be malformed.
 
 When encoding, `encode <https://techouse.github.io/qs_codec/qs_codec.models.html#qs_codec.encode>`__ by default URI encodes output. ``dict``\ s are
 encoded as you would expect:
