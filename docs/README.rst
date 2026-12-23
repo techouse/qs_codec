@@ -79,18 +79,30 @@ values before merging or compacting the result. During copying, nested mapping
 types such as ``OrderedDict`` and ``defaultdict`` become plain ``dict`` objects,
 and list subclasses become plain ``list`` objects. The library retains its own
 overflow and conflict markers and preserves shared references and cycles within
-the copy, with one exception: when ``comma=True`` spreads a list or dictionary
-that the decoder returned for several values into an overflow mapping that
-already holds earlier values without folding plain and ``[]`` spellings together
-(``a=x&a=S,S`` with ``list_limit=1``), each spread
-entry is a separate shallow copy, so a later merge into one entry (for example
-``a[1][new]=z``) does not show in the other entries or in other uses of that
-container; containers nested inside those entries are still shared. When the
-comma group itself creates the overflow mapping (``a=S,S,S`` with
-``list_limit=1``), or when a folded plain/``[]`` pair replays the pre-overflow
-list (``a=0&a[]=x&a=S,S`` with ``list_limit=1``), its entries share one copy,
-like any other repeated value.
+the copy. A list or dictionary that the decoder returned for several values is
+therefore one object wherever it appears in the result, so a later merge that
+writes into it shows in all of those places: with ``a=x&a=S,S`` and
+``list_limit=1``, where the decoder returns a dictionary for ``S``, a following
+``a[1][new]=z`` adds ``new`` to each of them. A merge that turns a list into a
+dictionary affects only the key being merged into, and so does a further value
+for the same key (``b=x`` or ``b[]=x``), which is combined into a new list or
+dictionary.
 The caller's container is never changed.
+
+When a merge would grow a shared list past ``list_limit`` and
+``raise_on_limit_exceeded`` is off, only the key being merged into becomes an
+overflow ``dict``; other places that hold the list keep it as it was before that
+merge (Node ``qs`` leaves them grown):
+
+.. code:: python
+
+   import qs_codec as qs
+
+   items = ['p']
+   assert qs.decode(
+       {'x': items, 'y': items, '[x]': ['a', 'b']},
+       qs.DecodeOptions(list_limit=2),
+   ) == {'x': {'0': 'p', '1': 'a', '2': 'b'}, 'y': ['p']}
 
 dictionaries
 ^^^^^^^^^^^^
@@ -552,6 +564,11 @@ By default, all values are parsed as ``str``\ings.
 
 Encoding
 ~~~~~~~~
+
+The default encoder reads ``bytes`` values as UTF-8, whichever ``charset`` is
+selected, and raises ``UnicodeDecodeError`` for bytes that are not valid UTF-8
+(Node ``qs`` writes ``U+FFFD`` instead). Decode them yourself, for example with
+``errors='replace'``, if they may be malformed.
 
 When encoding, :py:attr:`encode <qs_codec.encode>` by default URI encodes output. ``dict``\ s are
 encoded as you would expect:

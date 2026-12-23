@@ -209,9 +209,13 @@ types such as ``OrderedDict`` and ``defaultdict`` become plain ``dict`` objects,
 and list subclasses become plain ``list`` objects. The library retains its own
 overflow and conflict markers and preserves shared references and cycles within
 the copy. A list or dictionary that the decoder returned for several values is
-therefore one object wherever it appears in the result, so a later merge into one
-of its places (for example ``a[1][new]=z`` after ``a=x&a=S,S`` with
-``list_limit=1``) shows in all of them.
+therefore one object wherever it appears in the result, so a later merge that
+writes into it shows in all of those places: with ``a=x&a=S,S`` and
+``list_limit=1``, where the decoder returns a dictionary for ``S``, a following
+``a[1][new]=z`` adds ``new`` to each of them. A merge that turns a list into a
+dictionary affects only the key being merged into, and so does a further value
+for the same key (``b=x`` or ``b[]=x``), which is combined into a new list or
+dictionary.
 The caller's container is never changed.
 
 When a merge would grow a shared list past ``list_limit`` and

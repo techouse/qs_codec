@@ -194,8 +194,10 @@ def decode(
     - Containers in mapping inputs and custom decoder values are copied before merging or compacting.
       The copy converts nested mappings and list subclasses to plain ``dict`` and ``list``, preserving the
       library's overflow and conflict markers and any shared references and cycles within the copy. A list or
-      dictionary the decoder returned for several values is therefore one object in the result, so a later merge into
-      one of its places shows in all of them.
+      dictionary the decoder returned for several values is therefore one object in the result, so a later merge that
+      writes into it shows in every place that holds it. A merge that turns a list into a dictionary affects only the
+      key being merged into, and so does a further value for the same key, which is combined into a new list or
+      dictionary.
     """
     obj: t.Dict[str, t.Any] = {}
 
