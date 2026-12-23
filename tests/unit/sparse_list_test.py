@@ -408,7 +408,9 @@ def test_promoted_sparse_list_self_merge_nested_cycles_and_overflow_controls() -
 
     shared_ov = ["s"]
     ov_res = decode({"a": shared_ov, "a[17]": "x", "o[0]": "k", "o[20]": "m", "[o]": [shared_ov], "a[18]": "y"})
-    assert ov_res == {"a": ["s", "x", "y"], "o": {"0": "k", "20": "m", "21": ["s", "x"]}}
+    # The appended list is the one `a` holds, so the later `a[18]` shows in both, as in Node `qs`.
+    assert ov_res == {"a": ["s", "x", "y"], "o": {"0": "k", "20": "m", "21": ["s", "x", "y"]}}
+    assert ov_res["o"]["21"] is ov_res["a"]
     assert shared_ov == ["s"]
     _assert_plain(ov_res)
 

@@ -461,7 +461,11 @@ class Utils:
                             continue
                         # Any other value at a taken index goes after the highest one.
                         _append_overflow_value(
-                            overflow_merge_target, ov_value, frame.options, sparse_by_origin=sparse_by_origin
+                            overflow_merge_target,
+                            ov_value,
+                            frame.options,
+                            sparse_by_origin=sparse_by_origin,
+                            copy_value=not _own,
                         )
                         continue
 
@@ -800,6 +804,9 @@ class Utils:
         For an existing overflow mapping, each new index is checked against
         the current limit before appending.
 
+        ``_copy_appended_values`` shallow-copies each container appended to an overflow mapping. The decoder passes
+        ``False``: its containers are already detached from the caller, and a container several keys hold stays one.
+
         ``_own`` is for the query-string tokenizer: it says ``a`` is the container an earlier call returned for this
         key and nothing else references it, so it is extended in place instead of copied (copying every time makes
         folding ``n`` duplicates of one key quadratic).
@@ -818,7 +825,13 @@ class Utils:
                 a_copy.merge_generated_from(orig_a)
 
             if Utils.is_overflow(b):
-                _spread_overflow(a_copy, a_copy.max_index + 1, t.cast(OverflowDict, b), options)
+                _spread_overflow(
+                    a_copy,
+                    a_copy.max_index + 1,
+                    t.cast(OverflowDict, b),
+                    options,
+                    copy_values=_copy_appended_values,
+                )
                 return a_copy
 
             for value in b if isinstance(b, (list, tuple)) else (b,):
@@ -857,7 +870,7 @@ class Utils:
                 {str(i): item for i, item in enumerate(list_a)},
                 max_index=len(list_a) - 1,
             )
-            _spread_overflow(head, len(list_a), t.cast(OverflowDict, b), options)
+            _spread_overflow(head, len(list_a), t.cast(OverflowDict, b), options, copy_values=_copy_appended_values)
             return head
 
         # Flatten b

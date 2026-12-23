@@ -208,17 +208,10 @@ values before merging or compacting the result. During copying, nested mapping
 types such as ``OrderedDict`` and ``defaultdict`` become plain ``dict`` objects,
 and list subclasses become plain ``list`` objects. The library retains its own
 overflow and conflict markers and preserves shared references and cycles within
-the copy, with one exception: when ``comma=True`` spreads a list or dictionary
-that the decoder returned for several values into an overflow mapping that
-already holds earlier values without folding plain and ``[]`` spellings together
-(``a=x&a=S,S`` with ``list_limit=1``), each spread
-entry is a separate shallow copy, so a later merge into one entry (for example
-``a[1][new]=z``) does not show in the other entries or in other uses of that
-container; containers nested inside those entries are still shared. When the
-comma group itself creates the overflow mapping (``a=S,S,S`` with
-``list_limit=1``), or when a folded plain/``[]`` pair replays the pre-overflow
-list (``a=0&a[]=x&a=S,S`` with ``list_limit=1``), its entries share one copy,
-like any other repeated value.
+the copy. A list or dictionary that the decoder returned for several values is
+therefore one object wherever it appears in the result, so a later merge into one
+of its places (for example ``a[1][new]=z`` after ``a=x&a=S,S`` with
+``list_limit=1``) shows in all of them.
 The caller's container is never changed.
 
 dictionaries

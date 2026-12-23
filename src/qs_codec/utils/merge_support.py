@@ -346,13 +346,18 @@ def _append_overflow_value(
     options: DecodeOptions,
     *,
     sparse_by_origin: t.Optional[t.Dict[int, SparseList]] = None,
+    copy_value: bool = True,
 ) -> None:
-    """Store ``value`` after the highest index of an overflow mapping, skipping any occupied slot."""
+    """Store ``value`` after the highest index of an overflow mapping, skipping any occupied slot.
+
+    ``copy_value`` is ``False`` when the merge owns its containers (``decode``, which has already detached them from the
+    caller): copying there would split a container that other keys also hold.
+    """
     next_idx, next_str = _next_free_index(target, target.max_index)
     if options.raise_on_limit_exceeded and next_idx >= options.list_limit:
         # Only a reused overflow mapping gets here: strict decoding never creates one.
         raise ValueError(_list_limit_exceeded_message(options.list_limit))
-    dict.__setitem__(target, next_str, _copy_overflow_append_value(value, sparse_by_origin))
+    dict.__setitem__(target, next_str, _copy_overflow_append_value(value, sparse_by_origin) if copy_value else value)
     target.max_index = next_idx
     if next_idx > MAX_SAFE_ARRAY_INDEX:
         target.mark_generated(next_idx)
@@ -524,13 +529,19 @@ def _plan_spread_overflow(
 
 
 def _spread_overflow(
-    target: OverflowDict, offset: int, source: OverflowDict, options: t.Optional[DecodeOptions] = None
+    target: OverflowDict,
+    offset: int,
+    source: OverflowDict,
+    options: t.Optional[DecodeOptions] = None,
+    *,
+    copy_values: bool = True,
 ) -> None:
     """Append the entries of an overflow mapping to ``target``, their indices moved up by ``offset``.
 
     Entries keep their order. Explicit non-index keys from ``source`` keep their exact spellings; if an incoming
     explicit key collides with a live generated slot in ``target``, that generated occupant is relocated to the next
     free index above ``offset`` before writing the explicit key. Shifted slots skip any already-taken or reserved key.
+    Shifted values are shallow-copied unless ``copy_values`` is ``False``.
     """
     explicit: t.List[t.Tuple[t.Any, t.Any]] = []
     indexed: t.List[t.Tuple[int, t.Any, t.Any]] = []
@@ -543,9 +554,11 @@ def _spread_overflow(
 
     planned_relocations, planned_shifts, max_dest = _plan_spread_overflow(target, offset, explicit, indexed, options)
     # Stage fallible value copies before mutating `target` so a copy error leaves `target` untouched.
-    copied_shifts: t.List[t.Tuple[int, t.Any]] = [
-        (dest, _copy_overflow_append_value(value)) for dest, value in planned_shifts
-    ]
+    copied_shifts: t.List[t.Tuple[int, t.Any]] = (
+        [(dest, _copy_overflow_append_value(value)) for dest, value in planned_shifts]
+        if copy_values
+        else planned_shifts
+    )
 
     for old_key, dest, old_val in planned_relocations:
         target.mark_explicit(old_key)

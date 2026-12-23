@@ -927,9 +927,8 @@ class TestPlainAndBracketInputOrder0ca5fa89:
             )
 
     def test_comma_spread_alias_identity_unfolded_vs_folded(self) -> None:
-        # M17/M23: unfolded `a=0&a=S,S` shallow-copies each spread entry via CommaOverflowDict,
-        # whereas folded `a=S,S&a[]=x` and `a=0&a[]=x&a=S,S` replay the pre-overflow list [S, S]
-        # so `_copy_input` preserves shared alias identity across the copied entries (detaching caller).
+        # M17/M23 (DEC-4): the decoder's containers are copied once, away from the caller, and the entries spread from a
+        # comma group share that copy whether the spellings are folded or not.
         nested = [1]
         shared = {"k": nested}
 
@@ -941,8 +940,7 @@ class TestPlainAndBracketInputOrder0ca5fa89:
         unfolded = decode("a=0&a=S,S", opts)
         assert unfolded == {"a": {"0": "0", "1": {"k": [1]}, "2": {"k": [1]}}}
         assert unfolded["a"]["1"] is not shared
-        assert unfolded["a"]["1"] is not unfolded["a"]["2"]
-        assert unfolded["a"]["1"]["k"] is unfolded["a"]["2"]["k"]
+        assert unfolded["a"]["1"] is unfolded["a"]["2"]
         assert unfolded["a"]["1"]["k"] is not nested
 
         folded_first = decode("a=S,S&a[]=x", opts)

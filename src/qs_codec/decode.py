@@ -193,13 +193,9 @@ def decode(
       merging lists without changing the configured list-parsing mode.
     - Containers in mapping inputs and custom decoder values are copied before merging or compacting.
       The copy converts nested mappings and list subclasses to plain ``dict`` and ``list``, preserving the
-      library's overflow and conflict markers and any shared references and cycles within the copy
-      (except that when ``comma=True`` spreads a list or dictionary the decoder returned for several values
-      into an overflow mapping that already holds earlier values without folding plain and ``[]`` spellings
-      together — for example ``a=x&a=S,S`` with ``list_limit=1`` — each spread entry is a separate shallow
-      copy, so later merges into one entry do not show in the others; containers nested inside the
-      entries stay shared, while a comma group that itself creates the overflow mapping or is replayed while
-      folding plain and ``[]`` spellings shares one copy).
+      library's overflow and conflict markers and any shared references and cycles within the copy. A list or
+      dictionary the decoder returned for several values is therefore one object in the result, so a later merge into
+      one of its places shows in all of them.
     """
     obj: t.Dict[str, t.Any] = {}
 
