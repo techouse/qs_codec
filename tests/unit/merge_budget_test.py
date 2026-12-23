@@ -296,6 +296,7 @@ _TOKENIZER_COPIES: t.Dict[str, t.Tuple[str, t.Dict[str, t.Any]]] = {
     "comma group past the list limit": ("p=L", {"comma": True}),
     "held value folded": ("p=L&p[]=x", {}),
     "added value folded": ("p[]=x&p=L", {}),
+    "list converted for numeric entities": ("p=L", {"charset": Charset.LATIN1, "interpret_numeric_entities": True}),
 }
 
 
@@ -354,6 +355,11 @@ class TestQueryCopies:
         result = decode(query, DecodeOptions(decoder=_cached(S={}), list_limit=10_000))
         assert len(result["a"]) == 999
 
+    def test_a_mapping_that_is_only_appended_is_not_counted(self) -> None:
+        rows = {f"k{i}": "v" for i in range(5_000)}
+        result = decode("&".join(["a=D"] * 100), DecodeOptions(decoder=_cached(D=rows), list_limit=1_000))
+        assert len(result["a"]) == 100
+
     def test_copies_are_not_input_size(self) -> None:
         # 90 * 1,000 entries are below the limit; the merges after them must not get 10 * 90,000.
         query = "&".join(["z=L"] * 90 + ["a=S"] * 16 + ["a[]=S"] * 16 + ["a[x]=1"])
@@ -409,43 +415,3 @@ class TestQueryCopies:
         _low_limit(monkeypatch, 100, 10)
         query = "n=N&" + "&".join(f"p{i}=L&p{i}=x" for i in range(30))
         assert decode(query, DecodeOptions(decoder=_cached(N=nested, L=["v"] * 100)))
-
-
-class TestTextOfContainers:
-    """A container turned into text for ``interpret_numeric_entities`` is read."""
-
-    @staticmethod
-    def _decode(query: str, **values: t.Any) -> t.Dict[str, t.Any]:
-        options = DecodeOptions(decoder=_cached(**values), charset=Charset.LATIN1, interpret_numeric_entities=True)
-        return decode(query, options)
-
-    @pytest.mark.parametrize(
-        "value", [{f"k{i}": "v" for i in range(100)}, {"k": ["v"] * 100}, [("v",) * 100]], ids=["map", "nested", "list"]
-    )
-    def test_the_containers_read_count(self, monkeypatch: pytest.MonkeyPatch, value: t.Any) -> None:
-        _low_limit(monkeypatch, 50)
-        assert self._decode("a=V", V=value)
-        with pytest.raises(ValueError, match=LIMIT_ERROR):
-            self._decode("s=S&t=S&a=V", V=value, S={})
-
-    def test_the_elements_of_a_comma_group_count(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        _low_limit(monkeypatch, 250)
-        options = DecodeOptions(
-            decoder=_cached(D={f"k{i}": "v" for i in range(100)}),
-            charset=Charset.LATIN1,
-            interpret_numeric_entities=True,
-            comma=True,
-        )
-        with pytest.raises(ValueError, match=LIMIT_ERROR):
-            decode("a=D,D,D", options)
-
-    def test_a_container_read_twice_is_shared_and_counts_twice(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        _low_limit(monkeypatch, 250)
-        inner = ["v"] * 100
-        with pytest.raises(ValueError, match=LIMIT_ERROR):
-            self._decode("a=V", V=[inner, inner, inner])
-
-    def test_a_container_that_holds_itself_is_read_once(self) -> None:
-        looped: t.List[t.Any] = []
-        looped.append(looped)
-        assert self._decode("a=V", V=looped) == {"a": ["[[...]]"]}

@@ -106,6 +106,8 @@ MAX_MERGED_ENTRIES_FACTOR: int = 10
 
 # what a decode can be handed as a container: everything it copies or merges
 CONTAINER_INPUT_TYPES: t.Tuple[type, ...] = (ABCMapping, list, tuple)
+# the containers whose entries are copied when a further value is combined with them
+_COPIED_TYPES: t.Tuple[type, ...] = (list, tuple, OverflowDict)
 
 
 def _entries(container: t.Any) -> int:
@@ -130,8 +132,9 @@ class MergeBudget:
     """Counts the entries one decode reads, copies and scans when its input holds a container in several places.
 
     That is every merge, every copy for a ``[]`` key, every scan of a list for its limit, and every list the query
-    tokenizer copies while it combines, folds or converts values. It raises only once a container is ``shared``: met a
-    second time, by identity, in the input or among the values a custom decoder returned.
+    tokenizer copies while it combines, folds or converts values. Making text of a container for numeric entities and
+    the final compaction are not counted. It raises only once a container is ``shared``: met a second time, by
+    identity, in the input or among the values a custom decoder returned.
 
     The limit comes from the size of the input: the length of its top-level keys, the entries of each container the
     caller or the decoder gave, counted once, and the further elements of comma-separated values.
@@ -163,7 +166,7 @@ class MergeBudget:
         self._returned: t.Dict[int, t.Any] = {}
         self._unmeasured: t.List[t.Any] = []
         self._measured: int = 0
-        self._uncounted: t.Dict[int, int] = {}  # per container, the times returned and not yet counted as copied
+        self._uncounted: t.Dict[int, int] = {}  # per list, the times returned and not yet counted as copied
 
     def note(self, value: t.Any) -> None:
         """Record a container the decoder returned."""
@@ -173,12 +176,14 @@ class MergeBudget:
         else:
             self._returned[identity] = value
             self._unmeasured.append(value)
-        self._uncounted[identity] = self._uncounted.get(identity, 0) + 1
+        if isinstance(value, _COPIED_TYPES):
+            self._uncounted[identity] = self._uncounted.get(identity, 0) + 1
 
     def charge(self, value: t.Any) -> None:
-        """Count a container the query tokenizer is about to copy, once for each time the decoder returned it.
+        """Count a list the query tokenizer is about to copy, once for each time the decoder returned it.
 
-        A list the tokenizer made itself is not counted: what it holds was counted as it was copied there.
+        A list the tokenizer made itself is not counted: what it holds was counted as it was copied there. Nor is a
+        mapping, which is not copied: it becomes an element of the list.
         """
         times: int = self._uncounted.get(id(value), 0)
         if times:
@@ -203,24 +208,6 @@ class MergeBudget:
         """Count one merge, copy or scan of ``container``, and raise once the entries are past the limit."""
         self._spent += 1 + _entries(container)
         self.check()
-
-    def spend_text(self, value: t.Any) -> None:
-        """Count every container ``str(value)`` reads, once for each path to it."""
-        inside: t.Set[int] = set()  # the containers on the current path, which `str` does not enter again
-        seen: t.Set[int] = set()
-        stack: t.List[t.Tuple[t.Any, bool]] = [(value, False)]
-        while stack:
-            container, leaving = stack.pop()
-            identity: int = id(container)
-            if leaving:
-                inside.discard(identity)
-            elif identity not in inside:
-                self.shared = self.shared or identity in seen
-                seen.add(identity)
-                self.spend(container)
-                inside.add(identity)
-                stack.append((container, True))
-                stack.extend((item, False) for item in _elements(container) if isinstance(item, CONTAINER_INPUT_TYPES))
 
     def check(self) -> None:
         """Raise if a container is shared and more entries have been counted than the input allows."""

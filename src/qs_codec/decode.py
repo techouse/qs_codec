@@ -791,9 +791,9 @@ def _parse_query_string_values(
             and options.interpret_numeric_entities
             and charset == Charset.LATIN1
         ):
-            if watched is not None and isinstance(val, CONTAINER_INPUT_TYPES):
-                watched.spend_text(val)  # a container is read to make its text
             if isinstance(val, (list, tuple)):
+                if watched is not None:
+                    watched.charge(val)  # the list is copied
                 val = [
                     (
                         _interpret_numeric_entities(item if isinstance(item, str) else str(item))
