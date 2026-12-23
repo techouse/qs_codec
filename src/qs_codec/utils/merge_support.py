@@ -104,41 +104,147 @@ MAX_MERGED_ENTRIES: int = 100_000
 MAX_MERGED_ENTRIES_FACTOR: int = 10
 
 
-class MergeBudget:
-    """Counts the entries one decode visits when its input holds a container in several places.
+# what a decode can be handed as a container: everything it copies or merges
+CONTAINER_INPUT_TYPES: t.Tuple[type, ...] = (ABCMapping, list, tuple)
 
-    Every merge, copy and scan of a container counts. Nothing is counted unless a container is ``shared``.
+
+def _entries(container: t.Any) -> int:
+    """Return the number of entries a container holds."""
+    return len(container.entries) if isinstance(container, SparseList) else len(container)
+
+
+def _elements(container: t.Any) -> t.Iterable[t.Any]:
+    """Return the values of a container, reading it the way the decoder's copy of it does."""
+    if isinstance(container, ABCMapping):
+        return (value for _, value in container.items())
+    return t.cast(t.Iterable[t.Any], container)
+
+
+def _key_bound(part: str) -> int:
+    """Return how long the key of a query string part can be at most."""
+    equals: int = part.rfind("=")
+    return len(part) if equals < 0 else equals
+
+
+class MergeBudget:
+    """Counts the entries one decode reads, copies and scans when its input holds a container in several places.
+
+    That is every merge, every copy for a ``[]`` key, every scan of a list for its limit, and every list the query
+    tokenizer copies while it combines, folds or converts values. It raises only once a container is ``shared``: met a
+    second time, by identity, in the input or among the values a custom decoder returned.
+
+    The limit comes from the size of the input: the length of its top-level keys, the entries of each container the
+    caller or the decoder gave, counted once, and the further elements of comma-separated values.
     """
 
-    __slots__: t.Tuple[str, ...] = ("shared", "entries", "limit", "_spent")
+    __slots__: t.Tuple[str, ...] = (
+        "shared",
+        "entries",
+        "limit",
+        "parts",
+        "_size",
+        "_spent",
+        "_returned",
+        "_unmeasured",
+        "_measured",
+        "_uncounted",
+    )
 
     def __init__(self) -> None:
-        """Start with no shared container known and nothing merged."""
+        """Start with no shared container known and nothing counted."""
         self.shared: bool = False
+        # The entries of the containers of a mapping input; the elements of the comma-separated values of a query.
         self.entries: int = 0
         self.limit: int = MAX_MERGED_ENTRIES
+        self.parts: t.Sequence[str] = ()  # the parts of a query string, for its size while it is still being read
+        self._size: t.Optional[int] = None  # the input size, without what a decoder returned
         self._spent: int = 0
+        # The containers a custom decoder returned, and those inside them that have been measured, by identity.
+        self._returned: t.Dict[int, t.Any] = {}
+        self._unmeasured: t.List[t.Any] = []
+        self._measured: int = 0
+        self._uncounted: t.Dict[int, int] = {}  # per container, the times returned and not yet counted as copied
+
+    def note(self, value: t.Any) -> None:
+        """Record a container the decoder returned."""
+        identity: int = id(value)
+        if identity in self._returned:
+            self.shared = True
+        else:
+            self._returned[identity] = value
+            self._unmeasured.append(value)
+        self._uncounted[identity] = self._uncounted.get(identity, 0) + 1
+
+    def charge(self, value: t.Any) -> None:
+        """Count a container the query tokenizer is about to copy, once for each time the decoder returned it.
+
+        A list the tokenizer made itself is not counted: what it holds was counted as it was copied there.
+        """
+        times: int = self._uncounted.get(id(value), 0)
+        if times:
+            self._uncounted[id(value)] = times - 1
+            self.spend(value)
 
     def allow_for(self, items: t.Iterable[t.Tuple[t.Any, t.Any]], *, split_commas: bool) -> None:
         """Set the limit from the size of the input.
 
-        The size is the ``entries`` of all its containers, the length of each top-level key and, with ``split_commas``,
-        the further elements a top-level string is split into. ``items`` are the top-level pairs.
+        ``items`` are the top-level pairs. Their keys count by length and, with ``split_commas``, a string value counts
+        the further elements it is split into.
         """
         size: int = self.entries
         for key, value in items:
-            size += len(str(key))
+            size += len(key) if isinstance(key, str) else 0
             if split_commas and isinstance(value, str):
                 size += value.count(",")
+        self._size = size
         self.limit = max(MAX_MERGED_ENTRIES, MAX_MERGED_ENTRIES_FACTOR * size)
 
     def spend(self, container: t.Any) -> None:
         """Count one merge, copy or scan of ``container``, and raise once the entries are past the limit."""
-        self._spent += 1 + (len(container.entries) if isinstance(container, SparseList) else len(container))
+        self._spent += 1 + _entries(container)
+        self.check()
+
+    def spend_text(self, value: t.Any) -> None:
+        """Count every container ``str(value)`` reads, once for each path to it."""
+        inside: t.Set[int] = set()  # the containers on the current path, which `str` does not enter again
+        seen: t.Set[int] = set()
+        stack: t.List[t.Tuple[t.Any, bool]] = [(value, False)]
+        while stack:
+            container, leaving = stack.pop()
+            identity: int = id(container)
+            if leaving:
+                inside.discard(identity)
+            elif identity not in inside:
+                self.shared = self.shared or identity in seen
+                seen.add(identity)
+                self.spend(container)
+                inside.add(identity)
+                stack.append((container, True))
+                stack.extend((item, False) for item in _elements(container) if isinstance(item, CONTAINER_INPUT_TYPES))
+
+    def check(self) -> None:
+        """Raise if a container is shared and more entries have been counted than the input allows."""
+        if not self.shared or self._spent <= self.limit:
+            return
+        size: t.Optional[int] = self._size
+        if size is None:
+            size = self.entries + sum(map(_key_bound, self.parts))
+        self.limit = max(MAX_MERGED_ENTRIES, MAX_MERGED_ENTRIES_FACTOR * (size + self._measure_returned()))
         if self._spent > self.limit:
             raise ValueError(
                 f"Merge limit exceeded: Only {self.limit} entries may be merged when a container is used in several places."
             )
+
+    def _measure_returned(self) -> int:
+        """Return the entries of the containers the decoder returned, those inside them included, each counted once."""
+        while self._unmeasured:
+            container: t.Any = self._unmeasured.pop()
+            self._measured += len(container)
+            for item in _elements(container):
+                if isinstance(item, CONTAINER_INPUT_TYPES) and id(item) not in self._returned:
+                    self._returned[id(item)] = item
+                    self._unmeasured.append(item)
+        return self._measured
 
 
 # the types a merge treats as a list (typed loosely: `isinstance` would otherwise narrow to their union)

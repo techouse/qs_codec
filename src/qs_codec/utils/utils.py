@@ -363,7 +363,12 @@ class Utils:
                         if (
                             _budget is not None
                             and isinstance(current_target, SEQUENCE_TYPES)
-                            and (last_result is not current_target or not frame.options.parse_lists)
+                            and (
+                                last_result is not current_target
+                                or not frame.options.parse_lists
+                                # A list longer than the limit is scanned for holes.
+                                or (isinstance(current_target, list) and len(current_target) > frame.options.list_limit)
+                            )
                         ):
                             _budget.spend(current_target)
                         _pop_merge_frame(stack, active_pairs)
@@ -601,9 +606,12 @@ class Utils:
                     merged_list: t.List[t.Any] = frame.list_merged
                     if frame.list_index >= len(frame.list_positions):
                         enforced = _enforce_list_target_limit(merged_list, frame.options)
+                        # A list longer than the limit is scanned for holes, and copied if it is past the limit.
+                        if _budget is not None and (
+                            enforced is not merged_list or len(merged_list) > frame.options.list_limit
+                        ):
+                            _budget.spend(merged_list)
                         if enforced is not merged_list:
-                            if _budget is not None:
-                                _budget.spend(merged_list)
                             _restore_list_target(frame)
                         _pop_merge_frame(stack, active_pairs)
                         last_result = enforced
