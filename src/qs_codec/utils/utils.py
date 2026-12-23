@@ -64,25 +64,42 @@ _ABSENT: t.Any = object()
 _CONTAINER_TYPES: t.Any = (ABCMapping, *SEQUENCE_TYPES)
 
 
-def _restore_list_target(frame: "_MergeFrame") -> None:
-    """Undo the in-place growth of a list or sparse-list merge target."""
-    merged: t.Any = frame.list_merged
-    if isinstance(merged, SparseList):
-        for position, previous in reversed(frame.list_undo):
-            if isinstance(previous, Undefined):
-                merged.entries.pop(position, None)
+# `(list, None, length)` for a list that grew from `length`, or `(list, position, previous)` for an overwritten position
+_Journal = t.List[t.Tuple[t.Any, t.Optional[int], t.Any]]
+
+
+def _roll_back(journal: _Journal) -> None:
+    """Undo the recorded in-place changes to lists and sparse lists, newest first."""
+    for values, position, previous in reversed(journal):
+        if position is None:
+            if isinstance(values, SparseList):
+                for key in [key for key in values.entries if key >= previous]:
+                    del values.entries[key]
+                values.length = previous
             else:
-                merged.entries[position] = previous
-        for pos in [key for key in merged.entries if key >= frame.list_original_length]:
-            del merged.entries[pos]
-        merged.length = frame.list_original_length
-        frame.list_undo.clear()
-        return
-    for position, previous in reversed(frame.list_undo):
-        if position < len(merged):
-            merged[position] = previous
-    del merged[frame.list_original_length :]
+                del values[previous:]
+        elif isinstance(values, SparseList):
+            if isinstance(previous, Undefined):
+                values.entries.pop(position, None)
+            else:
+                values.entries[position] = previous
+        elif position < len(values):
+            values[position] = previous
+
+
+def _restore_list_target(frame: "_MergeFrame") -> None:
+    """Undo the in-place growth of one frame's list or sparse-list merge target."""
+    merged: t.Any = frame.list_merged
+    journal: _Journal = [(merged, None, frame.list_original_length)]
+    journal.extend((merged, position, previous) for position, previous in frame.list_undo)
+    _roll_back(journal)
     frame.list_undo.clear()
+
+
+def _record_overwrite(frame: "_MergeFrame", journal: _Journal, position: int, previous: t.Any) -> None:
+    """Note an overwritten position, both for this frame and for a failure of the whole merge."""
+    frame.list_undo.append((position, previous))
+    journal.append((frame.list_merged, position, previous))
 
 
 def _filled_positions(values: t.Any) -> t.Sequence[int]:
@@ -252,6 +269,9 @@ class Utils:
 
         root_frame: _MergeFrame = _MergeFrame(target=target, source=source, options=opts)
         stack: t.List[_MergeFrame] = [root_frame]
+        # Every list this merge has changed in place. A failure puts all of them back: a child list whose merge has
+        # already finished as much as one that is still open.
+        journal: _Journal = []
 
         try:
             while stack:
@@ -325,6 +345,8 @@ class Utils:
 
                     if not source_is_sequence and not isinstance(current_source, ABCMapping):
                         # A value (scalar, null or opaque object) merged into a container or another value.
+                        if isinstance(current_target, (list, SparseList)):
+                            journal.append((current_target, None, len(current_target)))
                         last_result = _merge_value_source(
                             current_target,
                             current_source,
@@ -393,6 +415,7 @@ class Utils:
                                 list(current_target) if isinstance(current_target, tuple) else current_target
                             )
                             frame.list_original_length = len(frame.list_merged)
+                            journal.append((frame.list_merged, None, frame.list_original_length))
                             frame.phase = "list_iter"
                             continue
 
@@ -552,11 +575,7 @@ class Utils:
                 if frame.phase == "list_iter":
                     merged_list: t.List[t.Any] = frame.list_merged
                     if frame.list_index >= len(frame.list_positions):
-                        try:
-                            enforced = _enforce_list_target_limit(merged_list, frame.options)
-                        except ValueError:
-                            _restore_list_target(frame)
-                            raise
+                        enforced = _enforce_list_target_limit(merged_list, frame.options)
                         if enforced is not merged_list:
                             _restore_list_target(frame)
                         _pop_merge_frame(stack, active_pairs)
@@ -578,13 +597,13 @@ class Utils:
 
                     if isinstance(merged_list, SparseList):
                         if idx < frame.list_original_length:
-                            frame.list_undo.append((idx, UNDEFINED))
+                            _record_overwrite(frame, journal, idx, UNDEFINED)
                         merged_list[idx] = source_value
                         continue
                     if idx >= len(merged_list):
                         merged_list.extend([UNDEFINED] * (idx + 1 - len(merged_list)))
                     else:
-                        frame.list_undo.append((idx, UNDEFINED))
+                        _record_overwrite(frame, journal, idx, UNDEFINED)
                     merged_list[idx] = source_value
                     continue
 
@@ -593,16 +612,15 @@ class Utils:
                     promoted_parent: t.Optional[SparseList] = sparse_by_origin.get(id(frame.list_merged))
                     if promoted_parent is not None:
                         frame.list_merged = promoted_parent
+                        journal.append((promoted_parent, None, frame.list_original_length))
                 wait_idx: int = frame.list_positions[frame.list_index - 1]
                 if wait_idx < frame.list_original_length:
-                    frame.list_undo.append((wait_idx, frame.list_merged[wait_idx]))
+                    _record_overwrite(frame, journal, wait_idx, frame.list_merged[wait_idx])
                 frame.list_merged[wait_idx] = last_result
                 frame.phase = "list_iter"
         except BaseException:
-            # A merge that fails leaves the list it was growing as it found it.
-            for pending in stack:
-                if pending.phase in ("list_iter", "list_wait_child"):
-                    _restore_list_target(pending)
+            # A merge that fails leaves the lists it was growing as it found them.
+            _roll_back(journal)
             raise
         finally:
             if _active_pairs is not None:

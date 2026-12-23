@@ -7,7 +7,9 @@ import pytest
 
 from qs_codec import Charset, DecodeKind, DecodeOptions, EncodeOptions, Format, ListFormat, decode, encode
 from qs_codec.models.overflow_dict import OverflowDict
+from qs_codec.models.undefined import UNDEFINED
 from qs_codec.utils.encode_utils import EncodeUtils
+from qs_codec.utils.merge_support import SparseList
 from qs_codec.utils.utils import Utils
 
 
@@ -246,3 +248,72 @@ class TestDirectMergeLeavesAnOverflowTargetAlone:
 
         assert result is target
         assert target == {"0": "x", "1": "p"}
+
+
+class TestFailedMergePutsChildListsBack:
+    """A merge that raises undoes what it had already done to the lists below the target, not only to the open ones."""
+
+    STRICT = DecodeOptions(list_limit=2, raise_on_limit_exceeded=True)
+
+    # every source adds to a child list first, then passes the limit one level up
+    CASES: t.Dict[str, t.Tuple[t.Callable[[], t.Any], t.Any]] = {
+        "list in list": (lambda: [["x"]], [["y"], "z", "w"]),
+        "grandchild": (lambda: [[["x"]]], [[["y"]], "z", "w"]),
+        "hole filled in child": (lambda: [[UNDEFINED, "x"]], [["y"], "z", "w"]),
+        "hole filled in grandchild": (lambda: [[[UNDEFINED, "x"]]], [[["y"]], "z", "w"]),
+        "scalar appended under a mapping": (lambda: [{"k": ["x"]}], [{"k": "y"}, "z", "w"]),
+        "list under a mapping": (lambda: {"a": ["x"], "b": ["p"]}, {"a": "y", "b": ["q", "r"]}),
+        "list under an overflow mapping": (
+            lambda: {"o": _overflow(["x"]), "b": ["p"]},
+            {"o": [["y"]], "b": ["q", "r"]},
+        ),
+    }
+
+    @pytest.mark.parametrize("name", list(CASES))
+    def test_child_lists_are_restored(self, name: str) -> None:
+        build, source = self.CASES[name]
+        target = build()
+        before = copy.deepcopy(target)
+
+        with pytest.raises(ValueError, match="List limit exceeded"):
+            Utils.merge(target, source, self.STRICT)
+
+        assert target == before
+
+    def test_sparse_child_is_restored(self) -> None:
+        child = SparseList.single(40, "x")
+        target: t.List[t.Any] = [child]
+
+        with pytest.raises(ValueError, match="List limit exceeded"):
+            Utils.merge(
+                target, [SparseList.single(3, "y"), "z", "w"], DecodeOptions(list_limit=2, raise_on_limit_exceeded=True)
+            )
+
+        assert target == [child]
+        assert child.entries == {40: "x"}
+        assert len(child) == 41
+
+    def test_list_reached_twice_returns_to_its_first_state(self) -> None:
+        shared: t.List[t.Any] = [UNDEFINED, "x"]
+        target: t.Dict[str, t.Any] = {"a": shared, "b": shared, "c": ["p"]}
+
+        with pytest.raises(ValueError, match="List limit exceeded"):
+            Utils.merge(
+                target,
+                {"a": ["y"], "b": "z", "c": ["q", "r", "s"]},
+                DecodeOptions(list_limit=3, raise_on_limit_exceeded=True),
+            )
+
+        assert shared == [UNDEFINED, "x"]
+
+    def test_user_error_after_a_child_merge_restores_it(self) -> None:
+        class Broken(t.Dict[str, t.Any]):
+            def items(self) -> t.Any:
+                raise RuntimeError("boom")
+
+        target: t.Dict[str, t.Any] = {"a": ["x"], "b": {}}
+
+        with pytest.raises(RuntimeError, match="boom"):
+            Utils.merge(target, {"a": "y", "b": Broken()}, DecodeOptions())
+
+        assert target == {"a": ["x"], "b": {}}
