@@ -188,3 +188,61 @@ class TestSharedDecoderContainers:
         for result in (spread, appended):
             assert result["1"] == item
             assert result["1"] is not item
+
+
+def _overflow(*values: t.Any) -> OverflowDict:
+    return OverflowDict({str(i): value for i, value in enumerate(values)}, max_index=len(values) - 1)
+
+
+class TestDirectMergeLeavesAnOverflowTargetAlone:
+    """``Utils.merge`` without ``_own`` does not write to the caller's ``OverflowDict``."""
+
+    CASES: t.Dict[str, t.Tuple[t.Callable[[], t.Any], t.Any, t.Any]] = {
+        "list": (lambda: _overflow("x"), ["p"], {"0": "x", "1": "p"}),
+        "scalar": (lambda: _overflow("x"), "p", {"0": "x", "1": "p"}),
+        "overflow": (lambda: _overflow("x"), _overflow("p"), {"0": "x", "1": "p"}),
+        "mapping": (lambda: _overflow("x"), {"k": "v"}, {"0": "x", "k": "v"}),
+        "colliding mapping": (lambda: _overflow("x"), {"0": "v"}, {"0": ["x", "v"]}),
+        "nested overflow": (lambda: _overflow(_overflow("x")), [["p"]], {"0": {"0": "x", "1": "p"}}),
+    }
+
+    @pytest.mark.parametrize("name", list(CASES))
+    def test_unowned(self, name: str) -> None:
+        build, source, expected = self.CASES[name]
+        target = build()
+        before = copy.deepcopy(target)
+
+        result = Utils.merge(target, source, DecodeOptions(list_limit=5))
+
+        assert result == expected
+        assert target == before
+        assert target.max_index == before.max_index
+        assert isinstance(result, OverflowDict)
+
+    @pytest.mark.parametrize("source", [["p"], "p", _overflow("p")], ids=["list", "scalar", "overflow"])
+    def test_unowned_overflow_inside_a_mapping(self, source: t.Any) -> None:
+        inner = _overflow("x")
+
+        result = Utils.merge({"a": inner}, {"a": source}, DecodeOptions(list_limit=5))
+
+        assert result == {"a": {"0": "x", "1": "p"}}
+        assert inner == {"0": "x"}
+
+    def test_cycle_through_an_overflow_target_terminates(self) -> None:
+        target = _overflow("x")
+        dict.__setitem__(target, "1", target)
+
+        result = Utils.merge(target, target, DecodeOptions(list_limit=10))
+
+        assert result is not target
+        assert list(target) == ["0", "1"]
+        assert target["1"] is target
+
+    @pytest.mark.parametrize("source", [["p"], "p", _overflow("p")], ids=["list", "scalar", "overflow"])
+    def test_owned_target_is_still_extended_in_place(self, source: t.Any) -> None:
+        target = _overflow("x")
+
+        result = Utils.merge(target, source, DecodeOptions(list_limit=5), _own=True)
+
+        assert result is target
+        assert target == {"0": "x", "1": "p"}

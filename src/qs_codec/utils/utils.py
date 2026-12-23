@@ -315,6 +315,11 @@ class Utils:
                         active_pairs.add(pair)
                         frame.active_pair = pair
 
+                    # Every branch below writes into an overflow target, so a direct caller's is copied first. This comes
+                    # after the pair above, which has to identify the caller's object for a cycle to terminate.
+                    if not _own and isinstance(current_target, OverflowDict):
+                        current_target = frame.target = current_target.copy()
+
                     source_is_sequence: bool = isinstance(current_source, SEQUENCE_TYPES)
                     source_is_overflow: bool = Utils.is_overflow(current_source)
 
@@ -393,12 +398,10 @@ class Utils:
 
                         # A mapping target takes the list's positions as string keys.
                         # Reuse owned dicts in place (matching dict+dict merges and Node `qs`),
-                        # and copy unowned direct-`Utils.merge` mappings so caller inputs stay untouched.
-                        if not (_own and isinstance(current_target, dict)):
-                            if Utils.is_overflow(current_target):
-                                overflow_target_copy = t.cast(OverflowDict, current_target)
-                                frame.target = overflow_target_copy.copy()
-                            elif isinstance(current_target, ConflictDict):
+                        # and copy unowned direct-`Utils.merge` mappings so caller inputs stay untouched
+                        # (an unowned overflow mapping was copied above).
+                        if not (_own and isinstance(current_target, dict)) and not Utils.is_overflow(current_target):
+                            if isinstance(current_target, ConflictDict):
                                 frame.target = current_target.copy()
                             else:
                                 frame.target = dict(t.cast(t.Mapping[t.Any, t.Any], current_target))
