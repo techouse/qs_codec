@@ -181,6 +181,20 @@ class TestSharedDecoderContainers:
 
         assert shared == {"k": "s"}
 
+    def test_direct_merge_copies_the_sparse_form_of_a_promoted_list(self) -> None:
+        origin: t.List[t.Any] = ["s"]
+        sparse = SparseList.from_values(origin)
+        sparse[40] = "x"
+
+        result = Utils.merge(
+            _overflow("x"), [origin], DecodeOptions(list_limit=5), _sparse_by_origin={id(origin): sparse}
+        )
+
+        appended = result["1"]
+        assert isinstance(appended, SparseList)
+        assert appended is not sparse
+        assert appended.entries == {0: "s", 40: "x"}
+
     def test_direct_combine_and_merge_still_copy_appended_containers(self) -> None:
         options = DecodeOptions(list_limit=1)
         item = {"k": "s"}
