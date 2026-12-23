@@ -115,9 +115,10 @@ class EncodeUtils:
         """Encode a scalar value to a URL-encoded string.
 
         - Accepts numbers, `Decimal`, `Enum`, `str`, `bool`, and `bytes`. A `list` or `tuple` yields an empty string,
-          except while `encode` is passing the items of a `ListFormat.COMMA` list to an encoder: a nested list is then
-          joined with commas, as Node `qs` does, so a custom encoder can delegate to this method. Any other type
-          (including `None`) yields an empty string, matching the Node `qs` behavior.
+          except while `qs_codec.encode` is running the encoder for an item of a `ListFormat.COMMA` list: a list or
+          tuple is then joined with commas, as Node `qs` does, so a custom encoder can delegate nested lists to this
+          method. That covers every list or tuple encoded during that time, also one of the encoder's own. Any other
+          type (including `None`) yields an empty string, matching the Node `qs` behavior.
         - For `Charset.LATIN1`, the output mirrors the JS `%uXXXX` + numeric entity trick so the result can be safely transported as latin-1.
           Each code point outside Latin-1 becomes one numeric entity (`😀` is `%26%23128512%3B`), a lone surrogate becomes U+FFFD
           (`%26%2365533%3B`), and `format` is ignored: `(` and `)` are always written as `%28` and `%29`, as Node `qs` 6.17.2 does.
