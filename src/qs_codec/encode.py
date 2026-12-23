@@ -39,7 +39,7 @@ from .models.encode_options import EncodeOptions
 from .models.key_path_node import KeyPathNode
 from .models.undefined import UNDEFINED, Undefined
 from .models.weak_wrapper import WeakWrapper
-from .utils.encode_utils import EncodeUtils
+from .utils.encode_utils import encoding_comma_items, join_nested_list
 from .utils.js_number import to_js_string
 from .utils.utils import Utils
 
@@ -84,18 +84,6 @@ def encode(value: t.Any, options: t.Optional[EncodeOptions] = None) -> str:
         opts.encoder if opts.encode else None
     )
     formatter: t.Optional[t.Callable[[str], str]] = opts.format.formatter
-    # A custom encoder is given a nested comma list as it is; only the built-in one needs it joined first.
-    if encoder is not None and list_format == ListFormat.COMMA:
-        # Compare function and receiver by identity so a custom callable's ``__eq__`` is never invoked.
-        # pylint: disable-next=protected-access
-        encoder_fn = opts._encoder
-        uses_default_encoder: bool = (
-            getattr(encoder_fn, "__func__", None) is getattr(EncodeUtils.encode, "__func__", None)
-            and getattr(encoder_fn, "__self__", None) is EncodeUtils
-        )
-        if uses_default_encoder:
-            encoder = _joining_nested_lists(encoder)
-
     # Normalize the root into a mapping we can traverse deterministically:
     # - Mapping  -> shallow copy (deep-copy only when a callable filter may mutate)
     # - Sequence -> optionally deep-copy for callable filters, then promote to {"0": v0, "1": v1, ...}
@@ -562,52 +550,6 @@ def _serialize_nested_dates(
     finally:
         if owns_state:
             state.invalidate()
-
-
-def _join_nested_list(items: t.Union[t.List[t.Any], t.Tuple[t.Any, ...]], leaf_text: t.Callable[[t.Any], str]) -> str:
-    """Join a list nested in a comma list and the lists inside it, as JavaScript ``Array.prototype.join`` does.
-
-    Nested lists are flattened into one comma-separated text, an empty list is an empty entry, and a list that is
-    already being joined (a cycle) is an empty entry. ``leaf_text`` writes everything else. The walk is iterative.
-    """
-    parts: t.List[str] = []
-    stack: t.List[t.Tuple[int, t.Iterator[t.Any]]] = [(id(items), iter(items))]
-    active: t.Set[int] = {id(items)}
-    while stack:
-        for entry in stack[-1][1]:
-            if isinstance(entry, (list, tuple)):
-                if not entry or id(entry) in active:
-                    parts.append("")
-                    continue
-                active.add(id(entry))
-                stack.append((id(entry), iter(entry)))
-                break
-            parts.append(leaf_text(entry))
-        else:
-            active.discard(stack.pop()[0])
-    return ",".join(parts)
-
-
-def _default_encoder_text(item: t.Any) -> str:
-    """Return the text the default encoder reads from a scalar; anything it cannot encode is empty."""
-    if isinstance(item, bytes):
-        return item.decode("utf-8")
-    if isinstance(item, (int, float, Decimal, Enum, str)):
-        return Utils.normalize_comma_elem(item)
-    return ""
-
-
-def _joining_nested_lists(
-    encoder: t.Callable[[t.Any, t.Optional[Charset], t.Optional[Format]], str],
-) -> t.Callable[[t.Any, t.Optional[Charset], t.Optional[Format]], str]:
-    """Let the default encoder write a list nested in a comma list, which it would otherwise drop."""
-
-    def encode_value(value: t.Any, charset: t.Optional[Charset], format: t.Optional[Format]) -> str:
-        if isinstance(value, (list, tuple)):
-            value = _join_nested_list(value, _default_encoder_text)
-        return encoder(value, charset, format)
-
-    return encode_value
 
 
 _INDICES_GENERATOR: t.Callable[[str, t.Optional[str]], str] = ListFormat.INDICES.generator
@@ -1210,17 +1152,22 @@ def _encode(
                 comma_effective_length = len(comma_items)
 
                 # Each item is encoded on its own and the separator is a literal comma, as in Node qs 6.17.2. The
-                # encoder is given the item itself; the default one joins a nested list, so its commas are encoded.
+                # encoder is given the item itself; while ``encoding_comma_items`` is set, ``EncodeUtils.encode`` joins a
+                # nested list, so its commas are encoded.
                 comma_values: t.List[t.Any] = _serialize_comma_items_dates(comma_items, frame.serialize_date)
                 if callable(frame.encoder):
-                    obj_keys_value: str = ",".join(
-                        "" if item is None else str(frame.encoder(item, frame.charset, frame.format))
-                        for item in comma_values
-                    )
+                    comma_token = encoding_comma_items.set(True)
+                    try:
+                        obj_keys_value: str = ",".join(
+                            "" if item is None else str(frame.encoder(item, frame.charset, frame.format))
+                            for item in comma_values
+                        )
+                    finally:
+                        encoding_comma_items.reset(comma_token)
                 else:
                     obj_keys_value = ",".join(
                         (
-                            _join_nested_list(item, Utils.normalize_comma_elem)
+                            join_nested_list(item, Utils.normalize_comma_elem)
                             if isinstance(item, (list, tuple))
                             else Utils.normalize_comma_elem(item)
                         )

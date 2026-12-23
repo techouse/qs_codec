@@ -2,6 +2,7 @@
 
 import re
 import typing as t
+from contextvars import ContextVar
 from datetime import datetime
 from decimal import Decimal
 from enum import Enum
@@ -9,6 +10,10 @@ from enum import Enum
 from ..enums.charset import Charset
 from ..enums.format import Format
 from .js_number import to_js_string
+
+# True while `encode` hands the items of a comma list to an encoder. A nested list arrives there as it is, and
+# `EncodeUtils.encode` joins it, whether it is the encoder itself or a custom encoder delegates to it.
+encoding_comma_items: "ContextVar[bool]" = ContextVar("qs_codec_encoding_comma_items", default=False)
 
 
 class EncodeUtils:
@@ -109,12 +114,18 @@ class EncodeUtils:
     ) -> str:
         """Encode a scalar value to a URL-encoded string.
 
-        - Accepts numbers, `Decimal`, `Enum`, `str`, `bool`, and `bytes`. Any other type (including `None`) yields an empty string, matching the Node `qs` behavior.
+        - Accepts numbers, `Decimal`, `Enum`, `str`, `bool`, and `bytes`. A `list` or `tuple` yields an empty string,
+          except while `encode` is passing the items of a `ListFormat.COMMA` list to an encoder: a nested list is then
+          joined with commas, as Node `qs` does, so a custom encoder can delegate to this method. Any other type
+          (including `None`) yields an empty string, matching the Node `qs` behavior.
         - For `Charset.LATIN1`, the output mirrors the JS `%uXXXX` + numeric entity trick so the result can be safely transported as latin-1.
           Each code point outside Latin-1 becomes one numeric entity (`😀` is `%26%23128512%3B`), a lone surrogate becomes U+FFFD
           (`%26%2365533%3B`), and `format` is ignored: `(` and `)` are always written as `%28` and `%29`, as Node `qs` 6.17.2 does.
         - Otherwise, values are encoded as UTF-8 using `_encode_string`.
         """
+        if isinstance(value, (list, tuple)) and encoding_comma_items.get():
+            value = join_nested_list(value, _nested_list_leaf_text)
+
         if value is None or not isinstance(value, (int, float, Decimal, Enum, str, bool, bytes)):
             return ""
 
@@ -328,3 +339,38 @@ class EncodeUtils:
     def serialize_date(dt: datetime) -> str:
         """Serialize a `datetime` to ISO-8601 using `datetime.isoformat()`."""
         return dt.isoformat()
+
+
+def join_nested_list(items: t.Union[t.List[t.Any], t.Tuple[t.Any, ...]], leaf_text: t.Callable[[t.Any], str]) -> str:
+    """Join a list nested in a comma list and the lists inside it, as JavaScript ``Array.prototype.join`` does.
+
+    Nested lists are flattened into one comma-separated text, an empty list is an empty entry, and a list that is
+    already being joined (a cycle) is an empty entry. ``leaf_text`` writes everything else. The walk is iterative.
+    """
+    parts: t.List[str] = []
+    stack: t.List[t.Tuple[int, t.Iterator[t.Any]]] = [(id(items), iter(items))]
+    active: t.Set[int] = {id(items)}
+    while stack:
+        for entry in stack[-1][1]:
+            if isinstance(entry, (list, tuple)):
+                if not entry or id(entry) in active:
+                    parts.append("")
+                    continue
+                active.add(id(entry))
+                stack.append((id(entry), iter(entry)))
+                break
+            parts.append(leaf_text(entry))
+        else:
+            active.discard(stack.pop()[0])
+    return ",".join(parts)
+
+
+def _nested_list_leaf_text(item: t.Any) -> str:
+    """Return the text the default encoder reads from a nested scalar; anything it cannot encode is empty."""
+    if isinstance(item, bytes):
+        return item.decode("utf-8")
+    if isinstance(item, bool):
+        return "true" if item else "false"
+    if isinstance(item, (int, float, Decimal, Enum, str)):
+        return to_js_string(item)
+    return ""
