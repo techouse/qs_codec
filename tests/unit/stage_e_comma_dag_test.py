@@ -907,3 +907,19 @@ class TestStageECommaDag:
             encode({"a": [row]}, EncodeOptions(list_format=ListFormat.COMMA, encode=False, serialize_date=serialize))
             == expected
         )
+
+    def test_serializer_edit_shows_in_a_list_opened_after_the_first_date(self) -> None:
+        """A nested list reached after reuse was given up is read live too."""
+        inner: t.List[t.Any] = [datetime(2002, 1, 1), "tail"]
+        calls = 0
+
+        def serialize(_dt: datetime) -> str:
+            nonlocal calls
+            calls += 1
+            if calls == 2:
+                inner.append("more")
+            return f"T{calls}"
+
+        options = EncodeOptions(list_format=ListFormat.COMMA, encode=False, serialize_date=serialize)
+
+        assert encode({"a": [[datetime(2001, 1, 1), inner]]}, options) == "a=T1,T2,tail,more"

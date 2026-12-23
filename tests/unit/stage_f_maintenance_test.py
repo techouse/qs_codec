@@ -320,6 +320,20 @@ class TestFailedMergePutsChildListsBack:
 
         assert shared == [UNDEFINED, "x"]
 
+    def test_changes_are_undone_newest_first(self) -> None:
+        # Position 0 of one list is filled, then overwritten: only newest-first replay ends at the first value.
+        shared: t.List[t.Any] = [UNDEFINED, "x"]
+        options = DecodeOptions(list_limit=3, raise_on_limit_exceeded=True)
+
+        with pytest.raises(ValueError, match="List limit exceeded"):
+            Utils.merge(
+                {"a": shared, "b": shared, "c": ["p"]},
+                {"a": [["y"]], "b": [["z"]], "c": ["q", "r", "s"]},
+                options,
+            )
+
+        assert shared == [UNDEFINED, "x"]
+
     def test_user_error_after_a_child_merge_restores_it(self) -> None:
         class Broken(t.Dict[str, t.Any]):
             def items(self) -> t.Any:
