@@ -301,6 +301,7 @@ def _pop_current_node(state: CycleState, node_key: t.Any) -> None:
         del state.entries[key_id]
 
 
+# A list is remembered once its walk counted this many items, itself included; 128 spares small lists an entry each.
 _MIN_CACHE_SUBTREE_WORK: int = 128
 
 

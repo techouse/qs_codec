@@ -78,11 +78,38 @@ class UntrustedList(list):
     """Use normal list iteration while starting COMMA preparation with caching disabled."""
 
 
+def _assert_reuse_is_working(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Fail at a small depth, so that a deep case cannot hang if shared lists are walked at every occurrence."""
+    encode_module = import_module("qs_codec.encode")
+    walks = 0
+
+    def counting_iter(value: t.Iterable[t.Any]) -> t.Iterator[t.Any]:
+        nonlocal walks
+        walks += 1
+        return iter(value)
+
+    as_tuple: t.Tuple[t.Any, ...] = ("x",)
+    for _ in range(16):
+        as_tuple = (as_tuple, as_tuple)
+
+    for dag in (_make_dag(16), as_tuple):
+        walks = 0
+        with monkeypatch.context() as patched:
+            patched.setattr(encode_module, "iter", counting_iter, raising=False)
+            encode(
+                {"a": [dag]},
+                EncodeOptions(list_format=ListFormat.COMMA, encode_values_only=True, encoder=lambda *_: "."),
+            )
+        # without reuse the walk opens 2^17 - 1 containers
+        assert 0 < walks < 1000
+
+
 class TestStageECommaDag:
     """Stage E PY-M13 COMMA DAG preprocessing invariants."""
 
-    def test_clean_shared_dag_linear_depth_and_original_identity(self) -> None:
+    def test_clean_shared_dag_linear_depth_and_original_identity(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """Clean shared list/tuple DAGs stay linear and preserve original identity."""
+        _assert_reuse_is_working(monkeypatch)
         # Depth 40 would require 2^41 - 1 (~2.2 trillion) visits without memoisation.
         dag = _make_dag(40)
         received: t.List[t.Any] = []
@@ -505,7 +532,9 @@ class TestStageECommaDag:
         )
         assert checked == ["encoder", "encoder", "filter"]
 
-    def test_callback_mutations_remove_replace_cycle_deepen_another_date_ancestor_throw_reentrant(self) -> None:
+    def test_callback_mutations_remove_replace_cycle_deepen_another_date_ancestor_throw_reentrant(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
         """All callback mutation, throw, and re-entrant encode scenarios preserve exact semantics."""
         d1 = datetime(2026, 1, 1, tzinfo=timezone.utc)
         d2 = datetime(2027, 1, 1, tzinfo=timezone.utc)
@@ -593,6 +622,7 @@ class TestStageECommaDag:
 
         # 7. Nested re-entrant encode() inside callback (cache isolation)
         nested_results: t.List[str] = []
+        _assert_reuse_is_working(monkeypatch)
         inner_dag = _make_dag(25)
 
         def sd_reentrant(_dt: datetime) -> str:
@@ -827,3 +857,53 @@ class TestStageECommaDag:
         for _ in range(3000):
             deep = [deep]
         assert encode({"a": [deep]}, EncodeOptions(list_format=ListFormat.COMMA, encode_values_only=True)) == "a=z"
+
+    def test_list_that_met_a_cycle_is_never_remembered(self) -> None:
+        """A list above the reuse threshold that holds itself is prepared again at every occurrence."""
+        cyclic: t.List[t.Any] = ["x"] * 200
+        cyclic.append(cyclic)
+        parent = [cyclic]  # taken out of reuse by its child
+        received: t.List[t.Any] = []
+
+        encode(
+            {"a": [cyclic, cyclic, [parent, parent]]},
+            EncodeOptions(
+                list_format=ListFormat.COMMA,
+                encode_values_only=True,
+                encoder=lambda v, _c, _f: (received.append(v), ".")[1],
+            ),
+        )
+
+        cut = ["x"] * 200 + [""]
+        assert received == [cut, cut, [[cut], [cut]]]
+
+    @pytest.mark.parametrize(
+        "edit, expected",
+        [
+            (lambda row: row.__setitem__(2, "new"), "a=T1,T2,new"),
+            (lambda row: row.append("more"), "a=T1,T2,tail,more"),
+            (lambda row: row.pop(), "a=T1,T2"),
+            (lambda row: row.append(datetime(2003, 1, 1)), "a=T1,T2,tail,T3"),
+            # the second date moves up a place and is read, and serialized, again
+            (lambda row: row.insert(0, "head"), "a=T1,T2,T3,tail"),
+        ],
+        ids=["replace-tail", "append-string", "remove-last", "append-date", "insert-head"],
+    )
+    def test_serializer_edits_the_list_after_a_date_was_replaced(
+        self, edit: t.Callable[[t.List[t.Any]], t.Any], expected: str
+    ) -> None:
+        """The walk keeps the dates already replaced and reads the rest from the live list, as Node ``qs`` does."""
+        row: t.List[t.Any] = [datetime(2001, 1, 1), datetime(2002, 1, 1), "tail"]
+        calls = 0
+
+        def serialize(_dt: datetime) -> str:
+            nonlocal calls
+            calls += 1
+            if calls == 2:
+                edit(row)
+            return f"T{calls}"
+
+        assert (
+            encode({"a": [row]}, EncodeOptions(list_format=ListFormat.COMMA, encode=False, serialize_date=serialize))
+            == expected
+        )
