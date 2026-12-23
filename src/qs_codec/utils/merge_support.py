@@ -99,6 +99,48 @@ class SparseList:
         return ConflictList(values) if self.conflict else values
 
 
+# Merging repeated references to one container may visit this many entries, or this many times the size of the input.
+MAX_MERGED_ENTRIES: int = 100_000
+MAX_MERGED_ENTRIES_FACTOR: int = 10
+
+
+class MergeBudget:
+    """Counts the entries one decode visits when its input holds a container in several places.
+
+    Every merge, copy and scan of a container counts. Nothing is counted unless a container is ``shared``.
+    """
+
+    __slots__: t.Tuple[str, ...] = ("shared", "entries", "limit", "_spent")
+
+    def __init__(self) -> None:
+        """Start with no shared container known and nothing merged."""
+        self.shared: bool = False
+        self.entries: int = 0
+        self.limit: int = MAX_MERGED_ENTRIES
+        self._spent: int = 0
+
+    def allow_for(self, items: t.Iterable[t.Tuple[t.Any, t.Any]], *, split_commas: bool) -> None:
+        """Set the limit from the size of the input.
+
+        The size is the ``entries`` of all its containers, the length of each top-level key and, with ``split_commas``,
+        the further elements a top-level string is split into. ``items`` are the top-level pairs.
+        """
+        size: int = self.entries
+        for key, value in items:
+            size += len(str(key))
+            if split_commas and isinstance(value, str):
+                size += value.count(",")
+        self.limit = max(MAX_MERGED_ENTRIES, MAX_MERGED_ENTRIES_FACTOR * size)
+
+    def spend(self, container: t.Any) -> None:
+        """Count one merge, copy or scan of ``container``, and raise once the entries are past the limit."""
+        self._spent += 1 + (len(container.entries) if isinstance(container, SparseList) else len(container))
+        if self._spent > self.limit:
+            raise ValueError(
+                f"Merge limit exceeded: Only {self.limit} entries may be merged when a container is used in several places."
+            )
+
+
 # the types a merge treats as a list (typed loosely: `isinstance` would otherwise narrow to their union)
 SEQUENCE_TYPES: t.Any = (list, tuple, SparseList)
 

@@ -1,3 +1,4 @@
+# pylint: disable=too-many-lines
 """Query string **decoder** (a.k.a. parser) with feature parity to the Node.js `qs` package.
 
 Highlights
@@ -28,7 +29,7 @@ from .models.decode_options import DecodeOptions
 from .models.overflow_dict import CommaOverflowDict, ConflictDict, ConflictList, OverflowDict, parse_canonical_index
 from .models.structured_key_scan import StructuredKeyScan
 from .utils.decode_utils import DecodeUtils
-from .utils.merge_support import SparseList
+from .utils.merge_support import SEQUENCE_TYPES, MergeBudget, SparseList  # noqa: I101  # as in utils.py
 from .utils.utils import Utils
 
 # Percent escapes are case-insensitive, so the sentinels are compared lower-cased.
@@ -83,11 +84,14 @@ def _resolve_copy_value(
     memo: t.Dict[int, t.Any],
     keepalive: t.List[t.Any],
     pending_mutables: t.List[t.Tuple[t.Any, t.Any]],
+    budget: MergeBudget,
 ) -> t.Any:
     """Resolve a copied value iteratively, preserving tuples and cycles through mutable shells."""
     if isinstance(root_val, (Mapping, list)):
         obj_id: int = id(root_val)
-        if obj_id not in memo:
+        if obj_id in memo:
+            budget.shared = True
+        else:
             shell: t.Any = _alloc_copy_shell(root_val)
             memo[obj_id] = shell
             keepalive.append(root_val)
@@ -99,6 +103,7 @@ def _resolve_copy_value(
 
     root_id: int = id(root_val)
     if root_id in memo:
+        budget.shared = True
         return memo[root_id]
 
     tuple_stack: t.List[t.Tuple[t.Tuple[t.Any, ...], bool]] = [(root_val, False)]
@@ -106,8 +111,10 @@ def _resolve_copy_value(
         cur_tuple, expanded = tuple_stack.pop()
         cur_id: int = id(cur_tuple)
         if cur_id in memo:
+            budget.shared = True
             continue
         if expanded:
+            budget.entries += len(cur_tuple)
             memo[cur_id] = tuple(
                 memo[id(item)] if isinstance(item, (Mapping, list, tuple)) else item for item in cur_tuple
             )
@@ -117,24 +124,30 @@ def _resolve_copy_value(
         for item in cur_tuple:
             if isinstance(item, (Mapping, list)):
                 item_id: int = id(item)
-                if item_id not in memo:
+                if item_id in memo:
+                    budget.shared = True
+                else:
                     item_shell: t.Any = _alloc_copy_shell(item)
                     memo[item_id] = item_shell
                     keepalive.append(item)
                     pending_mutables.append((item, item_shell))
-            elif isinstance(item, tuple) and id(item) not in memo:
-                tuple_stack.append((item, False))
+            elif isinstance(item, tuple):
+                if id(item) in memo:
+                    budget.shared = True
+                else:
+                    tuple_stack.append((item, False))
 
     return memo[root_id]
 
 
-def _copy_input(mapping: t.Mapping[str, t.Any]) -> t.Dict[str, t.Any]:
+def _copy_input(mapping: t.Mapping[str, t.Any], budget: MergeBudget) -> t.Dict[str, t.Any]:
     """Iteratively copy structured caller input so ``merge`` and ``compact`` never mutate it.
 
     Copies every ``Mapping`` to a fresh ``dict`` (preserving ``OverflowDict``/``CommaOverflowDict``
     and ``ConflictDict`` metadata), every ``list`` to a fresh ``list`` (preserving ``ConflictList``),
     and every ``tuple`` to a fresh ``tuple`` with copied elements. Shared references and cycles
     (including cycles passing through tuples) are preserved; opaque objects are kept by reference.
+    ``budget`` learns whether a container is met a second time and how many entries there are.
     """
     result: t.Dict[str, t.Any] = {}
     memo: t.Dict[int, t.Any] = {id(mapping): result}
@@ -148,15 +161,16 @@ def _copy_input(mapping: t.Mapping[str, t.Any]) -> t.Dict[str, t.Any]:
         if isinstance(src, Mapping):
             if isinstance(dst, (OverflowDict, ConflictDict)):
                 for k, v in src.items():
-                    dict.__setitem__(dst, k, _resolve_copy_value(v, memo, keepalive, pending_mutables))
+                    dict.__setitem__(dst, k, _resolve_copy_value(v, memo, keepalive, pending_mutables, budget))
                 if isinstance(dst, OverflowDict) and isinstance(src, OverflowDict):
                     dst.merge_generated_from(src)
             else:
                 for k, v in src.items():
-                    dst[k] = _resolve_copy_value(v, memo, keepalive, pending_mutables)
+                    dst[k] = _resolve_copy_value(v, memo, keepalive, pending_mutables, budget)
         elif isinstance(src, list):
             for item in src:
-                dst.append(_resolve_copy_value(item, memo, keepalive, pending_mutables))
+                dst.append(_resolve_copy_value(item, memo, keepalive, pending_mutables, budget))
+        budget.entries += len(dst)
 
     return result
 
@@ -185,6 +199,9 @@ def decode(
     ------
     ValueError
         If ``value`` is neither ``str`` nor ``Mapping``, or when limits are violated under ``raise_on_limit_exceeded=True``.
+        Also, whatever the options, when merging repeated references to one container visits more than 100,000
+        entries, or ten times the size of the input if that is more. Such references come from a mapping input that
+        holds a container in several places, or from a custom decoder that returns one object for several values.
 
     Notes
     -----
@@ -212,10 +229,11 @@ def decode(
     str_value: str = t.cast(str, value) if decode_from_string else ""
     mapping_value: t.Mapping[str, t.Any] = t.cast(t.Mapping[str, t.Any], value) if not decode_from_string else {}
 
+    budget: MergeBudget = MergeBudget()
     if decode_from_string:
-        temp_obj: t.Optional[t.Dict[str, t.Any]] = _parse_query_string_values(str_value, opts)
+        temp_obj: t.Optional[t.Dict[str, t.Any]] = _parse_query_string_values(str_value, opts, budget)
     else:
-        temp_obj = _copy_input(mapping_value)
+        temp_obj = _copy_input(mapping_value, budget)
     if not temp_obj:
         return obj
 
@@ -227,6 +245,12 @@ def decode(
 
     # Track lists promoted to `SparseList` so aliases and cycles keep one list identity across merges and compaction.
     sparse_by_origin: t.Dict[int, SparseList] = {}
+
+    # Entries are counted only when the input holds a container in several places.
+    counted: t.Optional[MergeBudget] = None
+    if budget.shared:
+        budget.allow_for(temp_obj.items(), split_commas=opts.comma and not decode_from_string)
+        counted = budget
 
     # The copied mapping can also be a nested merge target if the input references its root.
     # For string queries, follow JS `Object.keys(tempObj)` order (array indices 0..2^32-2 ascending, then others).
@@ -242,14 +266,20 @@ def decode(
             # historical merge semantics instead of overwriting.
             if key in obj:
                 obj = Utils.merge(  # type: ignore [assignment]
-                    obj, {key: val}, opts, _own=True, _sparse_by_origin=sparse_by_origin
+                    obj, {key: val}, opts, _own=True, _sparse_by_origin=sparse_by_origin, _budget=counted
                 )
             else:
                 obj[key] = val
             continue
 
         new_obj: t.Any = _parse_keys(
-            key, val, opts, decode_from_string, parse_lists=opts.parse_lists, _sparse_by_origin=sparse_by_origin
+            key,
+            val,
+            opts,
+            decode_from_string,
+            parse_lists=opts.parse_lists,
+            _sparse_by_origin=sparse_by_origin,
+            _budget=counted,
         )
 
         if not obj and isinstance(new_obj, dict) and not isinstance(new_obj, (OverflowDict, ConflictDict)):
@@ -257,7 +287,7 @@ def decode(
             continue
 
         obj = Utils.merge(  # type: ignore [assignment]
-            obj, new_obj, opts, _own=True, _sparse_by_origin=sparse_by_origin
+            obj, new_obj, opts, _own=True, _sparse_by_origin=sparse_by_origin, _budget=counted
         )
 
     return Utils.compact(obj, _sparse_by_origin=sparse_by_origin)
@@ -570,7 +600,9 @@ def _fold_bracket_spellings(
         obj[survivor] = folded
 
 
-def _parse_query_string_values(value: str, options: DecodeOptions) -> t.Dict[str, t.Any]:
+def _parse_query_string_values(
+    value: str, options: DecodeOptions, budget: t.Optional[MergeBudget] = None
+) -> t.Dict[str, t.Any]:
     """Tokenize a raw query string into a flat ``Dict[str, Any]``.
 
     Responsibilities
@@ -799,7 +831,7 @@ def _parse_query_string_values(value: str, options: DecodeOptions) -> t.Dict[str
         isinstance(value, (Mapping, list, tuple)) for value in obj.values()
     ):
         # Copy all callback containers together to preserve aliases and cycles across tokens.
-        return _copy_input(obj)
+        return _copy_input(obj, budget if budget is not None else MergeBudget())
     return obj
 
 
@@ -811,6 +843,7 @@ def _parse_object(
     *,
     parse_lists: t.Optional[bool] = None,
     _sparse_by_origin: t.Optional[t.Dict[int, SparseList]] = None,
+    _budget: t.Optional[MergeBudget] = None,
 ) -> t.Any:
     """Fold a flat key-path chain into nested containers.
 
@@ -876,6 +909,9 @@ def _parse_object(
         if root == "[]" and parse_lists_enabled:
             # An inner `a[5]` is already detached (`origin is None`); a promoted alias keeps `c[]` snapshot semantics
             # without materializing holes, while still enforcing `list_limit` on its length.
+            if _budget is not None and isinstance(leaf, SEQUENCE_TYPES):
+                # The list is copied below.
+                _budget.spend(leaf)
             if Utils.is_overflow(leaf):
                 obj = leaf
             elif isinstance(leaf, SparseList):
@@ -945,6 +981,7 @@ def _parse_keys(
     *,
     parse_lists: t.Optional[bool] = None,
     _sparse_by_origin: t.Optional[t.Dict[int, SparseList]] = None,
+    _budget: t.Optional[MergeBudget] = None,
 ) -> t.Any:
     """Split a full key string into segments and dispatch to ``_parse_object``.
 
@@ -961,5 +998,11 @@ def _parse_keys(
     )
 
     return _parse_object(
-        keys, val, options, values_parsed, parse_lists=parse_lists, _sparse_by_origin=_sparse_by_origin
+        keys,
+        val,
+        options,
+        values_parsed,
+        parse_lists=parse_lists,
+        _sparse_by_origin=_sparse_by_origin,
+        _budget=_budget,
     )

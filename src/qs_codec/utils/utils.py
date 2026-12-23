@@ -35,9 +35,10 @@ from ..models.overflow_dict import (
 )
 from ..models.undefined import UNDEFINED, Undefined
 from .js_number import to_js_string
-from .merge_support import (
+from .merge_support import (  # noqa: I101  # isort puts constants before classes, flake8 ignores case
     MAX_DENSE_GAP,
     SEQUENCE_TYPES,
+    MergeBudget,
     SparseList,
     _append_overflow_value,
     _copy_overflow_append_value,
@@ -221,6 +222,7 @@ class Utils:
         _active_pairs: t.Optional[t.Set[t.Tuple[int, int]]] = None,
         _own: bool = False,
         _sparse_by_origin: t.Optional[t.Dict[int, SparseList]] = None,
+        _budget: t.Optional[MergeBudget] = None,
     ) -> t.Union[t.Dict[str, t.Any], t.List[t.Any], t.Tuple[t.Any], t.Any]:
         """
         Merge `source` into `target` in a qs-compatible way.
@@ -303,6 +305,8 @@ class Utils:
                         if source_len > target_len + MAX_DENSE_GAP or (
                             source_len > target_len + 1 and target_len >= MAX_DENSE_GAP
                         ):
+                            if _budget is not None:
+                                _budget.spend(frame.target)
                             promoted: SparseList = SparseList.from_values(frame.target)
                             if promoted.origin is not None:
                                 sparse_by_origin[id(promoted.origin)] = promoted
@@ -334,6 +338,8 @@ class Utils:
                             continue
                         active_pairs.add(pair)
                         frame.active_pair = pair
+                        if _budget is not None:
+                            _budget.spend(current_source)
 
                     # Every branch below writes into an overflow target, so a direct caller's is copied first. This comes
                     # after the pair above, which has to identify the caller's object for a cycle to terminate.
@@ -354,11 +360,19 @@ class Utils:
                             own=_own,
                             sparse_by_origin=sparse_by_origin,
                         )
+                        if (
+                            _budget is not None
+                            and isinstance(current_target, SEQUENCE_TYPES)
+                            and (last_result is not current_target or not frame.options.parse_lists)
+                        ):
+                            _budget.spend(current_target)
                         _pop_merge_frame(stack, active_pairs)
                         continue
 
                     if not isinstance(current_target, _CONTAINER_TYPES):
                         # The target is a value: the two become a list, or an overflow mapping past the limit.
+                        if _budget is not None and (source_is_sequence or source_is_overflow):
+                            _budget.spend(current_source)
                         last_result = _merge_into_scalar_target(current_target, current_source, frame.options)
                         _pop_merge_frame(stack, active_pairs)
                         continue
@@ -375,6 +389,8 @@ class Utils:
                         isinstance(current_target, ConflictDict) or _is_conflict_list(current_target)
                     ):
                         if target_is_sequence:
+                            if _budget is not None:
+                                _budget.spend(current_target)
                             overflow_target = OverflowDict(
                                 {str(i): item for i, item in _occupied(current_target)},
                                 max_index=len(current_target) - 1,
@@ -390,6 +406,11 @@ class Utils:
 
                     if source_is_sequence:
                         if target_is_sequence:
+                            # With `parse_lists` off the whole target is scanned for holes, and a tuple is copied.
+                            if _budget is not None and (
+                                not frame.options.parse_lists or isinstance(current_target, tuple)
+                            ):
+                                _budget.spend(current_target)
                             # If the target sequence contains `Undefined`, we may need to promote it
                             # to a dict keyed by indices for stable writes.
                             if not frame.options.parse_lists and _has_holes(current_target):
@@ -433,6 +454,8 @@ class Utils:
 
                     # The source is a mapping from here on.
                     if target_is_sequence:
+                        if _budget is not None:
+                            _budget.spend(current_target)
                         target_values = {str(i): item for i, item in _occupied(current_target)}
                         if source_is_overflow:
                             source_overflow = t.cast(OverflowDict, current_source)
@@ -446,6 +469,8 @@ class Utils:
 
                     # Prepare a mutable target we can merge into; promote plain mappings when merging an overflow source.
                     if source_is_overflow and not Utils.is_overflow(current_target):
+                        if _budget is not None:
+                            _budget.spend(current_target)
                         source_overflow = t.cast(OverflowDict, current_source)
                         seeded_max = _max_canonical_index(
                             t.cast(t.Mapping[t.Any, t.Any], current_target), source_overflow.max_index
@@ -577,6 +602,8 @@ class Utils:
                     if frame.list_index >= len(frame.list_positions):
                         enforced = _enforce_list_target_limit(merged_list, frame.options)
                         if enforced is not merged_list:
+                            if _budget is not None:
+                                _budget.spend(merged_list)
                             _restore_list_target(frame)
                         _pop_merge_frame(stack, active_pairs)
                         last_result = enforced
