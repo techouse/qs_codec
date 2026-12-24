@@ -182,6 +182,10 @@ class TestMergeBudget:
         with pytest.raises(ValueError, match=LIMIT_ERROR):
             decode(f"{_pairs(12)}&{'&'.join(keys)}", _options({"k": "v"}))
 
+    def test_a_copy_of_a_copy_is_not_counted(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        _low_limit(monkeypatch, 150)
+        assert len(decode(_shared({"a[][]": _LIST}), DecodeOptions(**_WIDE))["a"]) == 100
+
     def test_tuple_entries_are_part_of_the_input_size(self, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setattr(merge_support, "MAX_MERGED_ENTRIES", 100)
         shared: t.Dict[str, t.Any] = {}
@@ -297,6 +301,7 @@ _TOKENIZER_COPIES: t.Dict[str, t.Tuple[str, t.Dict[str, t.Any]]] = {
     "held value folded": ("p=L&p[]=x", {}),
     "added value folded": ("p[]=x&p=L", {}),
     "list converted for numeric entities": ("p=L", {"charset": Charset.LATIN1, "interpret_numeric_entities": True}),
+    "list copied by a [] key": ("p[]y=L", {}),
 }
 
 
@@ -310,6 +315,31 @@ class TestQueryCopies:
         assert decode(query, DecodeOptions(decoder=decoder, **options))
         with pytest.raises(ValueError, match=LIMIT_ERROR):
             decode(f"s=S&t=S&{query}", DecodeOptions(decoder=decoder, **options))
+
+    @pytest.mark.parametrize("key", ["a[]y", "a[][]y"])
+    def test_a_copy_of_a_joined_list_is_not_counted_again(self, key: str) -> None:
+        # The query reads each as a `[]` key only once its 50 values are joined, which counted them.
+        options = DecodeOptions(decoder=_cached(L=["v"] * 1_000), list_limit=10_000_000)
+        assert len(decode("&".join([f"{key}=L"] * 50), options)["a"]) == 50_000
+
+    @pytest.mark.parametrize(
+        "query, options",
+        [
+            ("&".join(["a=M"] * 150), {}),
+            ("&".join(["a=1"] + ["a=M", "a[]=M"] * 75), {"list_limit": 10_000_000}),
+            ("&".join(["a=B"] * 12 + ["z=O"] * 2), {}),
+            ("&".join(["a=L"] * 95), {"comma": True}),
+            ("&".join(f"p{i}[={'k' * 195}]=L&p{i}[={'k' * 195}]=x" for i in range(101)), {}),
+        ],
+        ids=["one mapping per element", "folded", "byte arrays", "comma group", "keys that hold ="],
+    )
+    def test_ordinary_use_of_cached_values_is_decoded(self, query: str, options: t.Dict[str, t.Any]) -> None:
+        cached = _cached(L=["v"] * 1_000, M={f"k{i}": "v" for i in range(1_000)}, O=["v"])
+
+        def decoder(value: t.Optional[str], *args: t.Any, **kwargs: t.Any) -> t.Any:
+            return bytearray(10_000) if value == "B" else cached(value, *args, **kwargs)
+
+        assert decode(query, DecodeOptions(decoder=decoder, **options))
 
     def test_a_list_only_copied_out_of_is_still_shared(self, monkeypatch: pytest.MonkeyPatch) -> None:
         _low_limit(monkeypatch, 150)

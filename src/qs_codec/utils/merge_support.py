@@ -145,6 +145,7 @@ class MergeBudget:
         "entries",
         "limit",
         "parts",
+        "made",
         "_size",
         "_spent",
         "_returned",
@@ -160,6 +161,7 @@ class MergeBudget:
         self.entries: int = 0
         self.limit: int = MAX_MERGED_ENTRIES
         self.parts: t.Sequence[str] = ()  # the parts of a query string, for its size while it is still being read
+        self.made: t.AbstractSet[str] = frozenset()  # the query keys whose list was made while it was read
         self._size: t.Optional[int] = None  # the input size, without what a decoder returned
         self._spent: int = 0
         # The containers a custom decoder returned, and those inside them that have been measured, by identity.
@@ -189,6 +191,15 @@ class MergeBudget:
         if times:
             self._uncounted[id(value)] = times - 1
             self.spend(value)
+
+    def record_made(self, values: t.Mapping[str, t.Any]) -> None:
+        """Record the keys whose list the query tokenizer made rather than got from the decoder.
+
+        What such a list holds was counted as the list was made, so the copy a ``[]`` key makes of it is not.
+        """
+        self.made = {
+            key for key, value in values.items() if isinstance(value, list) and id(value) not in self._returned
+        }
 
     def allow_for(self, items: t.Iterable[t.Tuple[t.Any, t.Any]], *, split_commas: bool) -> None:
         """Set the limit from the size of the input.

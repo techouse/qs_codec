@@ -281,6 +281,7 @@ def decode(
             parse_lists=opts.parse_lists,
             _sparse_by_origin=sparse_by_origin,
             _budget=counted,
+            _made_leaf=key in budget.made,
         )
 
         if not obj and isinstance(new_obj, dict) and not isinstance(new_obj, (OverflowDict, ConflictDict)):
@@ -858,6 +859,8 @@ def _parse_query_string_values(
         # Copy all callback containers together to preserve aliases and cycles across tokens.
         # What the copy holds includes lists made here, so only what it finds shared is kept.
         found: MergeBudget = MergeBudget()
+        if watched is not None:
+            watched.record_made(obj)
         copied: t.Dict[str, t.Any] = _copy_input(obj, found)
         if watched is not None and found.shared:
             watched.shared = True
@@ -874,6 +877,7 @@ def _parse_object(
     parse_lists: t.Optional[bool] = None,
     _sparse_by_origin: t.Optional[t.Dict[int, SparseList]] = None,
     _budget: t.Optional[MergeBudget] = None,
+    _made_leaf: bool = False,
 ) -> t.Any:
     """Fold a flat key-path chain into nested containers.
 
@@ -930,6 +934,10 @@ def _parse_object(
         # A comma-split value (object input) past the limit becomes an overflow mapping, as in a query string.
         leaf = CommaOverflowDict({str(idx): item for idx, item in enumerate(leaf)}, max_index=len(leaf) - 1)
 
+    # The leaf, unless it is a list made while the query was read. Only its own `[]` copy counts towards the merge
+    # limit, not a copy of that copy.
+    counted_leaf: t.Any = None if _made_leaf else leaf
+
     # Walk the chain from the leaf to the root, building nested containers on the way out.
     i: int
     for i in reversed(range(len(chain))):
@@ -939,7 +947,7 @@ def _parse_object(
         if root == "[]" and parse_lists_enabled:
             # An inner `a[5]` is already detached (`origin is None`); a promoted alias keeps `c[]` snapshot semantics
             # without materializing holes, while still enforcing `list_limit` on its length.
-            if _budget is not None and isinstance(leaf, SEQUENCE_TYPES):
+            if _budget is not None and leaf is counted_leaf and isinstance(leaf, SEQUENCE_TYPES):
                 # The list is copied below.
                 _budget.spend(leaf)
             if Utils.is_overflow(leaf):
@@ -1012,6 +1020,7 @@ def _parse_keys(
     parse_lists: t.Optional[bool] = None,
     _sparse_by_origin: t.Optional[t.Dict[int, SparseList]] = None,
     _budget: t.Optional[MergeBudget] = None,
+    _made_leaf: bool = False,
 ) -> t.Any:
     """Split a full key string into segments and dispatch to ``_parse_object``.
 
@@ -1035,4 +1044,5 @@ def _parse_keys(
         parse_lists=parse_lists,
         _sparse_by_origin=_sparse_by_origin,
         _budget=_budget,
+        _made_leaf=_made_leaf,
     )
