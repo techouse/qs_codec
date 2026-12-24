@@ -84,11 +84,9 @@ def _resolve_copy_value(
             budget.shared = True
             continue
         if expanded:
-            budget.entries += len(cur_tuple)
             memo[cur_id] = tuple(
                 memo[id(item)] if isinstance(item, (Mapping, list, tuple)) else item for item in cur_tuple
             )
-            budget.mark(memo[cur_id])
             keepalive.append(cur_tuple)
             continue
         tuple_stack.append((cur_tuple, True))
@@ -118,15 +116,10 @@ def _copy_input(mapping: t.Mapping[str, t.Any], budget: MergeBudget) -> t.Dict[s
     and ``ConflictDict`` metadata), every ``list`` to a fresh ``list`` (preserving ``ConflictList``),
     and every ``tuple`` to a fresh ``tuple`` with copied elements. Shared references and cycles
     (including cycles passing through tuples) are preserved; opaque objects are kept by reference.
-    ``budget`` learns whether a container is met a second time and how many entries there are.
+    ``budget`` learns whether a container is met a second time and, if one is, how many entries there are.
     """
     result: t.Dict[str, t.Any] = {}
     memo: t.Dict[int, t.Any] = {id(mapping): result}
-    # With a custom decoder ``mapping`` holds what was read from a query string: the lists directly in it that the
-    # decoder did not return were built by decode. Every other list and tuple came from the input.
-    built: t.Set[int] = set()
-    if budget.parts is not None:
-        built = {id(item) for item in mapping.values() if isinstance(item, list) and not budget.holds(item)}
     # Pin every memoized source container for the duration of the copy so lazy Mapping
     # implementations cannot have transient containers freed and their id() reused.
     keepalive: t.List[t.Any] = [mapping]
@@ -146,9 +139,17 @@ def _copy_input(mapping: t.Mapping[str, t.Any], budget: MergeBudget) -> t.Dict[s
         elif isinstance(src, list):
             for item in src:
                 dst.append(_resolve_copy_value(item, memo, keepalive, pending_mutables, budget))
-            if id(src) not in built:
-                budget.mark(dst)
-        budget.entries += len(dst)
+
+    if budget.shared:  # only then is anything counted
+        # With a custom decoder ``mapping`` holds what was read from a query string: the lists directly in it that the
+        # decoder did not return were built by decode. Every other list and tuple came from the input.
+        built: t.Set[int] = set()
+        if budget.parts is not None:
+            built = {id(item) for item in mapping.values() if isinstance(item, list) and not budget.holds(item)}
+        for source_id, copied in memo.items():
+            budget.entries += len(copied)
+            if isinstance(copied, (list, tuple)) and source_id not in built:
+                budget.mark(copied)
 
     return result
 
@@ -599,13 +600,14 @@ def _parse_query_string_values(
             else:
                 val = decoder_fn(parsed_value, charset, kind=DecodeKind.VALUE)
 
-            if watched is not None:
+            # Most values are text: there is nothing to note for them, and looking up an abstract type is slow.
+            if watched is not None and val.__class__ is not str:
                 # What the decoder returned: the value, or each element of a comma-split one.
                 split: bool = isinstance(parsed_value, (list, tuple))
                 if split:
                     watched.split += len(val)
                 for item in val if split else (val,):
-                    if isinstance(item, (Mapping, list, tuple)):
+                    if item.__class__ is not str and isinstance(item, (Mapping, list, tuple)):
                         watched.note(item)
 
         if (
