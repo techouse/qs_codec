@@ -592,6 +592,10 @@ or a plain object is; a ``bytearray`` is empty too. ``encode=False`` writes ``st
 ``time`` values do not go through ``serialize_date``, which only takes a ``datetime``. Convert a numpy array with
 ``.tolist()``, or it is written as ``[1 2]``.
 
+A key that is not a ``str`` is written as text, at the top level as below it: ``{None: 'a', True: 'b', 2.0: 'c'}`` is
+``None=a&True=b&2=c``, where Node ``qs`` writes ``null`` and ``true``. An ``int`` or ``float`` key is written as that
+value is (``2.0`` is ``2``). Other keys are written with ``str()``, so a ``bytes`` key is ``b'…'``: decode it first.
+
 The default encoder reads ``bytes`` values as UTF-8, whichever ``charset`` is
 selected, and raises ``UnicodeDecodeError`` for bytes that are not valid UTF-8
 (Node ``qs`` writes ``U+FFFD`` instead). Decode them yourself, for example with
@@ -996,7 +1000,9 @@ To affect the order of parameter keys, you can set a ``Callable`` in the
 Finally, you can use the :py:attr:`filter <qs_codec.models.encode_options.EncodeOptions.filter>` option to restrict
 which keys will be included in the encoded output. If you pass a ``Callable``, it will be called for each key to obtain
 the replacement value. Otherwise, if you pass a ``list``, it will be used to select properties and ``list`` indices to
-be encoded:
+be encoded. An entry selects the key that is equal to it, so ``1`` selects the key ``1`` and not ``'1'`` (Node ``qs``
+selects both). A ``list`` item is selected by its ``int`` index; in a ``list`` passed to ``encode`` itself, the index as
+a ``str`` selects it too.
 
 .. code:: python
 

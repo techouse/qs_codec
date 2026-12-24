@@ -248,6 +248,9 @@ Use these options with `qs.encode(data, qs.EncodeOptions(...))`:
   `comma_round_trip=True`.
 - Drop `None` items before comma-joining lists: `comma_compact_nulls=True`.
 - Dot notation for nested dictionaries: `allow_dots=True`.
+- Keys that are not `str` are written as text at every level: `{1: "a"}` is
+  `1=a`, and a `None` or `True` key is written as `None` or `True`, where Node
+  writes `null` or `true`.
 - Literal dots in keys: `encode_dot_in_keys=True`; leave `allow_dots`
   unspecified or set it explicitly based on whether nested paths should use
   dot notation.
@@ -258,7 +261,7 @@ Use these options with `qs.encode(data, qs.EncodeOptions(...))`:
 - Disable percent encoding entirely for debugging or documented examples:
   `encode=False`.
 - Emit `None` without `=`: `strict_null_handling=True`.
-- Omit `None` keys: `skip_nulls=True`.
+- Omit keys whose value is `None`: `skip_nulls=True`.
 - Emit empty lists as `foo[]`: `allow_empty_lists=True`.
 - Omit arbitrary keys by filtering them out of the input mapping before
   encoding; avoid internal sentinels in application snippets.
