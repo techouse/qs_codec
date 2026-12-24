@@ -1,3 +1,4 @@
+# pylint: disable=too-many-lines
 """
 Utility helpers shared across the `qs_codec` decode/encode internals.
 
@@ -701,6 +702,8 @@ class Utils:
                 # Copy keys so we can delete from the dict during iteration.
                 for k in list(node.keys()):
                     v: t.Any = node[k]
+                    if type(v) is str:  # pylint: disable=unidiomatic-typecheck  # nothing below applies to text
+                        continue
                     # Library sentinel: drop this key entirely.
                     if isinstance(v, Undefined):
                         del node[k]
@@ -718,6 +721,9 @@ class Utils:
                 kept: t.List[t.Any] = []
                 changed: bool = False
                 for v in node:
+                    if type(v) is str:  # pylint: disable=unidiomatic-typecheck
+                        kept.append(v)
+                        continue
                     if isinstance(v, Undefined):
                         changed = True
                         continue

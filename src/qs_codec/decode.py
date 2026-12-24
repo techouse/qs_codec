@@ -229,17 +229,24 @@ def decode(
     str_value: str = t.cast(str, value) if decode_from_string else ""
     mapping_value: t.Mapping[str, t.Any] = t.cast(t.Mapping[str, t.Any], value) if not decode_from_string else {}
 
-    budget: MergeBudget = MergeBudget()
+    # Only a custom decoder or a mapping input can put one container in several places, so only they have a budget for
+    # the merge limit.
+    budget: t.Optional[MergeBudget] = None
+    temp_obj: t.Optional[t.Dict[str, t.Any]]
     if decode_from_string:
-        temp_obj: t.Optional[t.Dict[str, t.Any]] = _parse_query_string_values(str_value, opts, budget)
+        default_decoder: t.Any = DecodeUtils.decode
+        if getattr(opts.decoder, "__func__", None) is not default_decoder.__func__:
+            budget = MergeBudget()
+        temp_obj = _parse_query_string_values(str_value, opts, budget)
     else:
+        budget = MergeBudget()
         temp_obj = _copy_input(mapping_value, budget)
     if not temp_obj:
         return obj
 
     # Entries are counted against a limit only when the input holds a container in several places.
     counted: t.Optional[MergeBudget] = None
-    if budget.shared:
+    if budget is not None and budget.shared:
         budget.allow_for(temp_obj.items(), split_commas=opts.comma and not decode_from_string)
         budget.check()  # what was copied while the query was read
         counted = budget
@@ -281,7 +288,7 @@ def decode(
             parse_lists=opts.parse_lists,
             _sparse_by_origin=sparse_by_origin,
             _budget=counted,
-            _made_leaf=key in budget.made,
+            _made_leaf=counted is not None and key in counted.made,
         )
 
         if not obj and isinstance(new_obj, dict) and not isinstance(new_obj, (OverflowDict, ConflictDict)):
@@ -607,6 +614,24 @@ def _fold_bracket_spellings(
         obj[survivor] = folded
 
 
+def _split_parts(text: str, options: DecodeOptions, limit: t.Optional[int]) -> t.List[str]:
+    """Split a query string at the delimiter, as far as ``parameter_limit`` asks for."""
+    if limit is None:
+        # Unlimited parameters: split fully
+        if isinstance(options.delimiter, re.Pattern):
+            return re.split(options.delimiter, text)
+        return text.split(options.delimiter)
+    if options.raise_on_limit_exceeded:
+        # Split to at most limit+1 parts so we can detect overflow
+        if isinstance(options.delimiter, re.Pattern):
+            return re.split(options.delimiter, text, maxsplit=limit)
+        return text.split(options.delimiter, limit)
+    # Silent degrade: split fully, then take the first `limit` parts
+    if isinstance(options.delimiter, re.Pattern):
+        return re.split(options.delimiter, text)[:limit]
+    return text.split(options.delimiter)[:limit]
+
+
 def _parse_query_string_values(
     value: str, options: DecodeOptions, budget: t.Optional[MergeBudget] = None
 ) -> t.Dict[str, t.Any]:
@@ -650,34 +675,11 @@ def _parse_query_string_values(
     if limit is not None and limit <= 0:
         raise ValueError("Parameter limit must be a positive integer.")
 
-    def split_parts(text: str) -> t.List[str]:
-        if limit is None:
-            # Unlimited parameters: split fully
-            if isinstance(options.delimiter, re.Pattern):
-                return re.split(options.delimiter, text)
-            return text.split(options.delimiter)
-        if options.raise_on_limit_exceeded:
-            # Split to at most limit+1 parts so we can detect overflow
-            if isinstance(options.delimiter, re.Pattern):
-                return re.split(options.delimiter, text, maxsplit=limit)
-            return text.split(options.delimiter, limit)
-        # Silent degrade: split fully, then take the first `limit` parts
-        if isinstance(options.delimiter, re.Pattern):
-            return re.split(options.delimiter, text)[:limit]
-        return text.split(options.delimiter)[:limit]
-
-    parts: t.List[str] = split_parts(clean_str)
+    parts: t.List[str] = _split_parts(clean_str, options, limit)
     if limit is not None and options.raise_on_limit_exceeded and len(parts) > limit:
         raise ValueError(f"Parameter limit exceeded: Only {limit} parameter{'s' if limit != 1 else ''} allowed.")
 
-    # Only a literal `]=` still ends the key after the first `=`; the raw string is split only for a part that needs it.
-    raw_parts: t.Optional[t.List[str]] = None
-
-    def has_literal_bracket_equals(index: int) -> bool:
-        nonlocal raw_parts
-        if raw_parts is None:
-            raw_parts = split_parts(raw_str)
-        return len(raw_parts) != len(parts) or "]=" in raw_parts[index]
+    raw_parts: t.Optional[t.List[str]] = None  # the parts before `%5B`/`%5D` were replaced, split only when needed
 
     skip_index: int = -1  # Keep track of where the utf8 sentinel was found
     i: int
@@ -709,8 +711,12 @@ def _parse_query_string_values(
     if watched is not None:
         watched.parts = parts
     duplicates: Duplicates = options.duplicates
+    # The log orders the values of a key that is sent both plain and with `[]`. The library's own decoder cannot write
+    # `[]` into a key unless the text holds it.
     log: t.Optional[t.List[t.Tuple[str, t.Any]]] = (
-        [] if duplicates == Duplicates.COMBINE and options.parse_lists else None
+        []
+        if duplicates == Duplicates.COMBINE and options.parse_lists and (custom_decoder or "[]" in clean_str)
+        else None
     )
     has_bracket_key: bool = False
     has_pair: bool = False
@@ -725,15 +731,16 @@ def _parse_query_string_values(
         # `]=` lets a bracket group contain `=` (`a[>=]=23`), but only a group that opens before the first `=`.
         equals_pos: int = part.find("=")
         bracket_equals_pos: int = part.find("]=")
-        pos: int = (
-            equals_pos
-            if (
-                bracket_equals_pos == -1
-                or bracket_equals_pos + 1 == equals_pos
-                or (part.rfind("[", 0, equals_pos) == -1 and not has_literal_bracket_equals(i))
-            )
-            else bracket_equals_pos + 1
-        )
+        pos: int = equals_pos
+        if bracket_equals_pos != -1 and bracket_equals_pos + 1 != equals_pos:
+            if part.rfind("[", 0, equals_pos) != -1:
+                pos = bracket_equals_pos + 1
+            else:
+                # No group opens before the first `=`: only a literal `]=` still ends the key after it.
+                if raw_parts is None:
+                    raw_parts = _split_parts(raw_str, options, limit)
+                if len(raw_parts) != len(parts) or "]=" in raw_parts[i]:
+                    pos = bracket_equals_pos + 1
         # `[]` belongs to the key, so anchor strictly at the key/value split point (the end of a bare key), not in values.
         key_end: int = len(part) if pos == -1 else pos
         bracket_array_assignment: bool = key_end > 1 and part[key_end - 2 : key_end] == "[]"
@@ -788,8 +795,10 @@ def _parse_query_string_values(
                     if item.__class__ is not str and isinstance(item, CONTAINER_INPUT_TYPES):
                         watched.note(item)
 
+        # Testing text runs nothing of the caller's, so it is left out when entities are not interpreted anyway.
         if (
-            _is_truthy_for_entity_interpretation(val)
+            (type(val) is not str or options.interpret_numeric_entities)  # pylint: disable=unidiomatic-typecheck
+            and _is_truthy_for_entity_interpretation(val)
             and options.interpret_numeric_entities
             and charset == Charset.LATIN1
         ):
