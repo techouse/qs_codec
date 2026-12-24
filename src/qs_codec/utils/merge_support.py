@@ -116,10 +116,15 @@ def _entries(container: t.Any) -> int:
 
 
 def _elements(container: t.Any) -> t.Iterable[t.Any]:
-    """Return the values of a container, reading it the way the decoder's copy of it does."""
-    if isinstance(container, ABCMapping):
-        return (value for _, value in container.items())
-    return t.cast(t.Iterable[t.Any], container)
+    """Return the values of a container without running a method of its own.
+
+    A mapping that is not a ``dict`` can only be read through its methods, and may allow that once: it adds its length.
+    """
+    if isinstance(container, dict):
+        return dict.values(container)
+    if isinstance(container, list):
+        return list.__iter__(container)
+    return tuple.__iter__(container) if isinstance(container, tuple) else ()
 
 
 def _key_bound(part: str) -> int:
