@@ -1,6 +1,6 @@
 ## 1.7.2
 
-* [FIX] `decode` raises `ValueError` when merging or copying repeated references to one container visits too many entries (more than 100,000, or ten times the size of the input if that is more), whatever `raise_on_limit_exceeded` says; only a mapping input or a custom `decoder` that holds or returns one object in several places can reach this
+* [FIX] `decode` raises `ValueError` when a container occurs in several places and merging, copying and scanning visit too many entries (more than 100,000, or ten times the size of the input if that is more), whatever `raise_on_limit_exceeded` says; only a mapping input or a custom `decoder` that holds or returns one object in several places can reach this
 
 ## 1.7.1
 

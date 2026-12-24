@@ -81,18 +81,22 @@ and list subclasses become plain ``list`` objects. The library retains its own
 overflow and conflict markers and preserves shared references and cycles within
 the copy.
 
-``decode()`` raises ``ValueError`` when merging or copying repeated references to
-one container visits too many entries: more than 100,000, or ten times the size
-of the input if that is more. Such references come from a mapping input that holds
-a container in several places, or from a custom decoder that returns one object
-for several values. Merges, copies and scans count. An entry that is only walked
-through, in a dictionary or in a list ``decode()`` built, counts a hundredth, as
-does a hole in such a list. The size of the input is the length of its top-level
+``decode()`` raises ``ValueError`` when a container occurs in several places and
+merging, copying and scanning visit too many entries: more than 100,000, or ten
+times the size of the input if that is more. A container occurs in several places
+when a mapping input holds it more than once, or a custom decoder returns one
+object for several values. Once a container occurs in several places, every merge,
+copy and scan of that decode counts. An entry that is only walked through, in a
+dictionary or in a list ``decode()`` built, counts a hundredth, as does a hole in
+such a list. So does an entry of a list from the input that takes further values
+without being searched: it is searched when ``parse_lists`` is ``False`` or it
+grows past ``list_limit``. The size of the input is the length of its top-level
 keys, the entries of each container in it or returned by the decoder, counted
 once, and the elements of comma-separated values. The limit applies whatever
 ``raise_on_limit_exceeded`` says. Nothing is refused when every container occurs
 once, so a query string decoded with the default decoder is not affected, and
-neither is a custom decoder that returns a new container for every value.
+neither is a custom decoder whose containers, and what they hold, are new for
+every value.
 
 dictionaries
 ^^^^^^^^^^^^

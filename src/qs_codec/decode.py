@@ -178,9 +178,9 @@ def decode(
     ------
     ValueError
         If ``value`` is neither ``str`` nor ``Mapping``, or when limits are violated under ``raise_on_limit_exceeded=True``.
-        Also, whatever the options, when merging or copying repeated references to one container visits more than
-        100,000 entries, or ten times the size of the input if that is more. Such references come from a mapping input
-        that holds a container in several places, or from a custom decoder that returns one object for several values.
+        Also, whatever the options, when a container occurs in several places and merging, copying and scanning visit
+        more than 100,000 entries, or ten times the size of the input if that is more. A container occurs in several
+        places when a mapping input holds it more than once, or a custom decoder returns one object for several values.
 
     Notes
     -----
