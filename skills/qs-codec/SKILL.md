@@ -68,7 +68,7 @@ query = qs.encode({
 assert query == "a%5Bb%5D%5Bc%5D=d&tags%5B0%5D=python&tags%5B1%5D=web"
 ```
 
-Use `qs.loads(...)` as a string-only alias for `qs.decode(...)`, and
+Use `qs.loads(...)` as an alias for `qs.decode(...)`, meant for strings, and
 `qs.dumps(...)` as an alias for `qs.encode(...)`.
 
 ## Standard-Library Codec Selection
