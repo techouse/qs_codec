@@ -66,8 +66,8 @@ class EncodeOptions:
 
     format: Format = Format.RFC3986
     """Space handling and percent-encoding style. `RFC3986` encodes spaces as `%20`,
-    `RFC1738` encodes spaces as `+` while leaving `(` and `)` unencoded, and `WHATWG`
-    matches `URLSearchParams` in UTF-8 (`A-Za-z0-9-._*` unencoded, spaces as `+`)."""
+    `RFC1738` encodes spaces as `+` while leaving `(` and `)` unencoded (except with `Charset.LATIN1`),
+    and `WHATWG` matches `URLSearchParams` in UTF-8 (`A-Za-z0-9-._*` unencoded, spaces as `+`)."""
 
     filter: t.Optional[t.Union[t.Callable[[str, t.Any], t.Any], t.Sequence[t.Union[str, int]]]] = field(default=None)
     """Restrict which keys get included.

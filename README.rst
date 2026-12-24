@@ -628,8 +628,9 @@ returns ``{'a': ['b', 'c']}``, matching Node.js ``qs``).
 
 An overflow mapping from an earlier result can come back through a custom decoder or a mapping input. With
 ``raise_on_limit_exceeded=True``, combining it with a list or a single value under the same key raises ``ValueError``
-if an item would land at index ``list_limit`` or higher. On its own it is kept. Node ``qs`` 6.17.2 differs: if its
-decoder returns such a value for ``B``, ``a=x&a=B`` succeeds at any limit and ``a=B&a=x`` fails at any limit.
+if an item would be added at or moved to index ``list_limit`` or higher; an item that keeps its index does not count.
+On its own it is kept. Node ``qs`` 6.17.2 differs: if its decoder returns such a value for ``B``, ``a=x&a=B`` succeeds
+at any limit and ``a=B&a=x`` fails at any limit.
 
 To disable ``list`` parsing entirely, set `parse_lists <https://techouse.github.io/qs_codec/qs_codec.models.html#qs_codec.models.decode_options.DecodeOptions.parse_lists>`__
 to ``False``.
@@ -679,10 +680,10 @@ Encoding
 
 The default encoder writes ``str``, ``bytes``, ``int``, ``float``, ``bool``, ``Decimal``, ``Enum`` and ``datetime``
 values as text. Mappings, lists and tuples are walked. Any other value is written as its ``str()`` if its class defines
-a ``__str__`` of its own, as ``date``, ``UUID`` and path classes do, and as empty otherwise, as a ``set``, a generator or
-a plain object is; a ``bytearray`` is empty too. ``encode=False`` writes ``str()`` of each of them. ``date`` and ``time``
-values do not go through ``serialize_date``, which only takes a ``datetime``. Convert a numpy array with ``.tolist()``,
-or it is written as ``[1 2]``.
+a ``__str__`` of its own, as ``date``, ``UUID`` and path classes do, and as empty otherwise, as a ``set``, a generator
+or a plain object is; a ``bytearray`` is empty too. ``encode=False`` writes ``str()`` of each of them. ``date`` and
+``time`` values do not go through ``serialize_date``, which only takes a ``datetime``. Convert a numpy array with
+``.tolist()``, or it is written as ``[1 2]``.
 
 The default encoder reads ``bytes`` values as UTF-8, whichever ``charset`` is
 selected, and raises ``UnicodeDecodeError`` for bytes that are not valid UTF-8
@@ -1309,7 +1310,7 @@ The default `format <https://techouse.github.io/qs_codec/qs_codec.models.html#qs
 `RFC3986 <https://techouse.github.io/qs_codec/qs_codec.models.html#qs_codec.enums.format.Format.RFC3986>`__ which encodes
 ``' '`` to ``%20`` which is backward compatible. You can also set the
 `format <https://techouse.github.io/qs_codec/qs_codec.models.html#qs_codec.models.encode_options.EncodeOptions.format>`__ to
-`RFC1738 <https://techouse.github.io/qs_codec/qs_codec.models.html#qs_codec.enums.format.Format.RFC1738>`__ (encodes ``' '`` to ``+`` and leaves ``(`` / ``)`` unencoded), or
+`RFC1738 <https://techouse.github.io/qs_codec/qs_codec.models.html#qs_codec.enums.format.Format.RFC1738>`__ (encodes ``' '`` to ``+`` and leaves ``(`` / ``)`` unencoded, except with ``Charset.LATIN1``), or
 `WHATWG <https://techouse.github.io/qs_codec/qs_codec.models.html#qs_codec.enums.format.Format.WHATWG>`__ (matches WHATWG ``URLSearchParams`` in UTF-8: ``A-Za-z0-9-._*`` unencoded, ``' '`` to ``+``, ``~`` / ``(`` / ``)`` percent-encoded).
 
 .. code:: python
