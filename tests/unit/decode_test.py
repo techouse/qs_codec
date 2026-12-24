@@ -2935,7 +2935,7 @@ class TestRuleAOverflowConflictSparseAndCopy:
 
 
 class TestDecisionD6CyclicMergeGuard:
-    """Tests for the post-v6.17.1 safety exception (upstream 6b64e77 / Decision D6)."""
+    """Tests for the cyclic merge guard, which Node ``qs`` 6.17.2 has too (upstream 6b64e77 / Decision D6)."""
 
     def test_cyclic_mapping_merges_use_the_original_tokens(self) -> None:
         source: t.Dict[str, t.Any] = {}

@@ -82,7 +82,8 @@ class EncodeOptions:
 
     serialize_date: t.Union[t.Callable[[datetime], t.Optional[str]], str] = EncodeUtils.serialize_date
     """Hook to stringify `datetime` values before encoding. Returning `None` is treated as a null value
-    (subject to null-handling options). If a non-callable is provided, datetimes fall back to ISO-8601."""
+    (subject to null-handling options). If a non-callable is provided, datetimes fall back to ISO-8601.
+    It should not change the value being encoded."""
 
     encoder: t.Callable[[t.Any, t.Optional[Charset], t.Optional[Format]], str] = field(  # type: ignore [assignment]
         default=EncodeUtils.encode, init=False, repr=False

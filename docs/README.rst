@@ -532,6 +532,11 @@ other when they meet an existing value, so ``m[a]=1&m=`` decodes to
 value apiece (whereas on pre-tokenized ``Mapping`` inputs, ``qs.decode({'a[]': 'b,c'}, DecodeOptions(comma=True))``
 returns ``{'a': ['b', 'c']}``, matching Node.js ``qs``).
 
+An overflow mapping from an earlier result can come back through a custom decoder or a mapping input. With
+``raise_on_limit_exceeded=True``, combining it with a list or a single value under the same key raises ``ValueError``
+if an item would land at index ``list_limit`` or higher. On its own it is kept. Node ``qs`` 6.17.2 differs: if its
+decoder returns such a value for ``B``, ``a=x&a=B`` succeeds at any limit and ``a=B&a=x`` fails at any limit.
+
 To disable ``list`` parsing entirely, set :py:attr:`parse_lists <qs_codec.models.decode_options.DecodeOptions.parse_lists>`
 to ``False``.
 
@@ -784,6 +789,12 @@ With ``COMMA``, each item is encoded on its own and the separator between items 
 (``{'a': ['b,c', 'd']}`` becomes ``a=b%2Cc,d``), so a comma inside an item is still written as ``%2C``. A ``list`` nested in
 a comma list is joined into one item first, with its own commas written as ``%2C``. A list holding a single ``''`` writes ``a=`` (``['', '']`` writes ``a=,``)
 (it is not treated as ``None``). Decode such a query string with ``DecodeOptions(comma=True)``.
+In a comma list, dates directly in the list are serialized before dates in nested lists. Node ``qs`` serializes in list
+order.
+
+Only a ``list`` or a ``tuple`` is treated as a list. A ``set``, a generator or a ``range``, for example, is not joined:
+the default encoder writes it as an empty item, and ``encode=False`` writes its ``str()``. Dates in it are not passed to
+``serialize_date``. The same holds when it is the value of a key (``{'a': {1, 2}}`` is ``a=``).
 
 :py:attr:`BRACKETS <qs_codec.enums.list_format.ListFormat.BRACKETS>` notation is used for encoding ``dict``\s by default:
 
@@ -955,6 +966,7 @@ objects, you can provide a ``Callable`` in the
 
 The callable ``filter`` runs before date serialization. A date retained or
 returned by the filter still passes through ``serialize_date``.
+Neither ``serialize_date`` nor a custom ``encoder`` should change the value being encoded.
 
 
 To affect the order of parameter keys, you can set a ``Callable`` in the
@@ -1243,10 +1255,11 @@ Security & compatibility notes (``qs`` v6.17.2)
   into a single scalar character. A lone surrogate half (``0xD800..=0xDFFF``) and any value above
   ``0x10FFFF`` become ``U+FFFD``, however many digits it has (parsing is bounded, so a 5,000-digit
   entity is cheap), so decoded strings remain valid UTF-8.
-- **Cyclic merge guard (post-v6.17.1 safety exception):**
-  ``Utils.merge`` tracks active container pairs along the current merge path
-  (derived from upstream ``ljharb/qs`` commit ``6b64e77``). This lets it merge
-  cyclic containers from structured mapping inputs or custom decoder values.
+- **Cyclic merge guard:**
+  ``Utils.merge`` tracks active container pairs along the current merge path,
+  as Node ``qs`` 6.17.2 does (upstream ``ljharb/qs`` commit ``6b64e77``). This
+  lets it merge cyclic containers from structured mapping inputs or custom
+  decoder values.
 - **Python-specific semantics:** ``decode_dot_in_keys=True`` requires
   ``allow_dots=True``; sparse holes are represented internally via ``Undefined``;
   JavaScript prototype-key dropping does not apply to Python dicts; when
