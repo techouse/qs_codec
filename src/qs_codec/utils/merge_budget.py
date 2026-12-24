@@ -12,6 +12,19 @@ MAX_MERGED_ENTRIES_FACTOR: int = 10
 _WALKED_PER_ENTRY: int = 100
 
 
+def _elements(container: t.Any) -> t.Iterable[t.Any]:
+    """Return the values of a container without running a method of its own.
+
+    What the decoder returned may be readable only once, and decode still has to read it. A mapping that is not a
+    ``dict`` can only be read through its methods, so it adds its length and nothing that is inside it.
+    """
+    if isinstance(container, dict):
+        return dict.values(container)
+    if isinstance(container, list):
+        return list.__iter__(container)
+    return tuple.__iter__(container) if isinstance(container, tuple) else ()
+
+
 def _key_bound(part: str) -> int:
     """Return how long the key of a query string part can be at most."""
     equals: int = part.rfind("=")
@@ -97,7 +110,7 @@ class MergeBudget:
         """Count a container that is merged from or copied."""
         holes: int = 0
         if isinstance(container, (list, tuple)) and id(container) not in self._inputs:
-            holes = sum(1 for item in container if isinstance(item, Undefined))
+            holes = sum(1 for item in _elements(container) if isinstance(item, Undefined))
         self._add((1 + len(container) - holes) * _WALKED_PER_ENTRY + holes)
 
     def walk(self, container: t.Any) -> None:
@@ -126,10 +139,7 @@ class MergeBudget:
         while self._unmeasured:
             container: t.Any = self._unmeasured.pop()
             self._measured += len(container)
-            values: t.Iterable[t.Any] = (
-                (value for _, value in container.items()) if isinstance(container, ABCMapping) else container
-            )
-            for item in values:
+            for item in _elements(container):
                 if isinstance(item, (ABCMapping, list, tuple)) and id(item) not in self._returned:
                     self._returned[id(item)] = item
                     self._unmeasured.append(item)

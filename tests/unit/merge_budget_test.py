@@ -100,6 +100,49 @@ _SHARING: t.Dict[str, t.Dict[str, t.Any]] = {
 }
 
 
+class _ReadOnceMapping(t.Mapping[str, t.Any]):
+    """A mapping whose entries can be read once."""
+
+    def __init__(self) -> None:
+        self._items = iter([("x", "1"), ("y", "2")])
+
+    def __getitem__(self, key: str) -> t.Any:
+        raise KeyError(key)
+
+    def __iter__(self) -> t.Iterator[str]:
+        return (key for key, _ in self._items)
+
+    def __len__(self) -> int:
+        return 2
+
+    def items(self) -> t.Any:
+        return self._items
+
+
+class _ReadOnceDict(t.Dict[str, t.Any]):
+    """A dictionary whose own methods give its entries once."""
+
+    def __init__(self) -> None:
+        super().__init__(x="1", y="2")
+        self._read = False
+
+    def items(self) -> t.Any:
+        first, self._read = not self._read, True
+        return super().items() if first else iter(())
+
+
+class _ReadOnceList(t.List[str]):
+    """A list whose own iterator gives its entries once."""
+
+    def __init__(self) -> None:
+        super().__init__(["1", "2"])
+        self._read = False
+
+    def __iter__(self) -> t.Iterator[str]:
+        first, self._read = not self._read, True
+        return super().__iter__() if first else iter(())
+
+
 def _low_limit(monkeypatch: pytest.MonkeyPatch, entries: int, factor: int = 0) -> None:
     monkeypatch.setattr(merge_budget, "MAX_MERGED_ENTRIES_FACTOR", factor)
     monkeypatch.setattr(merge_budget, "MAX_MERGED_ENTRIES", entries)
@@ -342,11 +385,14 @@ class TestMergeBudget:
         monkeypatch.setattr(merge_budget, "MAX_MERGED_ENTRIES", 100)
         assert len(decode("a=S&a=S&a=S", _options(["v"] * 50))["a"]) == 150
 
+    @pytest.mark.parametrize(
+        "outer", [{"k": ["v"] * 100}, [["v"] * 100], (["v"] * 100,)], ids=["dictionary", "list", "tuple"]
+    )
     def test_containers_inside_a_decoder_container_are_part_of_the_input_size(
-        self, monkeypatch: pytest.MonkeyPatch
+        self, monkeypatch: pytest.MonkeyPatch, outer: t.Any
     ) -> None:
         monkeypatch.setattr(merge_budget, "MAX_MERGED_ENTRIES", 100)
-        containers = {"L": ["v"] * 100, "N": {"k": ["v"] * 100}}
+        containers = {"L": ["v"] * 100, "N": outer}
         options = DecodeOptions(decoder=lambda value, *_, **__: containers.get(value, value))
         assert len(decode("n=N&" + "&".join(["a=L"] * 15), options)["a"]) == 1_500
 
@@ -444,6 +490,41 @@ class TestMergeBudget:
         with pytest.raises(ValueError, match=LIMIT_ERROR):
             decode(value, DecodeOptions(raise_on_limit_exceeded=raise_on_limit_exceeded, list_limit=list_limit))
         assert shared == {"k": "v"}
+
+    @pytest.mark.parametrize(
+        "container, expected",
+        [
+            (_ReadOnceMapping, {"x": "1", "y": "2"}),
+            (_ReadOnceDict, {"x": "1", "y": "2"}),
+            (_ReadOnceList, ["1", "2"]),
+        ],
+        ids=["mapping", "dictionary subclass", "list subclass"],
+    )
+    def test_measuring_leaves_a_container_that_is_read_once(
+        self, monkeypatch: pytest.MonkeyPatch, container: t.Callable[[], t.Any], expected: t.Any
+    ) -> None:
+        monkeypatch.setattr(merge_budget, "MAX_MERGED_ENTRIES", 100)
+        containers = {"B": ["v"] * 300, "L": ["v"] * 100, "O": container()}
+        options = DecodeOptions(decoder=lambda value, *_, **__: containers.get(value, value))
+        # The third `L` passes 100 entries, so what was returned before it is measured while `o` is still unread.
+        assert decode("b=B&o=O&a=L&a=L&a=L", options)["o"] == expected
+
+    @pytest.mark.parametrize(
+        "query, options, expected",
+        [
+            ("a=O&a=x", {}, ["1", "2", "x"]),
+            ("a=O", {"comma": True, "list_limit": 1}, {"0": "1", "1": "2"}),
+            ("a=O&a=x", {"interpret_numeric_entities": True, "charset": Charset.LATIN1}, ["1", "2", "x"]),
+        ],
+        ids=["key repeated", "comma past the list limit", "numeric entities"],
+    )
+    def test_counting_leaves_a_list_that_is_read_once(
+        self, query: str, options: t.Dict[str, t.Any], expected: t.Any
+    ) -> None:
+        """Nothing is shared here: counting alone must not read the list."""
+        returned = _ReadOnceList()
+        decoder = lambda value, *_, **__: returned if value == "O" else value  # noqa: E731
+        assert decode(query, DecodeOptions(decoder=decoder, **options))["a"] == expected
 
     def test_measuring_a_key_runs_no_user_code(self) -> None:
         class Key(str):
