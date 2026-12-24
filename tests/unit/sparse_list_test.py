@@ -1,6 +1,6 @@
 """Indexed entries (``a[5]=x``) are not materialized as dense lists while they are parsed and merged.
 
-The expected values are those of Node ``qs`` 6.17.2, with three exceptions:
+The expected values are those of Node ``qs`` 6.17.2, with four exceptions:
 
 * A list held by several keys is compacted under all of them, as upstream does since ``9e15288``. That commit came
   after 6.17.2, which leaves holes under some of the keys.
@@ -9,6 +9,9 @@ The expected values are those of Node ``qs`` 6.17.2, with three exceptions:
 * A result of an earlier ``decode`` that is passed in again keeps its ``strict_merge`` conflict mark when its list
   becomes a mapping, so a later value is added at the next index. Node drops the mark there and makes a list of the
   mapping and the value. With ``raise_on_limit_exceeded``, the added value can also exceed the limit here and not there.
+* An overflow mapping from an earlier ``decode`` that has only numeric keys still stands for a list when it is passed in
+  again in a mapping input, so a list that joins it is added after its highest index. Node sees a plain object there and
+  merges the two by index.
 """
 
 import copy
