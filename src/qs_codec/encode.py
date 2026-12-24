@@ -26,6 +26,7 @@ from datetime import datetime
 from decimal import Decimal
 from enum import Enum
 from functools import cmp_to_key
+from types import MethodType
 from weakref import WeakKeyDictionary
 
 from .constants.encode_constants import MAX_ENCODING_DEPTH_EXCEEDED, PHASE_AWAIT_CHILD, PHASE_ITERATE, PHASE_START
@@ -39,7 +40,7 @@ from .models.encode_options import EncodeOptions
 from .models.key_path_node import KeyPathNode
 from .models.undefined import UNDEFINED, Undefined
 from .models.weak_wrapper import WeakWrapper
-from .utils.encode_utils import encoding_comma_items, join_nested_list
+from .utils.encode_utils import EncodeUtils, encoding_comma_items, join_nested_list
 from .utils.js_number import to_js_string
 from .utils.utils import Utils
 
@@ -374,6 +375,52 @@ def _serialize_uncached_dates(
             parent = stack[-1]
             parent[2].append(result)
             parent[3] = parent[3] or result is not source
+
+
+# The library's own encoder is the wrapper that `EncodeOptions.encoder` returns around the function behind
+# `EncodeUtils.encode`.
+_ENCODER_WRAPPER_CODE: t.Any = getattr(EncodeOptions().encoder, "__code__")  # noqa: B009
+_LIBRARY_ENCODE: t.Any = EncodeUtils.__dict__["encode"].__func__
+
+
+def _encode_plain_comma_items(  # pylint: disable=protected-access,unidiomatic-typecheck
+    encoder: t.Optional[t.Callable[..., t.Any]],
+    items: t.List[t.Any],
+    charset: t.Optional[Charset],
+    format: t.Optional[Format],
+) -> t.Optional[str]:
+    """Write the items of a comma list without an encoder call for each of them.
+
+    Returns ``None`` where this cannot be done: the encoder is not the library's own, or an item is not exactly a
+    ``str``, ``int``, ``bool``, ``float``, ``bytes`` or ``None``. What is written is what item by item would write.
+    """
+    if getattr(encoder, "__code__", None) is not _ENCODER_WRAPPER_CODE:
+        return None
+    encode_item: t.Any = t.cast(t.Any, encoder).__defaults__[-1]
+    if (
+        type(encode_item) is not MethodType
+        or encode_item.__self__ is not EncodeUtils
+        or encode_item.__func__ is not _LIBRARY_ENCODE
+    ):
+        return None
+    latin1: bool = charset == Charset.LATIN1
+    parts: t.List[str] = []
+    for item in items:
+        kind: type = type(item)
+        if kind is not str:
+            if item is None:
+                item = ""
+            elif kind is int or kind is bool or kind is float or kind is bytes:
+                item = EncodeUtils._convert_value_to_string(item)
+            else:
+                return None
+        if item.isalnum() and item.isascii():
+            parts.append(item)  # ASCII letters and digits are written as they are in every charset and format
+        elif latin1:
+            parts.append(encode_item(item, charset, format))
+        else:
+            parts.append(EncodeUtils._encode_string(item, format))
+    return ",".join(parts)
 
 
 def _serialize_comma_items_dates(
@@ -1156,10 +1203,16 @@ def _encode(
                 # encoder is given the item itself; while ``encoding_comma_items`` is set, ``EncodeUtils.encode`` joins a
                 # nested list, so its commas are encoded.
                 comma_values: t.List[t.Any] = _serialize_comma_items_dates(comma_items, frame.serialize_date)
-                if callable(frame.encoder):
+                # Plain values under the library's own encoder are written without a call for each.
+                plain_value: t.Optional[str] = _encode_plain_comma_items(
+                    frame.encoder, comma_values, frame.charset, frame.format
+                )
+                if plain_value is not None:
+                    obj_keys_value: str = plain_value
+                elif callable(frame.encoder):
                     comma_token = encoding_comma_items.set(True)
                     try:
-                        obj_keys_value: str = ",".join(
+                        obj_keys_value = ",".join(
                             "" if item is None else str(frame.encoder(item, frame.charset, frame.format))
                             for item in comma_values
                         )
