@@ -104,18 +104,19 @@ merge (Node ``qs`` leaves them grown):
        qs.DecodeOptions(list_limit=2),
    ) == {'x': {'0': 'p', '1': 'a', '2': 'b'}, 'y': ['p']}
 
-``decode()`` raises ``ValueError`` when merging or copying repeated references to
-one container visits too many entries: more than 100,000, or ten times the size
-of the input if that is more. Such references come from a mapping input that holds
-a container in several places, or from a custom decoder that returns one object
-for several values. Every merge counts, as do the copies for ``[]`` keys and for
-the further values of a key, and scans of a list for ``list_limit``. The size of
-the input is the length of its top-level keys, the entries of each container in
-it or returned by the decoder, counted once, and the elements of comma-separated
-values. The limit applies whatever ``raise_on_limit_exceeded`` says. Nothing is
-refused when every container occurs once, so a query string decoded with the
-default decoder is not affected, and neither is a custom decoder that returns a
-new container for every value.
+``decode()`` raises ``ValueError`` when a container occurs in several places and
+merging and copying visit too many entries: more than 100,000, or ten times the
+size of the input if that is more. A container occurs in several places when a
+mapping input holds it more than once, or a custom decoder returns one object for
+several values. From then on every merge of that decode counts, as do the copies
+for ``[]`` keys and for the further values of a key, and scans of a list for
+``list_limit``. The size of the input is the length of its top-level keys, the
+entries of each container in it or returned by the decoder, counted once, and the
+elements of comma-separated values. The limit applies whatever
+``raise_on_limit_exceeded`` says. Nothing is refused when every container occurs
+once, so a query string decoded with the default decoder is not affected, and
+neither is a custom decoder whose containers, and what they hold, are new for
+every value.
 
 dictionaries
 ^^^^^^^^^^^^
