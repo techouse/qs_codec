@@ -596,3 +596,64 @@ class TestMergeBudget:
 
         with pytest.raises(ValueError, match=LIMIT_ERROR):
             decode("p=W&q=W&a=L&a=x", DecodeOptions(decoder=decoder))
+
+
+class TestGaps:
+    """Rules that no other test pins."""
+
+    def test_the_floor(self) -> None:
+        budget = MergeBudget()
+        budget.shared = True
+        budget.spend(["v"] * 99_999)  # and one for the list
+        with pytest.raises(ValueError, match="Only 100000 entries"):
+            budget.spend([])
+
+    def test_the_factor(self) -> None:
+        # 20,000 entries, and 20 characters of keys as far as is known while the query is read.
+        with pytest.raises(ValueError, match="Only 200200 entries"):
+            decode("&".join(["a=S"] * 20), _options(["v"] * 20_000, list_limit=10_000_000))
+
+    def test_the_floor_holds_for_a_small_input_that_is_merged(self) -> None:
+        with pytest.raises(ValueError, match="Only 100000 entries"):
+            decode({"a": [_MAPPING] * 2, "a[]": [{"k": "v"}] * 2, **_nested(25)})
+
+    def test_a_repeated_tuple_counts(self) -> None:
+        with pytest.raises(ValueError, match=LIMIT_ERROR):
+            decode("&".join(["a=S"] * 120), _options(("v",) * 1_000))
+
+    def test_a_tuple_that_takes_a_list_stays_a_list_from_the_input(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        # The tuple is copied for `x`, and the list made of it is searched for `y`.
+        _low_limit(monkeypatch, 150)
+        with pytest.raises(ValueError, match=LIMIT_ERROR):
+            decode(_sharing({"a": tuple(_HOLES), "[a]": ["x"], "a[0]": "y"}))
+
+    def test_a_container_inside_a_returned_one_is_size_only_once(self) -> None:
+        # `N` holds one list of 1,000 a hundred times, and itself: 1,101 entries and not 100,000.
+        nested: t.List[t.Any] = [["v"] * 1_000] * 100
+        nested.append(nested)
+        containers = {"N": nested, "L": ["v"] * 1_000}
+        options = DecodeOptions(decoder=lambda value, *_, **__: containers.get(value, value))
+        with pytest.raises(ValueError, match="Only 100000 entries"):
+            decode("n=N&" + "&".join(["a=L"] * 200), options)
+
+    def test_comma_elements_are_part_of_the_size_while_the_query_is_read(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        _low_limit(monkeypatch, 100, 10)
+        query = "n=" + "," * 1_000 + "&" + "&".join(["a=S"] * 30)
+        assert len(decode(query, _options(["v"] * 100, comma=True, list_limit=10_000))["a"]) == 3_000
+
+    def test_a_value_appended_to_a_list_does_not_count_the_list(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        _low_limit(monkeypatch, 50)
+        assert len(decode(_sharing({"a": _LIST, "[a]": "x"}), DecodeOptions(**_WIDE))["a"]) == 101
+
+    def test_a_mapping_made_into_text_does_not_count(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        _low_limit(monkeypatch, 150)
+        options = _options(_DICT, charset=Charset.LATIN1, interpret_numeric_entities=True)
+        assert decode("a=S&b=S&c=S", options)
+
+
+def _nested(levels: int) -> t.Dict[str, t.Any]:
+    """Build a mapping input that merges two trees, each of which holds every level twice."""
+    trees: t.List[t.Dict[str, t.Any]] = [{"k": "v"}, {"k": "w"}]
+    for _ in range(levels):
+        trees = [{"a": tree, "b": tree} for tree in trees]
+    return {"t": trees[0], "[t]": trees[1]}
