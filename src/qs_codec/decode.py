@@ -859,11 +859,10 @@ def _parse_query_string_values(
         # Copy all callback containers together to preserve aliases and cycles across tokens.
         # What the copy holds includes lists made here, so only what it finds shared is kept.
         found: MergeBudget = MergeBudget()
-        if watched is not None:
-            watched.record_made(obj)
         copied: t.Dict[str, t.Any] = _copy_input(obj, found)
-        if watched is not None and found.shared:
+        if watched is not None and (watched.shared or found.shared):
             watched.shared = True
+            watched.record_made(obj)  # only a shared input is counted
         return copied
     return obj
 
