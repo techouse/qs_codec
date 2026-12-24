@@ -184,8 +184,9 @@ Use these options with `qs.decode(query, qs.DecodeOptions(...))`:
   list; use `qs.Duplicates.FIRST` or `qs.Duplicates.LAST` to collapse.
 - Bracket lists: enabled by default; set `parse_lists=False` to treat list
   syntax as dictionary keys.
-- List limits: default `list_limit` is `20` (enforced per list, so across
-  distinct keys total items can reach `parameter_limit * list_limit`); canonical
+- List limits: default `list_limit` is `20` (it applies to each list on its own,
+  so with `comma=True` the items across distinct keys can reach
+  `parameter_limit * list_limit`); canonical
   numeric indices in `0..=2^53 - 1` at or above the limit become dictionary
   keys. The limit also applies cumulatively to lists grown by duplicate keys,
   mixed notation, or comma-separated values. Exact-limit results remain lists;
@@ -203,18 +204,20 @@ Use these options with `qs.decode(query, qs.DecodeOptions(...))`:
 - Legacy charset input: `charset=qs.Charset.LATIN1`; use
   `charset_sentinel=True` when a form may include `utf8=...` to signal the real
   charset.
-- HTML numeric entities: `interpret_numeric_entities=True`, usually with
-  Latin-1 or charset sentinel handling (decodes ASCII decimal Unicode scalars in
-  `0..=0x10FFFF` including astral code points and combines adjacent UTF-16
-  surrogate pairs such as `&#55357;&#56832;` → `😀`, preserves comma lists, and
-  keeps unpaired surrogates `0xD800..=0xDFFF` and values above `0x10FFFF`
-  verbatim).
+- HTML numeric entities: `interpret_numeric_entities=True`. It takes effect only
+  when the charset in force is Latin-1 (`charset=qs.Charset.LATIN1`, or a charset
+  sentinel that says so). It decodes ASCII decimal entities in `0..=0x10FFFF`,
+  including astral code points, and combines adjacent UTF-16 surrogate pairs such
+  as `&#55357;&#56832;` → `😀`. A lone surrogate (`0xD800..=0xDFFF`) and any
+  value above `0x10FFFF` become `U+FFFD`. With `comma=True`, a comma written as
+  an entity does not split the value.
 - Untrusted input: keep `depth`, `parameter_limit`, and `list_limit` bounded;
   `strict_depth=True` raises `IndexError` independently of
   `raise_on_limit_exceeded`, while `raise_on_limit_exceeded=True` raises
   `ValueError` on parameter/list limits. Avoid parser differentials with flat
-  parsers/proxies: `qs.decode` splits on `]=` before `=` (e.g., `a=b[c]=d` →
-  `{"a=b": {"c": "d"}}`, `role=guest%5D=admin` → `{"role=guest]": "admin"}`).
+  parsers/proxies: `qs.decode` ends the key at a literal `]=`, even after an
+  earlier `=` (`a=b[c]=d` → `{"a=b": {"c": "d"}}`, `role=a[x]=admin` →
+  `{"role=a": {"x": "admin"}}`), where flat parsers split at the first `=`.
 
 Example for a request query:
 
@@ -260,7 +263,8 @@ Use these options with `qs.encode(data, qs.EncodeOptions(...))`:
 - Omit arbitrary keys by filtering them out of the input mapping before
   encoding; avoid internal sentinels in application snippets.
 - Legacy form spaces as `+`: `format=qs.Format.RFC1738` (leaves `(` / `)`
-  unencoded); WHATWG `URLSearchParams`-compatible encoding:
+  unencoded, except with `charset=qs.Charset.LATIN1`); WHATWG
+  `URLSearchParams`-compatible encoding:
   `format=qs.Format.WHATWG` (`A-Za-z0-9-._*` unencoded, spaces as `+`); the
   default is `qs.Format.RFC3986`, which emits spaces as `%20`.
 - Legacy charset output: `charset=qs.Charset.LATIN1`; use
@@ -305,8 +309,10 @@ Warn or adjust before giving code for these cases:
 - Built-in charset handling supports only `qs.Charset.UTF8` and
   `qs.Charset.LATIN1`; other encodings require a custom `encoder` or `decoder`.
 - `EncodeOptions.encoder` is ignored when `encode=False`.
-- Combining `encode_values_only=True` and `encode_dot_in_keys=True` encodes only
-  dots in keys; values remain otherwise unchanged.
+- With `encode_values_only=True` and `encode_dot_in_keys=True`, keys stay as
+  they are except for their literal dots, which are written `%2E` (with
+  `allow_dots=False`, only those of the top-level key). Values are
+  percent-encoded as usual.
 - `DecodeOptions.comma` parses simple comma-separated values, but does not
   decode nested dictionary syntax such as `a={b:1},{c:d}`.
 - `encode(None)`, scalar roots, empty dictionaries, and empty containers
