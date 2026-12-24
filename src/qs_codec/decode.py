@@ -784,7 +784,8 @@ def _parse_query_string_values(
                 if split:
                     watched.entries += len(val)
                 for item in val if split else (val,):
-                    if isinstance(item, CONTAINER_INPUT_TYPES):
+                    # Most values are text, and testing each against an abstract type is slow.
+                    if item.__class__ is not str and isinstance(item, CONTAINER_INPUT_TYPES):
                         watched.note(item)
 
         if (
