@@ -607,8 +607,10 @@ class Utils:
                     if frame.list_index >= len(frame.list_positions):
                         enforced = _enforce_list_target_limit(merged_list, frame.options)
                         # A list longer than the limit is scanned for holes, and copied if it is past the limit.
+                        # A sparse list knows how many it has, so it is only read when it is copied.
                         if _budget is not None and (
-                            enforced is not merged_list or len(merged_list) > frame.options.list_limit
+                            enforced is not merged_list
+                            or (isinstance(merged_list, list) and len(merged_list) > frame.options.list_limit)
                         ):
                             _budget.spend(merged_list)
                         if enforced is not merged_list:
