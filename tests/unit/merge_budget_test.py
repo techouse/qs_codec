@@ -301,8 +301,8 @@ class TestMergeBudget:
 
     @pytest.mark.parametrize(
         "value",
-        [{"a": _LIST, "[a]": "x"}, {"a": _LIST, "[a]": ["x"]}],
-        ids=["value appended", "list merged"],
+        [{"a": _LIST, "[a]": "x"}, {"a": _LIST, "[a]": ["x"]}, {"a": tuple(_LIST), "[a]": ["x"]}],
+        ids=["value appended", "list merged", "tuple merged"],
     )
     def test_a_list_from_the_input_is_counted_once_as_it_goes_past_the_list_limit(
         self, monkeypatch: pytest.MonkeyPatch, value: t.Dict[str, t.Any]
@@ -328,6 +328,34 @@ class TestMergeBudget:
         value = {**{f"a{i}": items for i in range(200)}, **{f"a{i}[]": "x" for i in range(200)}}
         with pytest.raises(ValueError, match=LIMIT_ERROR):
             decode(value, DecodeOptions(list_limit=1_000))
+
+    def test_a_copied_list_counts_a_hundredth(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        # 200 copies of 1,000 entries and more are over 2,000 of them.
+        value = _sharing({"a": ["v"] * 1_000, **{f"a[{i}]": "x" for i in range(200)}})
+        _low_limit(monkeypatch, 2_000)
+        with pytest.raises(ValueError, match=LIMIT_ERROR):
+            decode(value, DecodeOptions(list_limit=5_000))
+
+    def test_a_list_is_searched_only_once_it_is_longer_than_the_list_limit(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        _low_limit(monkeypatch, 500)
+        value = _sharing({"a": ["v"] * 999, "a[0]": "x"})
+        assert len(decode(value, DecodeOptions(list_limit=1_000))["a"]) == 1_000
+        with pytest.raises(ValueError, match=LIMIT_ERROR):
+            decode(value, DecodeOptions(list_limit=999))
+
+    def test_the_copy_of_a_list_is_not_kept(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        kept: t.List[t.Any] = []
+        mark = MergeBudget.mark
+
+        def watched(budget: MergeBudget, value: t.Any) -> None:
+            kept.append(value)
+            mark(budget, value)
+
+        monkeypatch.setattr(MergeBudget, "mark", watched)
+        decode(_sharing({"a": ["v"], **{f"a[{i}]": "x" for i in range(5)}}))
+        assert len(kept) == 1  # only `a` as it was copied from the input
 
     def test_holes_in_a_decoder_list_count(self, monkeypatch: pytest.MonkeyPatch) -> None:
         _low_limit(monkeypatch, 50)
