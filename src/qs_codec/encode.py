@@ -65,6 +65,8 @@ def encode(value: t.Any, options: t.Optional[EncodeOptions] = None) -> str:
           filter is used.
         - If a callable `filter` is provided, it can transform the root object.
         - If an iterable filter is provided, it selects which *root* keys to emit.
+        - A key that is not a ``str`` is written with the same text at the top level as below it: ``{1: "a"}`` is
+          ``1=a``, and ``{None: "a"}`` is ``None=a``.
     """
     # Treat `None` as "nothing to encode".
     if value is None:
@@ -89,7 +91,7 @@ def encode(value: t.Any, options: t.Optional[EncodeOptions] = None) -> str:
     # - Mapping  -> shallow copy (deep-copy only when a callable filter may mutate)
     # - Sequence -> optionally deep-copy for callable filters, then promote to {"0": v0, "1": v1, ...}
     # - Other    -> empty (encodes to "")
-    obj: t.Mapping[str, t.Any]
+    obj: t.Mapping[t.Any, t.Any]
     if isinstance(value, ABCMapping):
         obj = deepcopy(value) if filter_is_callable else dict(value)
     elif isinstance(value, (list, tuple)):
@@ -139,14 +141,23 @@ def encode(value: t.Any, options: t.Optional[EncodeOptions] = None) -> str:
     side_channel: WeakKeyDictionary[t.Any, t.Any] = WeakKeyDictionary()
     max_depth: int = _get_max_encode_depth(opts.max_depth)
 
+    # A root list that a sequence filter goes through is indexed by ``int`` keys, as a nested list is.
+    filtered_items: t.Optional[t.Sequence[t.Any]] = (
+        value if filter_is_sequence and isinstance(value, (list, tuple)) else None
+    )
+
     # Encode each selected root key.
     missing: t.Any = _MISSING
     for _key in obj_keys:
-        if not isinstance(_key, str):
-            # Skip non-string keys; parity with ports that stringify key paths.
-            continue
-
-        obj_value: t.Any = obj.get(_key, missing)
+        if isinstance(_key, str):
+            key_text: str = _key
+            obj_value: t.Any = obj.get(_key, missing)
+        else:
+            obj_value = _get_by_other_key(obj, _key, filtered_items)
+            # Its text is asked for only if something may be written, because `str` of a key can fail.
+            if (obj_value is missing and not filter_is_callable) or (opts.skip_nulls and obj_value is None):
+                continue
+            key_text = to_js_string(_key)  # the text a nested key of its type gets
         key_is_undefined: bool = obj_value is missing
 
         # Optionally drop explicit nulls at the root.
@@ -157,7 +168,7 @@ def encode(value: t.Any, options: t.Optional[EncodeOptions] = None) -> str:
             value=None if key_is_undefined else obj_value,
             is_undefined=key_is_undefined,
             side_channel=side_channel,
-            prefix=_key.replace(".", "%2E") if opts.encode_dot_in_keys else _key,
+            prefix=key_text.replace(".", "%2E") if opts.encode_dot_in_keys else key_text,
             generate_array_prefix=list_format.generator,
             comma_round_trip=comma_round_trip,
             comma_compact_nulls=list_format == ListFormat.COMMA and opts.comma_compact_nulls,
@@ -209,6 +220,20 @@ _MISSING = object()
 
 # Unique placeholder used as a key within the side-channel chain to pass context down traversal frames.
 _sentinel: WeakWrapper = WeakWrapper({})
+
+
+def _get_by_other_key(obj: t.Mapping[t.Any, t.Any], key: t.Any, items: t.Optional[t.Sequence[t.Any]]) -> t.Any:
+    """Return the value under a root key that is not a ``str``, or ``_MISSING``.
+
+    The key is looked up as a nested key is: an ``int`` indexes ``items``, the root list that a sequence filter goes
+    through, and a lookup that fails leaves the key out.
+    """
+    try:
+        if items is not None and isinstance(key, int):
+            return items[key]
+        return obj.get(key, _MISSING)
+    except Exception:  # noqa: BLE001  # pylint: disable=broad-exception-caught
+        return _MISSING
 
 
 def _get_max_encode_depth(max_depth: t.Optional[int]) -> int:

@@ -1995,14 +1995,14 @@ class TestEncodeNonStrings:
     def test_encodes_non_string_keys(self) -> None:
         assert (
             encode(
-                {"a": "b", False: {}},
+                {"a": "b", False: {}, True: "c"},
                 options=EncodeOptions(
-                    filter=t.cast(t.Sequence[t.Union[str, int]], ["a", False, None]),
+                    filter=t.cast(t.Sequence[t.Union[str, int]], ["a", False, True, None]),
                     allow_dots=True,
                     encode_dot_in_keys=True,
                 ),
             )
-            == "a=b"
+            == "a=b&True=c"  # an empty dict writes nothing, under any key
         )
 
 

@@ -311,8 +311,8 @@ def test_an_undefined_value_still_drops_the_key() -> None:
     assert encode({"a": [UNDEFINED, "z"]}, EncodeOptions(**_COMMA)) == "a=,z"
 
 
-def test_keys_are_unchanged() -> None:
-    assert encode({date(2020, 1, 2): "v", "z": "1"}) == "z=1"
+def test_keys_are_written_as_their_str() -> None:
+    assert encode({date(2020, 1, 2): "v", "z": "1"}) == "2020-01-02=v&z=1"
     assert encode({"a": {date(2020, 1, 2): "v"}}) == "a%5B2020-01-02%5D=v"
 
 
