@@ -1,10 +1,12 @@
 """Containers that one input holds in several places: how much a decode may merge and copy them."""
 
 import typing as t
+from types import MappingProxyType
 
 import pytest
 
 from qs_codec import Charset, DecodeOptions, decode
+from qs_codec.models.overflow_dict import OverflowDict
 from qs_codec.models.undefined import UNDEFINED
 from qs_codec.utils import merge_support
 from qs_codec.utils.merge_support import MAX_MERGED_ENTRIES, MergeBudget, SparseList
@@ -185,6 +187,25 @@ class TestMergeBudget:
     def test_a_copy_of_a_copy_is_not_counted(self, monkeypatch: pytest.MonkeyPatch) -> None:
         _low_limit(monkeypatch, 150)
         assert len(decode(_shared({"a[][]": _LIST}), DecodeOptions(**_WIDE))["a"]) == 100
+
+    @pytest.mark.parametrize("sharing", [{}, {"s": _MAPPING, "t": _MAPPING}], ids=["not shared", "shared elsewhere"])
+    def test_growing_a_sparse_list_past_the_limit_is_not_a_scan(self, sharing: t.Dict[str, t.Any]) -> None:
+        value: t.Dict[str, t.Any] = {"a[999]": "x", "a": "y", **{f"a[{i}]": "v" for i in range(990)}, **sharing}
+        assert len(decode(value, DecodeOptions(list_limit=1_000))["a"]) == 992
+
+    def test_a_list_as_long_as_the_limit_is_not_scanned(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        _low_limit(monkeypatch, 500)
+        value: t.Dict[str, t.Any] = {"a": [{} for _ in range(100)], **{f"a[{i}][k]": "v" for i in range(50)}}
+        assert len(decode(_shared(value), DecodeOptions(list_limit=100))["a"]) == 100
+
+    def test_a_mapping_under_bracket_keys_is_not_counted_by_what_it_holds(self) -> None:
+        rows = {f"k{i}": "v" for i in range(5_000)}
+        assert len(decode({f"p{i}[]": rows for i in range(400)})) == 400
+
+    def test_a_key_that_is_no_string_has_no_length(self) -> None:
+        shared: t.Dict[str, t.Any] = {}
+        value: t.Any = {None: shared, "b": shared}
+        assert decode(value) == {"b": {}}
 
     def test_tuple_entries_are_part_of_the_input_size(self, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setattr(merge_support, "MAX_MERGED_ENTRIES", 100)
@@ -445,3 +466,53 @@ class TestQueryCopies:
         _low_limit(monkeypatch, 100, 10)
         query = "n=N&" + "&".join(f"p{i}=L&p{i}=x" for i in range(30))
         assert decode(query, DecodeOptions(decoder=_cached(N=nested, L=["v"] * 100)))
+
+    @pytest.mark.parametrize(
+        "kind",
+        [tuple, lambda rows: OverflowDict({str(i): v for i, v in enumerate(rows)})],
+        ids=["tuple", "overflow mapping"],
+    )
+    def test_returned_tuples_and_overflow_mappings_count(self, kind: t.Callable[[t.List[str]], t.Any]) -> None:
+        with pytest.raises(ValueError, match=LIMIT_ERROR):
+            decode("&".join(["a=L"] * 200), DecodeOptions(decoder=_cached(L=kind(["v"] * 1_000))))
+
+    def test_a_mapping_that_is_no_dict_is_copied(self) -> None:
+        result = decode("a=M&b=M", DecodeOptions(decoder=_cached(M=MappingProxyType({"k": "v"}))))
+        assert type(result["a"]) is dict and result["a"] is result["b"]
+
+    def test_measuring_does_not_read_a_mapping_through_its_methods(self) -> None:
+        class Once(t.Mapping[str, t.Any]):
+            def __init__(self) -> None:
+                self._items = iter([("x", "1")])
+
+            def __getitem__(self, key: str) -> t.Any:
+                raise KeyError(key)
+
+            def __iter__(self) -> t.Iterator[str]:
+                return (key for key, _ in self._items)
+
+            def __len__(self) -> int:
+                return 1
+
+            def items(self) -> t.Any:
+                return self._items
+
+        decoder = _cached(L=["v"] * 1_000, B=["v"] * 30_000, O=Once())
+        result = decode("&".join(["b=B", "o=O"] + ["a=L"] * 110), DecodeOptions(decoder=decoder))
+        assert result["o"] == {"x": "1"}
+
+    def test_a_container_held_many_times_inside_a_returned_one_is_size_once(self) -> None:
+        # `N` holds one list of 1,000 a hundred times: 1,100 entries, not 100,000.
+        nested: t.List[t.Any] = [["v"] * 1_000] * 100
+        with pytest.raises(ValueError, match="Only 100000 entries"):
+            decode("n=N&" + "&".join(["a=L"] * 200), DecodeOptions(decoder=_cached(N=nested, L=["v"] * 1_000)))
+
+    def test_containers_among_comma_elements_are_part_of_the_size(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        _low_limit(monkeypatch, 100, 10)
+        options = DecodeOptions(decoder=_cached(N=["v"] * 1_000, L=["v"] * 100), comma=True, list_limit=10_000)
+        assert len(decode("n=N,x&" + "&".join(["a=L"] * 30), options)["a"]) == 3_000
+
+    def test_comma_elements_are_part_of_the_size_while_the_query_is_read(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        _low_limit(monkeypatch, 100, 10)
+        options = DecodeOptions(decoder=_cached(L=["v"] * 100), comma=True, list_limit=10_000)
+        assert len(decode("n=" + "," * 1_000 + "&" + "&".join(["a=L"] * 30), options)["a"]) == 3_000
