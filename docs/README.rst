@@ -108,7 +108,7 @@ merge (Node ``qs`` leaves them grown):
 merging and copying visit too many entries: more than 100,000, or ten times the
 size of the input if that is more. A container occurs in several places when a
 mapping input holds it more than once, or a custom decoder returns one object for
-several values. From then on every merge of that decode counts, as do the copies
+several values. In such a decode every merge counts, as do the copies
 for ``[]`` keys and for the further values of a key, and scans of a list for
 ``list_limit``. The size of the input is the length of its top-level keys, the
 entries of each container in it or returned by the decoder, counted once, and the
@@ -1276,7 +1276,7 @@ Security & compatibility notes (``qs`` v6.17.2)
   root under ``raise_on_limit_exceeded=True``, the existing ``list``/``tuple``
   size or UTF-16 ``str`` code-unit length at that index counts toward
   ``list_limit`` (independent of ``parse_lists``) without duck-typing dict
-  ``"length"`` keys or JS ``Array.prototype`` members (Decision D10); and under
+  ``"length"`` keys or JS ``Array.prototype`` members; and under
   ``strict_merge=False``, non-string scalar sources merging into an ordinary
   (non-overflow) mapping that are not merge no-ops (merge no-ops are ``None``,
   ``False``, ``0``, ``0.0``, ``NaN``, and ``""``; with the default
