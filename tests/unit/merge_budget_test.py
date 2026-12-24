@@ -1,0 +1,497 @@
+"""Containers that one input holds in several places: how much a decode may merge and copy them."""
+
+import typing as t
+
+import pytest
+
+from qs_codec import Charset, DecodeOptions, decode
+from qs_codec.models.overflow_dict import OverflowDict
+from qs_codec.models.undefined import UNDEFINED
+from qs_codec.utils import merge_budget
+from qs_codec.utils.merge_budget import MAX_MERGED_ENTRIES, MergeBudget
+
+LIMIT_ERROR = "Merge limit exceeded"
+
+
+@pytest.fixture(autouse=True)
+def _fail_instead_of_running_on(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Fail a test that goes on counting far past the limit, whatever the limit itself does."""
+    spend = MergeBudget.spend
+    seen = 0
+
+    def capped(budget: MergeBudget, container: t.Any) -> None:
+        nonlocal seen
+        seen += len(container)
+        assert seen < 2_000_000, "the merge limit did not stop the decode"
+        spend(budget, container)
+
+    monkeypatch.setattr(MergeBudget, "spend", capped)
+
+
+def _options(container: t.Any, **options: t.Any) -> DecodeOptions:
+    """Decode every ``S`` to the same ``container``, as a decoder with a cache would."""
+
+    def decoder(value: t.Optional[str], *_: t.Any, **__: t.Any) -> t.Any:
+        return container if value == "S" else value
+
+    return DecodeOptions(decoder=decoder, **options)
+
+
+def _named(monkeypatch: pytest.MonkeyPatch, limit: int, **options: t.Any) -> DecodeOptions:
+    """Decode ``L`` to one 100-item list and ``S`` to one dictionary, with a low limit."""
+    _low_limit(monkeypatch, limit)
+    containers = {"L": ["v"] * 100, "S": {"k": "v"}}
+
+    def decoder(value: t.Optional[str], *_: t.Any, **__: t.Any) -> t.Any:
+        return containers.get(value, value) if value else value
+
+    return DecodeOptions(decoder=decoder, **options)
+
+
+def _pairs(count: int) -> str:
+    """Build a query that merges ``S`` into itself ``count`` times."""
+    return "&".join(["a=S"] * count + ["a[]=S"] * count + ["a[x]=1"])
+
+
+def _shared_rows(count: int) -> t.Dict[str, t.Any]:
+    """Build a mapping that merges one container into ``count`` different ones."""
+    return {"a": [{"n": str(i)} for i in range(count)], "a[]": [{"id": "1"}] * count}
+
+
+_LIST = ["v"] * 100
+_TUPLE = ("v",) * 100
+_DICT = {f"k{i}": "v" for i in range(100)}
+_OVERFLOW = OverflowDict({str(i): "v" for i in range(100)}, max_index=99)
+_HOLES = [UNDEFINED] * 100 + ["v"]
+_WIDE = {"list_limit": 1_000}
+_NO_LISTS = {"parse_lists": False, "list_limit": 1_000}
+# For each step that reads or copies a container: a mapping input that reaches it, and the options to use.
+_STEPS: t.Dict[str, t.Tuple[t.Dict[str, t.Any], t.Dict[str, t.Any]]] = {
+    "list merged into a list": ({"a": ["x"], "[a]": _LIST}, _WIDE),
+    "list spread after a value": ({"a": "x", "[a]": _LIST}, {}),
+    "overflow mapping spread after a value": ({"a": "x", "[a]": _OVERFLOW}, {}),
+    "list turned into a mapping": ({"a": _LIST, "a[k]": "x"}, {}),
+    "mapping copied to take a list": ({"a": _DICT, "[a]": ["x"]}, {}),
+    "overflow mapping copied to take a value": ({"a": _OVERFLOW, "[a]": "x"}, {}),
+    "mapping copied for a value": ({"a": _DICT, "[a]": "x"}, {}),
+    "mapping copied for a string": ({"a": _DICT, "[a]": "x"}, {"strict_merge": False}),
+    "mapping turned into an overflow mapping": ({"a": _DICT, "[a]": OverflowDict({"0": "v"}, max_index=0)}, {}),
+    "value appended past the list limit": ({"a": _LIST, "[a]": "x"}, {}),
+    "list merged past the list limit": ({"a": _LIST, "[a]": ["x"]}, {}),
+    "tuple merged into": ({"a": _TUPLE, "[a]": ["x"]}, _WIDE),
+    "tuple appended to": ({"a": _TUPLE, "[a]": "x"}, _WIDE),
+    "list with holes, lists off": ({"a": _LIST + [UNDEFINED], "[a]": "x"}, _NO_LISTS),
+    "list copied by a [] key": ({"a[]": _LIST}, _WIDE),
+    "list from the input merged into": ({"a": _LIST, "[a]": ["x"]}, _WIDE),
+    "list from the input with holes appended to": ({"a": _HOLES, "[a]": "x"}, {}),
+    "list from the input searched for holes": ({"a": _LIST, "[a]": "x"}, _NO_LISTS),
+    "tuple from the input with holes": ({"a": tuple(_HOLES), "[a]": "x"}, {}),
+}
+_PAIRS = ["v"] * 10
+_MAPPING: t.Dict[str, t.Any] = {}
+_PAIR = ("v",)
+# Each way for a mapping input to hold a container in several places.
+_SHARING: t.Dict[str, t.Dict[str, t.Any]] = {
+    "mapping under two keys": {"s": _MAPPING, "t": _MAPPING},
+    "tuple under two keys": {"s": _PAIR, "t": _PAIR},
+    "mapping in two tuples": {"s": (_MAPPING,), "t": (_MAPPING,)},
+    "tuple in two tuples": {"s": (_PAIR,), "t": (_PAIR,)},
+    "tuple twice in one tuple": {"s": (_PAIR, _PAIR)},
+}
+
+
+def _low_limit(monkeypatch: pytest.MonkeyPatch, entries: int, factor: int = 0) -> None:
+    monkeypatch.setattr(merge_budget, "MAX_MERGED_ENTRIES_FACTOR", factor)
+    monkeypatch.setattr(merge_budget, "MAX_MERGED_ENTRIES", entries)
+
+
+def _sharing(value: t.Dict[str, t.Any]) -> t.Dict[str, t.Any]:
+    """Return a mapping input with a container in two places, which turns the limit on."""
+    shared: t.Dict[str, t.Any] = {}
+    return {**value, "s": shared, "t": shared}
+
+
+class TestMergeBudget:
+    """The cases with small inputs come first: they fail quickly when something is not counted."""
+
+    @pytest.mark.parametrize("value, options", _STEPS.values(), ids=_STEPS.keys())
+    def test_every_merge_and_copy_counts(
+        self, monkeypatch: pytest.MonkeyPatch, value: t.Dict[str, t.Any], options: t.Dict[str, t.Any]
+    ) -> None:
+        """Each input has one step that reads or copies 100 entries."""
+        _low_limit(monkeypatch, 50)
+        assert decode(value, DecodeOptions(**options))
+
+        shared: t.Dict[str, t.Any] = {}
+        with pytest.raises(ValueError, match=LIMIT_ERROR):
+            decode({**value, "s": shared, "t": shared}, DecodeOptions(**options))
+
+    def test_the_keys_of_a_mapping_walked_through_count_a_hundredth(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        _low_limit(monkeypatch, 50)
+        value = _sharing({"a": _DICT, "a[k]": "x"})
+        assert decode(value)
+
+        monkeypatch.setattr(merge_budget, "_WALKED_PER_ENTRY", 1)
+        with pytest.raises(ValueError, match=LIMIT_ERROR):
+            decode(value)
+
+    @pytest.mark.parametrize(
+        "query",
+        ["&".join(f"a[{i}]=x" for i in range(60)), "&".join(["a=x"] * 100 + ["a[0]=y"])],
+        ids=["built by indices", "values of one key"],
+    )
+    def test_a_list_decode_built_is_walked_at_a_hundredth(self, monkeypatch: pytest.MonkeyPatch, query: str) -> None:
+        _low_limit(monkeypatch, 300)
+        options = _options({"k": "v"}, list_limit=1_000)
+        assert decode(f"s=S&t=S&{query}", options)
+
+        monkeypatch.setattr(merge_budget, "_WALKED_PER_ENTRY", 1)
+        with pytest.raises(ValueError, match=LIMIT_ERROR):
+            decode(f"s=S&t=S&{query}", options)
+
+    def test_a_list_a_custom_decoder_returned_is_walked_in_full(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        _low_limit(monkeypatch, 50)
+        containers = {"H": _HOLES, "S": {}}
+        options = DecodeOptions(decoder=lambda value, *_, **__: containers.get(value, value))
+        assert decode("a=H&a[0]=x", options)
+
+        with pytest.raises(ValueError, match=LIMIT_ERROR):
+            decode("s=S&t=S&a=H&a[0]=x", options)
+
+    @pytest.mark.parametrize("key", ["a[]y", "a[][]y"])
+    def test_a_copy_of_a_joined_list_is_not_counted_again(self, key: str) -> None:
+        # The query reads each as a `[]` key only once its 50 values are joined, which counted them.
+        options = _options(["v"] * 1_000, list_limit=10_000_000)
+        assert len(decode("&".join([f"{key}=S"] * 50), options)["a"]) == 50_000
+
+    def test_a_copy_of_a_copy_is_not_counted(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        _low_limit(monkeypatch, 150)
+        assert len(decode(_sharing({"a[][]": _LIST}), DecodeOptions(**_WIDE))["a"]) == 100
+
+    @pytest.mark.parametrize(
+        "query, options",
+        [
+            ("&".join(["a=M"] * 150), {}),
+            ("&".join(["a=1"] + ["a[]=M"] * 150), {"list_limit": 10_000_000}),
+            ("&".join(["a=B"] * 12 + ["z=O"] * 2), {}),
+            ("&".join(["a=L"] * 95), {"comma": True}),
+            ("&".join(f"p{i}[={'k' * 195}]=L&p{i}[={'k' * 195}]=x" for i in range(101)), {}),
+        ],
+        ids=["one mapping per element", "[] values", "byte arrays", "comma group", "keys that hold ="],
+    )
+    def test_ordinary_use_of_cached_values_is_decoded(self, query: str, options: t.Dict[str, t.Any]) -> None:
+        cached: t.Dict[str, t.Any] = {"L": ["v"] * 1_000, "M": {f"k{i}": "v" for i in range(1_000)}, "O": ["v"]}
+
+        def decoder(value: t.Optional[str], *_: t.Any, **__: t.Any) -> t.Any:
+            if value == "B":
+                return bytearray(10_000)
+            return cached.get(value, value) if value else value
+
+        assert decode(query, DecodeOptions(decoder=decoder, **options))
+
+    def test_a_list_inside_a_decoder_container_is_walked_in_full(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        _low_limit(monkeypatch, 50)
+        containers = {"H": {"k": _HOLES}, "S": {}}
+        options = DecodeOptions(decoder=lambda value, *_, **__: containers.get(value, value))
+        assert decode("a=H&a[k][0]=x", options)
+
+        with pytest.raises(ValueError, match=LIMIT_ERROR):
+            decode("s=S&t=S&a=H&a[k][0]=x", options)
+
+    def test_a_list_decode_built_stays_one_when_merged_into(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        # Three merges walk the 100 values of `a`, which is three entries and not three hundred.
+        _low_limit(monkeypatch, 150)
+        query = "s=S&t=S&" + "&".join(["a=x"] * 100 + ["a[0]=y", "a[1]=y", "a[2]=y"])
+        assert decode(query, _options({"k": "v"}, list_limit=1_000))
+
+    def test_a_comma_list_past_the_list_limit_is_walked(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        _low_limit(monkeypatch, 50)
+        options = _options({}, comma=True, list_limit=20)
+        query = "a=" + ",".join("y" * 10_000)
+        assert decode(query, options)
+
+        with pytest.raises(ValueError, match=LIMIT_ERROR):
+            decode(f"s=S&t=S&{query}", options)
+
+    def test_a_walk_and_a_copy_of_one_list_both_count(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        # With lists off the list is searched for holes, then copied into a dictionary.
+        _low_limit(monkeypatch, 150)
+        with pytest.raises(ValueError, match=LIMIT_ERROR):
+            decode(_sharing({"a": _LIST + [UNDEFINED], "[a]": "x"}), DecodeOptions(**_NO_LISTS))
+
+    @pytest.mark.parametrize("last", ["[a]=y", "a[0]=y"], ids=["value appended", "list merged"])
+    def test_a_list_decode_built_is_copied_in_full_as_it_goes_past_the_list_limit(
+        self, monkeypatch: pytest.MonkeyPatch, last: str
+    ) -> None:
+        _low_limit(monkeypatch, 130)
+        query = "s=S&t=S&" + "&".join(["a=x"] * 100 + [last])
+        with pytest.raises(ValueError, match=LIMIT_ERROR):
+            decode(query, _options({"k": "v"}, list_limit=100))
+
+    @pytest.mark.parametrize(
+        "from_input, entries", [(False, 1), (True, 100)], ids=["built by decode", "from the input"]
+    )
+    def test_what_a_hole_counts(self, monkeypatch: pytest.MonkeyPatch, from_input: bool, entries: int) -> None:
+        holes = [UNDEFINED] * 100
+        _low_limit(monkeypatch, 1 + entries)
+        budget = MergeBudget()
+        budget.shared = True
+        if from_input:
+            budget.mark(holes)
+        budget.spend(holes)  # one for the list, and its holes
+
+        with pytest.raises(ValueError, match=LIMIT_ERROR):
+            budget.spend([])
+
+    def test_a_container_held_many_times_is_part_of_the_size_once(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        _low_limit(monkeypatch, 100, 1)
+        containers = {"L": _LIST, "N": [_LIST] * 50}
+        options = DecodeOptions(decoder=lambda value, *_, **__: containers.get(value, value))
+        with pytest.raises(ValueError, match=LIMIT_ERROR):
+            decode("n=N&" + "&".join(["a=L"] * 10), options)
+
+    def test_commas_are_part_of_the_size_only_when_they_split(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        _low_limit(monkeypatch, 50, 1)
+        value = _sharing({"a": _LIST, "a[k]": "x", "b": _LIST, "b[k]": "x", "c": "," * 1_000})
+        with pytest.raises(ValueError, match=LIMIT_ERROR):
+            decode(value)
+
+    @pytest.mark.parametrize(
+        "value",
+        [{"a": _LIST, "[a]": "x"}, {"a": _LIST, "[a]": ["x"]}],
+        ids=["value appended", "list merged"],
+    )
+    def test_a_list_from_the_input_is_counted_once_as_it_goes_past_the_list_limit(
+        self, monkeypatch: pytest.MonkeyPatch, value: t.Dict[str, t.Any]
+    ) -> None:
+        _low_limit(monkeypatch, 150)
+        assert len(decode(_sharing(value))["a"]) == 101
+
+    def test_a_tuple_from_the_input_stays_a_list_from_the_input(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        value = _sharing({"a": tuple(_LIST), "[a]": "x", "a[0]": "y"})
+        _low_limit(monkeypatch, 150)
+        with pytest.raises(ValueError, match=LIMIT_ERROR):
+            decode(value, DecodeOptions(**_WIDE))
+
+    @pytest.mark.parametrize("sharing", _SHARING.values(), ids=_SHARING.keys())
+    def test_every_way_of_sharing_a_container_is_noticed(
+        self, monkeypatch: pytest.MonkeyPatch, sharing: t.Dict[str, t.Any]
+    ) -> None:
+        _low_limit(monkeypatch, 50)
+        with pytest.raises(ValueError, match=LIMIT_ERROR):
+            decode({"a": _LIST, "a[k]": "x", **sharing})
+
+    @pytest.mark.parametrize(
+        "query, options",
+        [
+            ("a=x&a=L", {}),
+            ("a=L&a=x", {}),
+            ("a=L", {"comma": True}),
+            ("a=L", {"charset": Charset.LATIN1, "interpret_numeric_entities": True}),
+        ],
+        ids=[
+            "appended to the values of a key",
+            "first value of a repeated key",
+            "list past the list limit",
+            "list read for numeric entities",
+        ],
+    )
+    def test_every_copy_made_of_a_decoder_list_counts(
+        self, monkeypatch: pytest.MonkeyPatch, query: str, options: t.Dict[str, t.Any]
+    ) -> None:
+        """These copies are made while the query is read, before there is anything to merge."""
+        named = _named(monkeypatch, 50, **options)
+        assert decode(query, named)
+
+        with pytest.raises(ValueError, match=LIMIT_ERROR):
+            decode(f"s=S&t=S&{query}", named)
+
+    def test_text_made_of_a_container_is_not_counted(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        _low_limit(monkeypatch, 150)
+        shared = {f"k{i}": "v" for i in range(100)}
+        options = _options(shared, comma=True, charset=Charset.LATIN1, interpret_numeric_entities=True)
+        assert decode("a=S,S,S", options)
+
+    def test_the_values_of_a_repeated_key_are_walked(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        # The list `L` counts in full, and the list made of it and `x` is walked when `y` joins.
+        named = _named(monkeypatch, 150)
+        assert decode("s=S&t=S&a=L&a=x&a=y", named)
+
+        monkeypatch.setattr(merge_budget, "_WALKED_PER_ENTRY", 1)
+        with pytest.raises(ValueError, match=LIMIT_ERROR):
+            decode("s=S&t=S&a=L&a=x&a=y", named)
+
+    def test_a_list_that_is_only_ever_copied_out_of_is_noticed_as_shared(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        # The result holds the items of `L` and no container twice.
+        with pytest.raises(ValueError, match=LIMIT_ERROR):
+            decode("a=L&a=L", _named(monkeypatch, 50))
+
+    def test_a_shared_list_under_repeated_keys_stops_at_the_normal_limit(self) -> None:
+        with pytest.raises(ValueError, match=LIMIT_ERROR):
+            decode("&".join(["a=S"] * 200), _options(["v"] * 1_000))
+
+    def test_what_is_copied_out_of_a_decoder_list_is_not_part_of_the_input_size(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(merge_budget, "MAX_MERGED_ENTRIES", 100)
+        # The size is one key and 100 entries. The result has 2,000.
+        with pytest.raises(ValueError, match=LIMIT_ERROR):
+            decode("&".join(["a=S"] * 20), _options(["v"] * 100))
+
+    def test_the_limit_follows_what_the_decoder_returns(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr(merge_budget, "MAX_MERGED_ENTRIES", 100)
+        assert len(decode("a=S&a=S&a=S", _options(["v"] * 50))["a"]) == 150
+
+    def test_containers_inside_a_decoder_container_are_part_of_the_input_size(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(merge_budget, "MAX_MERGED_ENTRIES", 100)
+        containers = {"L": ["v"] * 100, "N": {"k": ["v"] * 100}}
+        options = DecodeOptions(decoder=lambda value, *_, **__: containers.get(value, value))
+        assert len(decode("n=N&" + "&".join(["a=L"] * 15), options)["a"]) == 1_500
+
+    def test_each_entry_read_costs_one_and_each_container_one(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        value = {"a": "x", "[a]": _LIST, "s": _MAPPING, "t": _MAPPING}
+        # `[a]` merges its wrapper (1 + 1) and spreads its list (1 + 100); `s` and `t` merge one wrapper each (1 + 1);
+        # the four keys walked on the way are less than one entry.
+        _low_limit(monkeypatch, 108)
+        assert decode(value)
+
+        _low_limit(monkeypatch, 107)
+        with pytest.raises(ValueError, match=LIMIT_ERROR):
+            decode(value)
+
+    def test_repeated_merges_stop_at_the_limit(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        assert decode(_pairs(10), _options({"k": "v"}))
+
+        monkeypatch.setattr(merge_budget, "MAX_MERGED_ENTRIES", 1_000)
+        with pytest.raises(ValueError, match=LIMIT_ERROR):
+            decode(_pairs(10), _options({"k": "v"}))
+
+    def test_repeated_merges_stop_at_the_normal_limit(self) -> None:
+        with pytest.raises(ValueError, match=f"{LIMIT_ERROR}: Only {MAX_MERGED_ENTRIES} entries"):
+            decode(_pairs(17), _options({"k": "v"}))
+
+    def test_copies_stop_at_the_normal_limit(self) -> None:
+        shared = ["v"] * 2_000
+        query = "&".join(f"p{i}=S&p{i}[x]=1" for i in range(60))
+        with pytest.raises(ValueError, match=LIMIT_ERROR):
+            decode(query, _options(shared))
+
+    @pytest.mark.parametrize(
+        "query, options",
+        [
+            ("&".join(f"a[k{i}]=S" for i in range(1_000)), {}),
+            ("&".join(f"k{i}[a]=S" for i in range(1_000)), {}),
+            ("&".join(f"a[{i}]=S" for i in range(1_000)), {"list_limit": 2_000}),
+            ("&".join(["a=S"] * 1_000), {}),
+        ],
+        ids=["keys under one parent", "top-level keys", "indices", "one key repeated"],
+    )
+    def test_ordinary_input_with_a_cached_container_is_decoded(self, query: str, options: t.Dict[str, t.Any]) -> None:
+        """Walking what is merged into, holes included, grows with the square of the parameters."""
+        assert decode(query, _options({"k": "v"}, **options))
+
+    def test_the_limit_grows_with_the_input(self) -> None:
+        count = 65_537
+        assert 2 * count > MAX_MERGED_ENTRIES
+        rows = decode(_shared_rows(count), DecodeOptions(list_limit=count))["a"]
+        assert len(rows) == count and rows[-1] == {"n": str(count - 1), "id": "1"}
+
+    def test_long_keys_raise_the_limit(self) -> None:
+        # 8,000 keys of 7 segments cost 14 entries each and walk as many again, past ten times the 8,000 entries.
+        query = "&".join(f"a[b][c][d][e][f][{i}k]=S" for i in range(8_000))
+        result = decode(query, _options({"k": "v"}, parameter_limit=8_000, depth=10))
+        assert len(result["a"]["b"]["c"]["d"]["e"]["f"]) == 8_000
+
+    def test_nothing_is_counted_without_a_shared_container(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        def fail(*_: t.Any) -> None:
+            raise AssertionError("counted")
+
+        monkeypatch.setattr(MergeBudget, "spend", fail)
+        monkeypatch.setattr(MergeBudget, "walk", fail)
+        assert decode("a[]=x&a[b]=1&a=y&c=1,2", DecodeOptions(comma=True))
+        assert decode({"a": [{"b": "1"}], "[a]": "x", "c": ("d",)})
+        assert decode("a=S&a[b]=1", DecodeOptions(decoder=lambda v, *_, **__: {"k": "v"} if v == "S" else v))
+
+    def test_tuple_entries_are_part_of_the_input_size(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr(merge_budget, "MAX_MERGED_ENTRIES", 100)
+        shared: t.Dict[str, t.Any] = {}
+        result = decode({"a": ["x"], "[a]": ("y",) * 1_000, "s": shared, "t": shared}, DecodeOptions(list_limit=2_000))
+        assert len(result["a"]) == 1_001
+
+    def test_split_strings_are_part_of_the_input_size(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr(merge_budget, "MAX_MERGED_ENTRIES", 100)
+        shared: t.Dict[str, t.Any] = {}
+        value = {"a": ["x"], "[a]": ",".join("y" * 1_000), "s": shared, "t": shared}
+        assert len(decode(value, DecodeOptions(comma=True, list_limit=2_000))["a"]) == 1_001
+
+    def test_an_error_leaves_the_containers_and_the_next_decode_alone(self) -> None:
+        shared = {"k": "v"}
+        options = _options(shared)
+        for _ in range(2):
+            with pytest.raises(ValueError, match=LIMIT_ERROR):
+                decode(_pairs(18), options)
+            assert shared == {"k": "v"}
+            assert decode("a=S", options) == {"a": {"k": "v"}}
+
+    @pytest.mark.parametrize("raise_on_limit_exceeded, list_limit", [(False, 20), (False, 100), (True, 200_000)])
+    def test_mapping_input_raises_whatever_the_options_say(
+        self, raise_on_limit_exceeded: bool, list_limit: int
+    ) -> None:
+        shared = {"k": "v"}
+        value = {"a": [shared] * 18, "a[]": [shared] * 18, "a[x]": "1"}
+        with pytest.raises(ValueError, match=LIMIT_ERROR):
+            decode(value, DecodeOptions(raise_on_limit_exceeded=raise_on_limit_exceeded, list_limit=list_limit))
+        assert shared == {"k": "v"}
+
+    def test_measuring_a_key_runs_no_user_code(self) -> None:
+        class Key(str):
+            def __str__(self) -> str:
+                raise RuntimeError("called")
+
+        assert decode(_sharing({Key("a[b]"): "1"}))["a"] == {"b": "1"}
+
+    def test_the_query_is_not_read_past_the_limit(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        _low_limit(monkeypatch, 150, 1)
+        decoded: t.List[t.Optional[str]] = []
+
+        def decoder(value: t.Optional[str], *_: t.Any, **__: t.Any) -> t.Any:
+            decoded.append(value)
+            return _LIST if value == "L" else value
+
+        with pytest.raises(ValueError, match=LIMIT_ERROR):
+            # The long value is not part of the size before it is read.
+            decode("a=L&a=L&z=END&w=" + "v" * 10_000, DecodeOptions(decoder=decoder))
+        assert "END" not in decoded
+
+    def test_the_keys_of_a_query_being_read_are_part_of_its_size(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        _low_limit(monkeypatch, 100, 10)
+        query = "&".join(f"p{i}=L&p{i}=x" for i in range(200))
+        options = DecodeOptions(decoder=lambda value, *_, **__: _PAIRS if value == "L" else value)
+        assert len(decode(query, options)) == 200
+
+    def test_the_limit_is_checked_again_once_the_keys_are_known(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        # Fifty parts could hold 800 characters of keys, but they are one key of 16.
+        _low_limit(monkeypatch, 100, 10)
+        options = DecodeOptions(decoder=lambda value, *_, **__: _PAIRS if value == "L" else value)
+        with pytest.raises(ValueError, match="Only 260 entries"):
+            decode("&".join(["abcdefghijklmnop=L"] * 50), options)
+
+    def test_comma_elements_of_a_query_are_part_of_its_size(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        _low_limit(monkeypatch, 100, 10)
+        query = "s=S&t=S&a=" + ",".join("y" * 1_000) + "&a[k]=x"
+        options = _options({}, comma=True, list_limit=2_000)
+        assert len(decode(query, options)["a"]) == 1_001
+
+    def test_sharing_found_by_the_copy_counts(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        _low_limit(monkeypatch, 50)
+        inner: t.Dict[str, t.Any] = {}
+
+        def decoder(value: t.Optional[str], *_: t.Any, **__: t.Any) -> t.Any:
+            if value == "W":
+                return {"k": inner}
+            return list(_LIST) if value == "L" else value
+
+        with pytest.raises(ValueError, match=LIMIT_ERROR):
+            decode("p=W&q=W&a=L&a=x", DecodeOptions(decoder=decoder))

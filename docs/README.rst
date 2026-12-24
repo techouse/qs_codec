@@ -81,6 +81,19 @@ and list subclasses become plain ``list`` objects. The library retains its own
 overflow and conflict markers and preserves shared references and cycles within
 the copy.
 
+``decode()`` raises ``ValueError`` when merging or copying repeated references to
+one container visits too many entries: more than 100,000, or ten times the size
+of the input if that is more. Such references come from a mapping input that holds
+a container in several places, or from a custom decoder that returns one object
+for several values. Merges, copies and scans count. An entry that is only walked
+through, in a dictionary or in a list ``decode()`` built, counts a hundredth, as
+does a hole in such a list. The size of the input is the length of its top-level
+keys, the entries of each container in it or returned by the decoder, counted
+once, and the elements of comma-separated values. The limit applies whatever
+``raise_on_limit_exceeded`` says. Nothing is refused when every container occurs
+once, so a query string decoded with the default decoder is not affected, and
+neither is a custom decoder that returns a new container for every value.
+
 dictionaries
 ^^^^^^^^^^^^
 
