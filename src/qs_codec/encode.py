@@ -69,6 +69,14 @@ def encode(value: t.Any, options: t.Optional[EncodeOptions] = None) -> str:
     if value is None:
         return ""
 
+    if encoding_comma_items.get():
+        # A custom encoder called this while it handled an item of a comma list. The flag is about that list only.
+        token = encoding_comma_items.set(False)
+        try:
+            return encode(value, options)
+        finally:
+            encoding_comma_items.reset(token)
+
     opts: EncodeOptions = options if options is not None else EncodeOptions()
 
     filter_opt: t.Optional[t.Union[t.Callable[[str, t.Any], t.Any], t.Sequence[t.Union[str, int]]]] = opts.filter
@@ -1154,7 +1162,7 @@ def _encode(
 
                 # Each item is encoded on its own and the separator is a literal comma, as in Node qs 6.17.2. The
                 # encoder is given the item itself; while ``encoding_comma_items`` is set, ``EncodeUtils.encode`` joins a
-                # nested list, so its commas are encoded.
+                # nested list, so its commas are encoded, and writes an object it has no rule for as its ``str()``.
                 comma_values: t.List[t.Any] = _serialize_comma_items_dates(comma_items, frame.serialize_date)
                 if callable(frame.encoder):
                     comma_token = encoding_comma_items.set(True)

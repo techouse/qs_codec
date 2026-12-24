@@ -471,13 +471,17 @@ class TestStageECommaDag:
                 self.isoformat_called = True
                 return "as_datetime"
 
+            def __str__(self) -> str:
+                """The text a comma list writes for an item of a type it has no rule for."""
+                return "opaque"
+
         flip_obj = FlipClassObj()
         assert (
             encode(
                 {"a": [[flip_obj]]},
                 EncodeOptions(list_format=ListFormat.COMMA, encode_values_only=True),
             )
-            == "a="
+            == "a=opaque"
         )
         assert flip_obj.isoformat_called is False
         assert flip_obj.reads >= 2
