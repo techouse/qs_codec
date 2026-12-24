@@ -40,6 +40,9 @@ class MergeBudget:
     compaction are not counted. The limit applies only when a container is ``shared``: met a second time, by identity,
     in the input or among the values a custom decoder returned.
 
+    Merges inside each other can keep several copies of one container at a time. The entries of each copy after the
+    first are added up apart, taken back when its merge is finished, and held to the same limit.
+
     The limit comes from the size of the input: the length of its top-level keys, the entries of each container the
     caller or the decoder gave, counted once, and the further elements of comma-separated values.
     """
@@ -52,6 +55,8 @@ class MergeBudget:
         "parts",
         "_size",
         "_spent",
+        "_copies",
+        "_held",
         "_returned",
         "_unmeasured",
         "_measured",
@@ -67,6 +72,8 @@ class MergeBudget:
         self.parts: t.Optional[t.Sequence[str]] = None  # the parts of a query string that a custom decoder reads
         self._size: t.Optional[int] = None  # the input size, without what the decoder returned
         self._spent: int = 0  # in hundredths of an entry
+        self._copies: t.Dict[int, int] = {}  # how many unfinished merges keep a copy of a container, by identity
+        self._held: int = 0  # the entries of those copies, the first of each container aside
         # The containers a custom decoder returned, and those inside them that have been measured, by identity.
         self._returned: t.Dict[int, t.Any] = {}
         self._unmeasured: t.List[t.Any] = []
@@ -119,19 +126,44 @@ class MergeBudget:
         """Count a walk through a container that is merged into. A list from the input counts in full if ``searched``."""
         self._add(len(container) * (_WALKED_PER_ENTRY if searched and id(container) in self._inputs else 1))
 
+    def hold(self, *containers: t.Any) -> t.List[t.Tuple[int, int]]:
+        """Record the copies a merge keeps until it is finished, and return what ``release`` takes.
+
+        A container that holds itself can be merged again inside its own merge, at every level of a deep input. Its
+        first copy is no larger than itself. Every further one that is kept at the same time counts, holes included.
+        A mapping that is merged from needs no record: each copy of it is counted whole by ``spend``.
+        """
+        held: t.List[t.Tuple[int, int]] = []
+        for container in containers:
+            key: int = id(container)
+            copies: int = self._copies.get(key, 0)
+            self._copies[key] = copies + 1
+            held.append((key, len(container) if copies else 0))
+            self._held += held[-1][1]
+        self.check()
+        return held
+
+    def release(self, held: t.Iterable[t.Tuple[int, int]]) -> None:
+        """Forget the copies of a merge that is finished."""
+        for key, size in held:
+            self._held -= size
+            self._copies[key] -= 1
+            if not self._copies[key]:
+                del self._copies[key]
+
     def _add(self, walked: int) -> None:
         self._spent += walked
         self.check()
 
     def check(self) -> None:
         """Raise if a container is shared and more has been counted than the input allows."""
-        if not self.shared or self._spent <= self.limit * _WALKED_PER_ENTRY:
+        if not self.shared or max(self._spent, self._held * _WALKED_PER_ENTRY) <= self.limit * _WALKED_PER_ENTRY:
             return
         size: t.Optional[int] = self._size
         if size is None:  # the query is still being read
             size = self.split + sum(map(_key_bound, self.parts or ()))
         self.limit = max(MAX_MERGED_ENTRIES, MAX_MERGED_ENTRIES_FACTOR * (size + self._measure_returned()))
-        if self._spent > self.limit * _WALKED_PER_ENTRY:
+        if max(self._spent, self._held * _WALKED_PER_ENTRY) > self.limit * _WALKED_PER_ENTRY:
             raise ValueError(
                 f"Merge limit exceeded: Only {self.limit} entries may be merged when a container is used in several places."
             )

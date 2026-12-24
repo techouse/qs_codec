@@ -237,6 +237,7 @@ class _MergeFrame:
     list_index: int = 0
     list_merged: t.List[t.Any] = field(default_factory=list)
     active_pair: t.Optional[t.Tuple[int, int]] = None
+    held: t.Sequence[t.Tuple[int, int]] = ()
 
 
 def _pop_merge_frame(
@@ -381,8 +382,10 @@ class Utils:
                                 frame.list_source = dict(enumerate(current_source))
                                 frame.list_max_len = len(current_source)
                                 frame.list_index = 0
-                                if _budget is not None and isinstance(current_target, tuple):
-                                    _budget.spend(current_target)
+                                if _budget is not None:
+                                    if isinstance(current_target, tuple):
+                                        _budget.spend(current_target)
+                                    frame.held = _budget.hold(current_target, current_source)
                                 frame.list_merged = list(current_target)
                                 if (
                                     _budget is not None
@@ -554,6 +557,7 @@ class Utils:
                         )
                     if _budget is not None:
                         _budget.walk(frame.merge_target)
+                        frame.held = _budget.hold(frame.merge_target)
                     frame.merge_existing_keys = set(frame.merge_target)
                     frame.pending_updates = {}
                     frame.source_items = list(current_source.items())
@@ -568,6 +572,8 @@ class Utils:
                         raise RuntimeError("merge target is not initialized")  # noqa: TRY003
 
                     if frame.entry_index >= len(frame.source_items):
+                        if _budget is not None:
+                            _budget.release(frame.held)
                         if frame.pending_updates:
                             merge_target.update(frame.pending_updates)
                         if isinstance(merge_target, OverflowDict):
@@ -615,6 +621,8 @@ class Utils:
 
                 if frame.phase == "list_iter":
                     if frame.list_index >= frame.list_max_len:
+                        if _budget is not None:
+                            _budget.release(frame.held)
                         # Copying a list costs little. Only a merged list past the list limit is searched for holes.
                         if _budget is not None and isinstance(frame.target, list):
                             _budget.walk(frame.target, searched=len(frame.list_merged) > frame.options.list_limit)

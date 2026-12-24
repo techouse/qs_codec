@@ -357,6 +357,51 @@ class TestMergeBudget:
         decode(_sharing({"a": ["v"], **{f"a[{i}]": "x" for i in range(5)}}))
         assert len(kept) == 1  # only `a` as it was copied from the input
 
+    @pytest.mark.parametrize("as_list", [True, False], ids=["list", "dictionary"])
+    def test_copies_kept_by_nested_merges_stop_at_the_limit(
+        self, monkeypatch: pytest.MonkeyPatch, as_list: bool
+    ) -> None:
+        # `target` holds itself, so each level of `source` keeps another copy of its 1,000 entries.
+        target: t.Any = [] if as_list else {f"k{i}": "v" for i in range(1_000)}
+        source: t.Any = "x"
+        if as_list:
+            target.extend([target] + ["v"] * 1_000)
+        else:
+            target["k"] = target
+        for _ in range(500):
+            source = [source] if as_list else {"k": source}
+        most = 0
+        hold = MergeBudget.hold
+
+        def watched(budget: MergeBudget, *containers: t.Any) -> t.List[t.Tuple[int, int]]:
+            nonlocal most
+            held = hold(budget, *containers)
+            most = max(most, budget._held)
+            return held
+
+        monkeypatch.setattr(MergeBudget, "hold", watched)
+        with pytest.raises(ValueError, match=LIMIT_ERROR):
+            decode({"a": target, "[a]": source}, DecodeOptions(list_limit=10_000_000))
+        assert 90_000 < most <= MAX_MERGED_ENTRIES
+
+    def test_copies_of_a_source_kept_by_nested_merges_stop_at_the_limit(self) -> None:
+        # `a[1][999]` builds a list of holes inside `a`, `a[1][0]` puts `a` into it, and `[c]` merges it deep into `c`.
+        source: t.List[t.Any] = [[]]
+        target: t.Any = "z"
+        for _ in range(500):
+            target = [0, [target]]
+        value = {"a": source, "a[1][999]": "x", "a[1][0]": source, "c": target, "[c]": source}
+        with pytest.raises(ValueError, match=LIMIT_ERROR):
+            decode(value, DecodeOptions(list_limit=1_000))
+
+    def test_a_finished_merge_keeps_no_copy(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        # Each `a[0][i]` merges the list into itself and keeps a second copy of its 1,000 entries until it is done.
+        _low_limit(monkeypatch, 1_500)
+        target: t.List[t.Any] = []
+        target.extend([target] + ["v"] * 1_000)
+        value = {"a": target, **{f"a[0][{i}]": "x" for i in range(20)}}
+        assert decode(value, DecodeOptions(list_limit=10_000))
+
     def test_holes_in_a_decoder_list_count(self, monkeypatch: pytest.MonkeyPatch) -> None:
         _low_limit(monkeypatch, 50)
         containers = {"H": _HOLES, "S": {}}
