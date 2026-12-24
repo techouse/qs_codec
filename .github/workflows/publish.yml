@@ -58,6 +58,14 @@ jobs:
       - name: Install build dependencies
         id: install_build_dependencies
         run: pip install build setuptools wheel twine
+      - name: Detect a pre-release version
+        id: detect_prerelease
+        run: |
+          set -euo pipefail
+          # PEP 440: a, b, rc and dev versions are pre-releases, post releases are not.
+          # packaging comes with build and twine.
+          IS_PRERELEASE=$(python -c 'import sys; from packaging.version import Version; print(str(Version(sys.argv[1]).is_prerelease).lower())' "$VERSION")
+          echo "IS_PRERELEASE=$IS_PRERELEASE" >> "$GITHUB_ENV"
       - name: Build a binary wheel and a source tarball
         id: build
         run: python -m build --sdist --wheel --outdir dist/ .
@@ -107,6 +115,7 @@ jobs:
           name: ${{ env.VERSION }}
           tag_name: ${{ github.ref }}
           body_path: ${{ env.CHANGELOG_PATH }}
+          prerelease: ${{ env.IS_PRERELEASE == 'true' }}
           files: |
             dist/*.whl
             dist/*.tar.gz
