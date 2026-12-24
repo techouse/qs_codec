@@ -381,12 +381,8 @@ class Utils:
                                 frame.list_source = dict(enumerate(current_source))
                                 frame.list_max_len = len(current_source)
                                 frame.list_index = 0
-                                if _budget is not None:
-                                    if isinstance(current_target, tuple):
-                                        _budget.spend(current_target)
-                                    else:
-                                        # Only copied here. A search of it is counted when the merged length is known.
-                                        _budget.walk(current_target, searched=False)
+                                if _budget is not None and isinstance(current_target, tuple):
+                                    _budget.spend(current_target)
                                 frame.list_merged = list(current_target)
                                 if (
                                     _budget is not None
@@ -619,14 +615,9 @@ class Utils:
 
                 if frame.phase == "list_iter":
                     if frame.list_index >= frame.list_max_len:
-                        # A merged list past the list limit is searched for holes, so a list from the input counts in full.
-                        if (
-                            _budget is not None
-                            and len(frame.list_merged) > frame.options.list_limit
-                            and isinstance(frame.target, list)
-                            and _budget.is_input(frame.target)
-                        ):
-                            _budget.walk(frame.target)
+                        # Copying a list costs little. Only a merged list past the list limit is searched for holes.
+                        if _budget is not None and isinstance(frame.target, list):
+                            _budget.walk(frame.target, searched=len(frame.list_merged) > frame.options.list_limit)
                         enforced = _enforce_list_target_limit(frame.list_merged, frame.options)
                         if _budget is not None and enforced is not frame.list_merged:
                             if not _budget.is_input(frame.target):
