@@ -179,6 +179,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         print("need at least three sizes", file=sys.stderr)
         return 2
     selected = {name for name in args.only.split(",") if name}
+    names = [w.name for w in WORKLOADS]
+    unknown = sorted(selected.difference(names))
+    if unknown:
+        print(f"unknown workload: {', '.join(unknown)} (known: {', '.join(names)})", file=sys.stderr)
+        return 2
     workloads = [w for w in WORKLOADS if not selected or w.name in selected]
 
     decode, decode_options, location = load_decoder(args.src)
