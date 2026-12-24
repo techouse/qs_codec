@@ -583,6 +583,10 @@ By default, all values are parsed as ``str``\ings.
 Encoding
 ~~~~~~~~
 
+The default encoder writes ``str``, ``bytes``, ``int``, ``float``, ``bool``, ``Decimal``, ``Enum`` and ``datetime``
+values as text. Apart from mappings, lists and tuples, which are walked, it writes anything else, such as a ``date`` or a
+``UUID``, as empty, so convert such values first.
+
 The default encoder reads ``bytes`` values as UTF-8, whichever ``charset`` is
 selected, and raises ``UnicodeDecodeError`` for bytes that are not valid UTF-8
 (Node ``qs`` writes ``U+FFFD`` instead). Decode them yourself, for example with
