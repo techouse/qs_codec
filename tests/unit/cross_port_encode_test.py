@@ -1,6 +1,7 @@
 """Regression tests for encoder mistakes that reviews of other ``qs`` ports found.
 
-Expected outputs are those of Node ``qs`` 6.17.2.
+Expected outputs are those of Node ``qs`` 6.17.2, except for a mapping in a comma list, which is an empty item here
+(Node writes ``[object Object]``).
 """
 
 import typing as t

@@ -1,6 +1,8 @@
 """Regression tests for Node ``qs`` 6.17.2 parity.
 
 Each class names the upstream change it covers. Declared Python divergences are noted where they apply.
+Expected values are those of 6.17.2, except where a class or case names upstream ``0ca5fa89``, which was made after
+that release.
 """
 
 import typing as t
