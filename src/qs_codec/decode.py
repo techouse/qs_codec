@@ -235,7 +235,7 @@ def decode(
     temp_obj: t.Optional[t.Dict[str, t.Any]]
     if decode_from_string:
         default_decoder: t.Any = DecodeUtils.decode
-        if getattr(opts.decoder, "__func__", None) is not default_decoder.__func__:
+        if getattr(opts.decoder, "__func__", None) is not getattr(default_decoder, "__func__", default_decoder):
             budget = MergeBudget()
         temp_obj = _parse_query_string_values(str_value, opts, budget)
     else:

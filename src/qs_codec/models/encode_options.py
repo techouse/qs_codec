@@ -114,6 +114,8 @@ class EncodeOptions:
         ) -> str:
             return _encoder(value, c, f)
 
+        # `encode` reads this to tell the library's own encoder from a caller's.
+        setattr(bound_encoder, "raw_encoder", raw_encoder)  # noqa: B010
         return bound_encoder
 
     @encoder.setter

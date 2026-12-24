@@ -1,7 +1,9 @@
 """The points where decoding leaves a shortcut and takes the full path."""
 
+import re
 import typing as t
 from importlib import import_module
+from unittest import mock
 
 import pytest
 
@@ -109,3 +111,13 @@ def test_compact_removes_holes_beside_text() -> None:
         "c": ["x", UNDEFINED, {"d": UNDEFINED, "e": "y"}, ("z", ["w", UNDEFINED])],
     }
     assert Utils.compact(root) == {"a": "x", "c": ["x", {"e": "y"}, ("z", ["w"])]}
+
+
+def test_a_replaced_default_decoder_may_be_a_plain_callable() -> None:
+    with mock.patch.object(DecodeUtils, "decode"):
+        assert decode("a=b") == {"a": "b"}
+
+
+@pytest.mark.parametrize("delimiter", ["[", re.compile(r"\[|&")])
+def test_a_delimiter_that_matches_decoded_brackets_keeps_the_later_equals_sign(delimiter: t.Any) -> None:
+    assert decode("a=%5D=%5B", DecodeOptions(delimiter=delimiter)) == {"a=]": ""}
