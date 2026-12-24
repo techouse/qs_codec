@@ -385,9 +385,15 @@ class Utils:
                                     if isinstance(current_target, tuple):
                                         _budget.spend(current_target)
                                     else:
-                                        _budget.walk(current_target)
+                                        # Only copied here. A search of it is counted when the merged length is known.
+                                        _budget.walk(current_target, searched=False)
                                 frame.list_merged = list(current_target)
-                                if _budget is not None and _budget.is_input(current_target):
+                                if (
+                                    _budget is not None
+                                    and isinstance(current_target, tuple)
+                                    and _budget.is_input(current_target)
+                                ):
+                                    # A list takes the merged values itself. A tuple is replaced by this list.
                                     _budget.mark(frame.list_merged)
                                 frame.phase = "list_iter"
                                 continue
@@ -613,9 +619,17 @@ class Utils:
 
                 if frame.phase == "list_iter":
                     if frame.list_index >= frame.list_max_len:
+                        # A merged list past the list limit is searched for holes, so a list from the input counts in full.
+                        if (
+                            _budget is not None
+                            and len(frame.list_merged) > frame.options.list_limit
+                            and isinstance(frame.target, list)
+                            and _budget.is_input(frame.target)
+                        ):
+                            _budget.walk(frame.target)
                         enforced = _enforce_list_target_limit(frame.list_merged, frame.options)
                         if _budget is not None and enforced is not frame.list_merged:
-                            if not _budget.is_input(frame.list_merged):
+                            if not _budget.is_input(frame.target):
                                 _budget.spend(frame.list_merged)
                         _pop_merge_frame(stack, active_pairs)
                         if isinstance(frame.target, list) and isinstance(enforced, list):

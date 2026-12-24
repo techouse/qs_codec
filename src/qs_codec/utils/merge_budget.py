@@ -8,7 +8,8 @@ from ..models.undefined import Undefined
 # Merging repeated references to one container may visit this many entries, or this many times the size of the input.
 MAX_MERGED_ENTRIES: int = 100_000
 MAX_MERGED_ENTRIES_FACTOR: int = 10
-# Holes, and entries that are only walked through in a dictionary or in a list decode() built, count as this fraction.
+# Holes, and entries that are only walked through (in a dictionary, in a list decode() built, or in a list from the
+# input that is not searched), count as this fraction.
 _WALKED_PER_ENTRY: int = 100
 
 
@@ -35,7 +36,7 @@ class MergeBudget:
     """Counts the entries one decode reads, copies and walks when its input holds a container in several places.
 
     An entry read from a container that is merged from, or copied into a new one, counts in full, and so does every
-    entry of a list from the input that is walked through. Making text of a container for numeric entities and the final
+    entry of a list from the input that is searched. Making text of a container for numeric entities and the final
     compaction are not counted. The limit applies only when a container is ``shared``: met a second time, by identity,
     in the input or among the values a custom decoder returned.
 
@@ -109,13 +110,14 @@ class MergeBudget:
     def spend(self, container: t.Any) -> None:
         """Count a container that is merged from or copied."""
         holes: int = 0
-        if isinstance(container, (list, tuple)) and id(container) not in self._inputs:
+        # Only a list decode() built can hold many holes that cost nothing. One that was given counts in full.
+        if isinstance(container, list) and not (self.is_input(container) or self.holds(container)):
             holes = sum(1 for item in _elements(container) if isinstance(item, Undefined))
         self._add((1 + len(container) - holes) * _WALKED_PER_ENTRY + holes)
 
-    def walk(self, container: t.Any) -> None:
-        """Count a walk through a container that is merged into."""
-        self._add(len(container) * (_WALKED_PER_ENTRY if id(container) in self._inputs else 1))
+    def walk(self, container: t.Any, *, searched: bool = True) -> None:
+        """Count a walk through a container that is merged into. A list from the input counts in full if ``searched``."""
+        self._add(len(container) * (_WALKED_PER_ENTRY if searched and id(container) in self._inputs else 1))
 
     def _add(self, walked: int) -> None:
         self._spent += walked

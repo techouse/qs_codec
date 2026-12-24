@@ -82,7 +82,7 @@ _STEPS: t.Dict[str, t.Tuple[t.Dict[str, t.Any], t.Dict[str, t.Any]]] = {
     "tuple appended to": ({"a": _TUPLE, "[a]": "x"}, _WIDE),
     "list with holes, lists off": ({"a": _LIST + [UNDEFINED], "[a]": "x"}, _NO_LISTS),
     "list copied by a [] key": ({"a[]": _LIST}, _WIDE),
-    "list from the input merged into": ({"a": _LIST, "[a]": ["x"]}, _WIDE),
+    "list from the input with holes merged into": ({"a": _HOLES, "[a]": ["x"]}, {}),
     "list from the input with holes appended to": ({"a": _HOLES, "[a]": "x"}, {}),
     "list from the input searched for holes": ({"a": _LIST, "[a]": "x"}, _NO_LISTS),
     "tuple from the input with holes": ({"a": tuple(_HOLES), "[a]": "x"}, {}),
@@ -311,10 +311,30 @@ class TestMergeBudget:
         assert len(decode(_sharing(value))["a"]) == 101
 
     def test_a_tuple_from_the_input_stays_a_list_from_the_input(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        value = _sharing({"a": tuple(_LIST), "[a]": "x", "a[0]": "y"})
-        _low_limit(monkeypatch, 150)
+        # The tuple is searched and copied for `x`, and the list made of it is searched for `y`.
+        value = _sharing({"a": tuple(_HOLES), "[a]": "x", "a[0]": "y"})
+        _low_limit(monkeypatch, 250)
         with pytest.raises(ValueError, match=LIMIT_ERROR):
-            decode(value, DecodeOptions(**_WIDE))
+            decode(value)
+
+    def test_a_list_within_the_list_limit_is_not_searched(self) -> None:
+        # Nothing but `s` and `t` is held twice, and `a` is only copied for each index.
+        value = _sharing({"a": ["v"] * 1_000, **{f"a[{i}]": "x" for i in range(200)}})
+        assert len(decode(value, DecodeOptions(list_limit=5_000))["a"]) == 1_200
+
+    def test_a_list_merged_past_the_list_limit_counts_in_full(self) -> None:
+        # Each `a{i}[]` makes the one list longer than the limit: it is searched, then copied into an overflow mapping.
+        items = ["v"] * 1_000
+        value = {**{f"a{i}": items for i in range(200)}, **{f"a{i}[]": "x" for i in range(200)}}
+        with pytest.raises(ValueError, match=LIMIT_ERROR):
+            decode(value, DecodeOptions(list_limit=1_000))
+
+    def test_holes_in_a_decoder_list_count(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        _low_limit(monkeypatch, 50)
+        containers = {"H": _HOLES, "S": {}}
+        options = DecodeOptions(decoder=lambda value, *_, **__: containers.get(value, value))
+        with pytest.raises(ValueError, match=LIMIT_ERROR):
+            decode("s=S&t=S&a=x&a=H", options)
 
     @pytest.mark.parametrize("sharing", _SHARING.values(), ids=_SHARING.keys())
     def test_every_way_of_sharing_a_container_is_noticed(
