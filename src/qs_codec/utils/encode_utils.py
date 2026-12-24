@@ -2,11 +2,11 @@
 
 import re
 import typing as t
-from collections.abc import Iterable
 from contextvars import ContextVar
 from datetime import datetime
 from decimal import Decimal
 from enum import Enum
+from types import MappingProxyType
 
 from ..enums.charset import Charset
 from ..enums.format import Format
@@ -14,8 +14,7 @@ from ..models.undefined import Undefined
 from .js_number import to_js_string
 
 # True while `encode` hands the items of a comma list to an encoder. An item arrives there as it is, and
-# `EncodeUtils.encode` joins a nested list and writes an object it has no rule for as its `str()`, whether it is the
-# encoder itself or a custom encoder delegates to it.
+# `EncodeUtils.encode` then joins a nested list, whether it is the encoder itself or a custom encoder delegates to it.
 encoding_comma_items: "ContextVar[bool]" = ContextVar("qs_codec_encoding_comma_items", default=False)
 
 
@@ -117,27 +116,26 @@ class EncodeUtils:
     ) -> str:
         """Encode a scalar value to a URL-encoded string.
 
-        - Accepts numbers, `Decimal`, `Enum`, `str`, `bool`, and `bytes`. Any other value (including `None`, a `list`
-          or a `tuple`) yields an empty string.
-        - While `qs_codec.encode` is running the encoder for an item of a `ListFormat.COMMA` list, more is written: a
-          list or tuple is joined with commas, as Node `qs` does, and another object that cannot be iterated (a `date`,
-          a `UUID`, a path) is written as its `str()`; a `datetime` is left to `serialize_date`. A custom encoder can
-          therefore delegate comma items to this method. This covers everything passed to it during that time, also
-          values of the encoder's own.
+        - `str`, `bytes`, `bool`, `int`, `float`, `Decimal` and `Enum` values are written as text.
+        - Any other value is written as its `str()` if its class defines a `__str__` of its own, as `date`, `UUID` and
+          path classes do. Otherwise it yields an empty string, as `None`, a `list`, a `set`, a generator, a function
+          and a plain object do.
+        - A `datetime`, a `bytearray` and a `MappingProxyType` yield an empty string too. `qs_codec.encode` passes a
+          `datetime` through `serialize_date` before it gets here.
+        - While `qs_codec.encode` is running the encoder for an item of a `ListFormat.COMMA` list, a list or tuple is
+          joined with commas, as Node `qs` does, so a custom encoder can delegate comma items to this method. This
+          covers everything passed to it during that time, also lists of the encoder's own.
         - For `Charset.LATIN1`, the output mirrors the JS `%uXXXX` + numeric entity trick so the result can be safely transported as latin-1.
           Each code point outside Latin-1 becomes one numeric entity (`😀` is `%26%23128512%3B`), a lone surrogate becomes U+FFFD
           (`%26%2365533%3B`), and `format` is ignored: `(` and `)` are always written as `%28` and `%29`, as Node `qs` 6.17.2 does.
         - Otherwise, values are encoded as UTF-8 using `_encode_string`.
         """
         # Text, bytes and numbers are the usual values and need nothing here.
-        if not isinstance(value, (str, int, float, bytes)) and encoding_comma_items.get():
-            if isinstance(value, (list, tuple)):
+        if not isinstance(value, (str, int, float, bytes, Decimal, Enum)):
+            if isinstance(value, (list, tuple)) and encoding_comma_items.get():
                 value = join_nested_list(value, _nested_list_leaf_text)
-            elif _is_written_as_str(value):
-                value = str(value)
-
-        if value is None or not isinstance(value, (int, float, Decimal, Enum, str, bool, bytes)):
-            return ""
+            else:
+                value = _other_value_text(value)
 
         string: str = cls._convert_value_to_string(value)
 
@@ -375,19 +373,17 @@ def join_nested_list(items: t.Union[t.List[t.Any], t.Tuple[t.Any, ...]], leaf_te
     return ",".join(parts)
 
 
-def _is_written_as_str(value: t.Any) -> bool:
-    """Whether a comma list item of a type the default encoder has no rule for is written as its ``str()``.
+def _other_value_text(value: t.Any) -> str:
+    """Return the text the default encoder writes for a value of a type it has no rule for.
 
-    That is every object that cannot be iterated, as ``encode=False`` writes it. ``None``, ``Undefined`` and a
-    ``datetime``, which ``serialize_date`` handles, are not, and neither is anything that can be iterated, such as a
-    mapping, a set or a generator: its ``str()`` says little, and a generator's only holds its address.
+    That is the value's ``str()`` if its class defines a ``__str__`` of its own (a ``date``, a ``UUID``, a path).
+    ``object.__str__`` only returns the ``repr()``, which for a plain object, a generator or a function holds a memory
+    address; such a value is empty. So are ``bytearray`` and ``MappingProxyType``, which only repeat their ``repr()``,
+    and a ``datetime``, which ``serialize_date`` handles.
     """
-    # `memoryview` defines no `__iter__` on Python 3.8.
-    if value is None or isinstance(value, (int, float, Decimal, Enum, datetime, Undefined, memoryview)):
-        return False
-    # Whether the class defines `__iter__`, as `str` and `bytes` do. `isinstance(value, Iterable)` asks the same but
-    # also caches the class, which hashes it and so runs a metaclass `__hash__`.
-    return Iterable.__subclasshook__(type(value)) is not True
+    if value is None or isinstance(value, (datetime, Undefined, bytearray, MappingProxyType)):
+        return ""
+    return "" if type(value).__str__ is object.__str__ else str(value)
 
 
 def _nested_list_leaf_text(item: t.Any) -> str:
@@ -398,4 +394,4 @@ def _nested_list_leaf_text(item: t.Any) -> str:
         return "true" if item else "false"
     if isinstance(item, (int, float, Decimal, Enum, str)):
         return to_js_string(item)
-    return str(item) if _is_written_as_str(item) else ""
+    return _other_value_text(item)
