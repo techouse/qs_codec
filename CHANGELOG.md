@@ -24,7 +24,6 @@ Aligns `qs-codec` decode and encode behavior with Node `qs` `6.17.2`. This is a 
 * [FIX] `encode`: skip `None` and `Undefined` entries inside sequence `filter`s below the top level as well as at the root (upstream `893c6ace`)
 * [FIX] `decode`: keep input order when plain and `[]` values share a key under `duplicates=Duplicates.COMBINE` and `parse_lists=True` (upstream Node `qs` `0ca5fa89`, supplementing `6.17.2`): for example `a[]=x&a=y&a[]=z` and `a=x&a[]=y&a=z` now decode to `{'a': ['x', 'y', 'z']}` (and past `list_limit=1`, `{'a': {'0': 'x', '1': 'y', '2': 'z'}}`), without mutating caller-supplied lists returned by a custom decoder. The `6.17.2` release itself returns `{'a': ['1', '3', '2']}` for `a=1&a[]=2&a=3`, as `1.7.1` did
 * [FIX] `decode`: `Undefined` no longer leaks from tuples in a mapping input or from a custom `decoder`
-* [FIX] `decode` raises `ValueError` when a container occurs in several places and merging and copying visit too many entries (more than 100,000, or ten times the size of the input if that is more), whatever `raise_on_limit_exceeded` says; only a mapping input or a custom `decoder` that holds or returns one object in several places can reach this
 * [CHORE] pin Node `qs` comparison fixture to `6.17.2` and add structural scaling guards (`pytest -m scaling`, run by CI in its own job) and cross-port regression coverage
 
 ### Migration Guide (`1.x` → `2.0.0`)
@@ -42,6 +41,10 @@ Aligns `qs-codec` decode and encode behavior with Node `qs` `6.17.2`. This is a 
 - **Shared mappings merged with lists.** In mapping-input `decode`, merging a list into a shared dictionary (e.g. `{'c': d, 'b': d, '[c]': ['x']}`) now updates the copied dictionary in place just like dict-into-dict merges and Node `qs`, keeping `result['c'] is result['b']` consistent regardless of list indices. Caller inputs are still copied and never mutated.
 - **Root numeric-key collisions.** String-input `decode` now processes root keys in JavaScript `Object.keys` array-index order (`0..2^32 - 2` ascending, then insertion order), so colliding inputs such as `[]=x&0=y` and `[0]=x&0=y` decode to `{'0': ['y', 'x']}` (matching Node `qs` `6.17.2`) rather than `{'0': ['x', 'y']}`.
 - **Plain and `[]` values of one key.** They now keep input order: `a=1&a[]=2&a=3` is `{'a': ['1', '2', '3']}`, where `1.7.1` and Node `qs` `6.17.2` return `1, 3, 2`.
+
+## 1.7.2
+
+* [FIX] `decode` raises `ValueError` when a container occurs in several places and merging, copying and scanning visit too many entries (more than 100,000, or ten times the size of the input if that is more), whatever `raise_on_limit_exceeded` says; only a mapping input or a custom `decoder` that holds or returns one object in several places can reach this
 
 ## 1.7.1
 
