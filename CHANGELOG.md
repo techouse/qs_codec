@@ -1,3 +1,7 @@
+## 1.7.2
+
+* [FIX] `decode` raises `ValueError` when a container occurs in several places and merging, copying and scanning visit too many entries (more than 100,000, or ten times the size of the input if that is more), whatever `raise_on_limit_exceeded` says; only a mapping input or a custom `decoder` that holds or returns one object in several places can reach this
+
 ## 1.7.1
 
 * [FIX] write `float` values like JavaScript `String(x)`, as Node `qs` does: `1e20` as `100000000000000000000`, `1e-6` as `0.000001`, `1e21` as `1e+21`, `1e-7` as `1e-7`, `2.0` as `2`, `-0.0` as `0`, and `nan`/`inf` as `NaN`/`Infinity`; this applies to values, comma lists and nested keys

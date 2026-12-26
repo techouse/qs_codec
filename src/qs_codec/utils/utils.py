@@ -38,6 +38,7 @@ from ..models.overflow_dict import (
 )
 from ..models.undefined import Undefined
 from .js_number import to_js_string
+from .merge_budget import MergeBudget
 
 
 def _list_limit_exceeded_message(limit: int) -> str:
@@ -236,6 +237,7 @@ class _MergeFrame:
     list_index: int = 0
     list_merged: t.List[t.Any] = field(default_factory=list)
     active_pair: t.Optional[t.Tuple[int, int]] = None
+    held: t.Sequence[t.Tuple[int, int]] = ()
 
 
 def _pop_merge_frame(
@@ -263,6 +265,7 @@ class Utils:
         options: t.Optional[DecodeOptions] = None,
         *,
         _active_pairs: t.Optional[t.Set[t.Tuple[int, int]]] = None,
+        _budget: t.Optional[MergeBudget] = None,
     ) -> t.Union[t.Dict[str, t.Any], t.List[t.Any], t.Tuple[t.Any], t.Any]:
         """
         Merge `source` into `target` in a qs-compatible way.
@@ -336,15 +339,21 @@ class Utils:
                             continue
                         active_pairs.add(pair)
                         frame.active_pair = pair
+                        if _budget is not None:
+                            _budget.spend(current_source)
 
                     if not isinstance(current_source, ABCMapping):
                         # Fast-path: merging a non-mapping (list/tuple/scalar) into target.
                         if isinstance(current_target, (list, tuple)):
                             # If the target sequence contains `Undefined`, we may need to promote it
                             # to a dict keyed by indices for stable writes.
+                            if _budget is not None and not frame.options.parse_lists:
+                                _budget.walk(current_target)
                             if not frame.options.parse_lists and any(
                                 isinstance(el, Undefined) for el in current_target
                             ):
+                                if _budget is not None:
+                                    _budget.spend(current_target)
                                 target_by_index: t.Dict[int, t.Any] = dict(enumerate(current_target))
 
                                 if isinstance(current_source, (list, tuple)):
@@ -373,16 +382,31 @@ class Utils:
                                 frame.list_source = dict(enumerate(current_source))
                                 frame.list_max_len = len(current_source)
                                 frame.list_index = 0
+                                if _budget is not None:
+                                    if isinstance(current_target, tuple):
+                                        _budget.spend(current_target)
+                                    frame.held = _budget.hold(current_target, current_source)
                                 frame.list_merged = list(current_target)
+                                if (
+                                    _budget is not None
+                                    and isinstance(current_target, tuple)
+                                    and _budget.is_input(current_target)
+                                ):
+                                    # A list takes the merged values itself. A tuple is replaced by this list.
+                                    _budget.mark(frame.list_merged)
                                 frame.phase = "list_iter"
                                 continue
 
                             next_idx: int = len(current_target)
                             if next_idx >= frame.options.list_limit:
+                                if _budget is not None:
+                                    _budget.walk(current_target)
                                 occupied: int = sum(1 for el in current_target if not isinstance(el, Undefined))
                                 if occupied >= frame.options.list_limit:
                                     if frame.options.raise_on_limit_exceeded:
                                         raise ValueError(_list_limit_exceeded_message(frame.options.list_limit))
+                                    if _budget is not None and not _budget.is_input(current_target):
+                                        _budget.spend(current_target)
                                     ov: OverflowDict = OverflowDict(
                                         {
                                             str(i): el
@@ -398,9 +422,13 @@ class Utils:
                                     last_result = ov
                                     continue
 
+                            if _budget is not None and isinstance(current_target, tuple):
+                                _budget.spend(current_target)
                             mutable_target = (
                                 list(current_target) if isinstance(current_target, tuple) else current_target
                             )
+                            if _budget is not None and _budget.is_input(current_target):
+                                _budget.mark(mutable_target)
                             mutable_target.append(current_source)
                             _pop_merge_frame(stack, active_pairs)
                             last_result = mutable_target
@@ -408,6 +436,8 @@ class Utils:
 
                         if isinstance(current_target, ABCMapping):
                             if isinstance(current_source, (list, tuple)):
+                                if _budget is not None:
+                                    _budget.spend(current_target)
                                 if Utils.is_overflow(current_target):
                                     overflow_target = t.cast(OverflowDict, current_target)
                                     frame.target = overflow_target.copy()
@@ -423,6 +453,8 @@ class Utils:
                                 continue
 
                             if Utils.is_overflow(current_target):
+                                if _budget is not None:
+                                    _budget.spend(current_target)
                                 _pop_merge_frame(stack, active_pairs)
                                 last_result = Utils.combine(current_target, current_source, frame.options)
                                 continue
@@ -440,6 +472,8 @@ class Utils:
                                 continue
 
                             if frame.options.strict_merge:
+                                if _budget is not None:
+                                    _budget.spend(current_target)
                                 conflict_pair = _limited_pair(dict(current_target), current_source, frame.options)
                                 _pop_merge_frame(stack, active_pairs)
                                 last_result = (
@@ -448,6 +482,8 @@ class Utils:
                                 continue
 
                             if isinstance(current_source, str):
+                                if _budget is not None:
+                                    _budget.spend(current_target)
                                 new_target = dict(current_target)
                                 new_target[current_source] = True
                                 _pop_merge_frame(stack, active_pairs)
@@ -459,6 +495,8 @@ class Utils:
                             continue
 
                         if not isinstance(current_target, (list, tuple)) and isinstance(current_source, (list, tuple)):
+                            if _budget is not None:
+                                _budget.spend(current_source)
                             _pop_merge_frame(stack, active_pairs)
                             last_result = _enforce_list_limit(
                                 [current_target, *current_source],
@@ -474,6 +512,8 @@ class Utils:
                     # concatenate as a list, then proceed.
                     if current_target is None or not isinstance(current_target, ABCMapping):
                         if isinstance(current_target, (list, tuple)):
+                            if _budget is not None:
+                                _budget.spend(current_target)
                             target_values = {
                                 str(i): item for i, item in enumerate(current_target) if not isinstance(item, Undefined)
                             }
@@ -489,6 +529,8 @@ class Utils:
 
                         if Utils.is_overflow(current_source):
                             source_of: OverflowDict = t.cast(OverflowDict, current_source)
+                            if _budget is not None:
+                                _budget.spend(source_of)
                             _pop_merge_frame(stack, active_pairs)
                             last_result = _shift_overflow_source(current_target, source_of, frame.options)
                             continue
@@ -504,6 +546,8 @@ class Utils:
 
                     # Prepare a mutable target we can merge into; promote plain mappings when merging an overflow source.
                     if Utils.is_overflow(current_source) and not Utils.is_overflow(current_target):
+                        if _budget is not None:
+                            _budget.spend(current_target)
                         source_overflow = t.cast(OverflowDict, current_source)
                         seeded_max = _max_canonical_index(current_target, source_overflow.max_index)
                         frame.merge_target = OverflowDict(current_target, max_index=seeded_max)
@@ -511,6 +555,9 @@ class Utils:
                         frame.merge_target = (
                             current_target if isinstance(current_target, dict) else dict(current_target)
                         )
+                    if _budget is not None:
+                        _budget.walk(frame.merge_target)
+                        frame.held = _budget.hold(frame.merge_target)
                     frame.merge_existing_keys = set(frame.merge_target)
                     frame.pending_updates = {}
                     frame.source_items = list(current_source.items())
@@ -525,6 +572,8 @@ class Utils:
                         raise RuntimeError("merge target is not initialized")  # noqa: TRY003
 
                     if frame.entry_index >= len(frame.source_items):
+                        if _budget is not None:
+                            _budget.release(frame.held)
                         if frame.pending_updates:
                             merge_target.update(frame.pending_updates)
                         if isinstance(merge_target, OverflowDict):
@@ -572,7 +621,15 @@ class Utils:
 
                 if frame.phase == "list_iter":
                     if frame.list_index >= frame.list_max_len:
+                        if _budget is not None:
+                            _budget.release(frame.held)
+                        # Copying a list costs little. Only a merged list past the list limit is searched for holes.
+                        if _budget is not None and isinstance(frame.target, list):
+                            _budget.walk(frame.target, searched=len(frame.list_merged) > frame.options.list_limit)
                         enforced = _enforce_list_target_limit(frame.list_merged, frame.options)
+                        if _budget is not None and enforced is not frame.list_merged:
+                            if not _budget.is_input(frame.target):
+                                _budget.spend(frame.list_merged)
                         _pop_merge_frame(stack, active_pairs)
                         if isinstance(frame.target, list) and isinstance(enforced, list):
                             frame.target[:] = enforced
