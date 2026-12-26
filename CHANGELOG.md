@@ -24,6 +24,7 @@ Aligns `qs-codec` decode and encode behavior with Node `qs` `6.17.2`. This is a 
 * [FIX] `encode`: skip `None` and `Undefined` entries inside sequence `filter`s below the top level as well as at the root (upstream `893c6ace`)
 * [FIX] `decode`: keep input order when plain and `[]` values share a key under `duplicates=Duplicates.COMBINE` and `parse_lists=True` (upstream Node `qs` `0ca5fa89`, supplementing `6.17.2`): for example `a[]=x&a=y&a[]=z` and `a=x&a[]=y&a=z` now decode to `{'a': ['x', 'y', 'z']}` (and past `list_limit=1`, `{'a': {'0': 'x', '1': 'y', '2': 'z'}}`), without mutating caller-supplied lists returned by a custom decoder. The `6.17.2` release itself returns `{'a': ['1', '3', '2']}` for `a=1&a[]=2&a=3`, as `1.7.1` did
 * [FIX] `decode`: `Undefined` no longer leaks from tuples in a mapping input or from a custom `decoder`
+* [FIX] `decode`: `ignore_query_prefix=True` strips only a single leading `?`, leaving `?` inside keys and values intact (`a=1?2` is `{'a': '1?2'}` and `a?b=1` is `{'a?b': '1'}` instead of dropping the first `?` anywhere in the string)
 * [CHORE] pin Node `qs` comparison fixture to `6.17.2` and add structural scaling guards (`pytest -m scaling`, run by CI in its own job) and cross-port regression coverage
 
 ### Migration Guide (`1.x` → `2.0.0`)

@@ -660,7 +660,7 @@ def _parse_query_string_values(
     # the container `Utils.combine` returned for a key: nothing else references it, so it can grow in place
     combined: t.Dict[str, t.Any] = {}
 
-    clean_str: str = value.replace("?", "", 1) if options.ignore_query_prefix else value
+    clean_str: str = value[1:] if options.ignore_query_prefix and value.startswith("?") else value
     raw_str: str = clean_str
     # Normalize %5B/%5D to literal brackets before splitting (case-insensitive).
     # Note: this operates on the entire query string (keys *and* values). That’s

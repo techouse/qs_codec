@@ -779,6 +779,36 @@ class TestDecode:
                 id="ignore-prefix-without-question",
             ),
             pytest.param("?foo=bar", DecodeOptions(ignore_query_prefix=False), {"?foo": "bar"}, id="keep-prefix"),
+            pytest.param(
+                "a=1?2",
+                DecodeOptions(ignore_query_prefix=True),
+                {"a": "1?2"},
+                id="ignore-prefix-keeps-question-in-value",
+            ),
+            pytest.param(
+                "a?b=1",
+                DecodeOptions(ignore_query_prefix=True),
+                {"a?b": "1"},
+                id="ignore-prefix-keeps-question-in-key",
+            ),
+            pytest.param(
+                "?a=1?2",
+                DecodeOptions(ignore_query_prefix=True),
+                {"a": "1?2"},
+                id="ignore-prefix-strips-only-leading-question",
+            ),
+            pytest.param(
+                "??a=1",
+                DecodeOptions(ignore_query_prefix=True),
+                {"?a": "1"},
+                id="ignore-prefix-strips-only-first-leading-question",
+            ),
+            pytest.param(
+                "?",
+                DecodeOptions(ignore_query_prefix=True),
+                {},
+                id="ignore-prefix-lone-question",
+            ),
         ],
     )
     def test_allows_for_query_string_prefix(
