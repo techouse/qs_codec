@@ -5,7 +5,12 @@ import typing as t
 import pytest
 
 from qs_codec import Charset, DecodeOptions, Duplicates, decode
-from qs_codec.decode import _first_structured_split_index, _leading_structured_root, _parse_keys, _scan_structured_keys
+from qs_codec.decode_keys import (
+    _first_structured_split_index,
+    _leading_structured_root,
+    _parse_keys,
+    _scan_structured_keys,
+)
 from qs_codec.enums.decode_kind import DecodeKind
 from qs_codec.utils.decode_utils import DecodeUtils
 

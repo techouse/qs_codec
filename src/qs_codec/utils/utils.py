@@ -29,19 +29,7 @@ from ..models.decode_options import DecodeOptions
 from ..models.overflow_dict import OverflowDict
 from ..models.undefined import Undefined
 from .js_number import to_js_string
-
-# Keep the original private helper imports available to callers and tests.
-from .merge_engine import (  # noqa: I101  # pylint: disable=unused-import
-    _ABSENT,
-    _CONTAINER_TYPES,
-    _filled_positions,
-    _Journal,
-    _merge,
-    _MergeFrame,
-    _record_overwrite,
-    _restore_list_target,
-    _roll_back,
-)
+from .merge_engine import _merge
 from .merge_support import (
     MAX_DENSE_GAP,
     MergeBudget,

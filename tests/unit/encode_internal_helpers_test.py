@@ -1,6 +1,11 @@
 import typing as t
 
-from qs_codec.encode import _compute_step_and_check_cycle, _identity_key, _next_path_for_sequence, _pop_current_node
+from qs_codec.encode_traversal import (
+    _compute_step_and_check_cycle,
+    _identity_key,
+    _next_path_for_sequence,
+    _pop_current_node,
+)
 from qs_codec.models.cycle_state import CycleState
 from qs_codec.models.key_path_node import KeyPathNode
 from qs_codec.models.weak_wrapper import WeakWrapper
