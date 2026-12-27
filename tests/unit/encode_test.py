@@ -2899,3 +2899,39 @@ class TestRuleCEncodeParity:
             encode({"a": [["x", "y"], "z"]}, EncodeOptions(list_format=ListFormat.COMMA, encoder=EncodeUtils.encode))
             == "a=x%2Cy,z"
         )
+
+    def test_comma_scope_expires_in_copied_async_context_and_restores_nested_calls(self) -> None:
+        import asyncio  # pylint: disable=import-outside-toplevel
+
+        async def _run() -> t.Tuple[str, str, str]:
+            spawned: t.List["asyncio.Task[str]"] = []
+            nested_after: t.List[str] = []
+
+            async def encode_later() -> str:
+                return EncodeUtils.encode(["x", "y"])
+
+            def custom_encoder(
+                value: t.Any,
+                charset: t.Optional[Charset] = None,
+                fmt: t.Optional[Format] = None,
+            ) -> str:
+                if value == ["inner"]:
+                    spawned.append(asyncio.create_task(encode_later()))
+                    # A nested COMMA encode call must expire its own scope without clearing the outer scope.
+                    inner_encoded = encode({"n": [["p", "q"]]}, EncodeOptions(list_format=ListFormat.COMMA))
+                    assert inner_encoded == "n=p%2Cq"
+                    nested_after.append(EncodeUtils.encode(["u", "v"], charset, fmt))
+                return EncodeUtils.encode(value, charset, fmt)
+
+            encoded = encode(
+                {"a": [["inner"], "z"]},
+                EncodeOptions(list_format=ListFormat.COMMA, encoder=custom_encoder),
+            )
+            assert len(spawned) == 1
+            after_return = await spawned[0]
+            return encoded, nested_after[0], after_return
+
+        encoded, while_outer_active, after_return = asyncio.run(_run())
+        assert encoded == "a=inner,z"
+        assert while_outer_active == "u%2Cv"
+        assert after_return == ""

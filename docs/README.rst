@@ -535,7 +535,8 @@ returns ``{'a': ['b', 'c']}``, matching Node.js ``qs``).
 
 An overflow mapping from an earlier result can come back through a custom decoder or a mapping input. With
 ``raise_on_limit_exceeded=True``, combining it with a list or a single value under the same key raises ``ValueError``
-if an item would be added at or moved to index ``list_limit`` or higher; an item that keeps its index does not count.
+if an item would be added at or moved to index ``list_limit`` or higher, or if a prepend merge checks a resulting
+highest destination index at or above ``list_limit`` (even when an existing index above ``0`` did not shift).
 On its own it is kept. Node ``qs`` 6.17.2 differs: if its decoder returns such a value for ``B``, ``a=x&a=B`` succeeds
 at any limit and ``a=B&a=x`` fails at any limit.
 
@@ -648,6 +649,8 @@ Maximum encoding depth
 You can cap how deep the encoder will traverse by setting the
 :py:attr:`max_depth <qs_codec.models.encode_options.EncodeOptions.max_depth>` option.
 If unset, traversal is unbounded by this option. When set, the provided limit is enforced directly.
+Lists and tuples nested inside a ``ListFormat.COMMA`` list are prepared and joined into one comma-formatted value and
+are not counted toward ``max_depth``.
 
 .. code:: python
 

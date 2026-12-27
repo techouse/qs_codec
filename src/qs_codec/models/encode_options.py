@@ -140,7 +140,8 @@ class EncodeOptions:
     """Maximum nesting depth allowed during encoding.
 
     When ``None``, encoding depth is unbounded by this option.
-    When set, the value is enforced directly.
+    When set, the value is enforced directly. Lists and tuples nested inside a ``ListFormat.COMMA``
+    list are prepared and joined into a single value and are not counted toward ``max_depth``.
     """
 
     def __post_init__(self) -> None:

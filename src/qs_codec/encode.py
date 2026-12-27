@@ -434,7 +434,8 @@ def _encode_comma_items(  # pylint: disable=protected-access,unidiomatic-typeche
 
     Under the library's own encoder, plain text and numbers are written without the full encoder call.
     """
-    comma_token = encoding_comma_items.set(True)
+    comma_scope: t.List[bool] = [True]
+    comma_token = encoding_comma_items.set(comma_scope)
     try:
         if not _is_library_encoder(encoder):
             return ",".join(["" if item is None else str(encoder(item, charset, format)) for item in items])
@@ -458,6 +459,7 @@ def _encode_comma_items(  # pylint: disable=protected-access,unidiomatic-typeche
                 parts.append(_LIBRARY_ENCODER(item, charset, format))
         return ",".join(parts)
     finally:
+        comma_scope[0] = False
         encoding_comma_items.reset(comma_token)
 
 

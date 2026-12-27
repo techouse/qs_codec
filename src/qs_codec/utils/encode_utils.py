@@ -13,9 +13,14 @@ from ..enums.format import Format
 from ..models.undefined import Undefined
 from .js_number import to_js_string
 
-# True while `encode` hands the items of a comma list to an encoder. An item arrives there as it is, and
-# `EncodeUtils.encode` then joins a nested list, whether it is the encoder itself or a custom encoder delegates to it.
-encoding_comma_items: "ContextVar[bool]" = ContextVar("qs_codec_encoding_comma_items", default=False)
+# Active `[True]` scope while `encode` hands the items of a comma list to an encoder. An item arrives there as it is,
+# and `EncodeUtils.encode` then joins a nested list, whether it is the encoder itself or a custom encoder delegates to
+# it. Expiring `scope[0] = False` on exit prevents copied async contexts (such as `asyncio.create_task`) from observing
+# COMMA mode after the owning `encode()` call returns, while preserving `ContextVar.reset` restoration for nested calls.
+encoding_comma_items: "ContextVar[t.Optional[t.List[bool]]]" = ContextVar(
+    "qs_codec_encoding_comma_items",
+    default=None,
+)
 
 
 class EncodeUtils:
@@ -132,7 +137,10 @@ class EncodeUtils:
         """
         # Text, bytes and numbers are the usual values and need nothing here.
         if not isinstance(value, (str, int, float, bytes, Decimal, Enum)):
-            if isinstance(value, (list, tuple)) and encoding_comma_items.get():
+            comma_scope: t.Optional[t.List[bool]] = (
+                encoding_comma_items.get() if isinstance(value, (list, tuple)) else None
+            )
+            if comma_scope is not None and comma_scope[0]:
                 value = join_nested_list(value, _nested_list_leaf_text)
             else:
                 value = _other_value_text(value)
