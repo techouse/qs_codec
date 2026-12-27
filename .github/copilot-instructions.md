@@ -5,10 +5,10 @@ Concise, project-specific guidance for AI coding agents working on this repo. Fo
 ## 1. Project Purpose & Architecture
 - Library: High-fidelity Python port of the JavaScript `qs` query string encoder/decoder.
 - Core public API re-exported in `qs_codec/__init__.py`: `encode`, `decode`, `dumps`, `loads`, plus enums (`Charset`, `Format`, `ListFormat`, `Duplicates`, `Sentinel`, `DecodeKind`) and option models (`EncodeOptions`, `DecodeOptions`, `Undefined`).
-- Two main modules:
-  - `encode.py`: Converts mappings/sequences → query string. Emphasizes deterministic ordering, flexible list formats, dot vs bracket notation, charset sentinel emission, null/undefined semantics, cycle detection via a `WeakKeyDictionary` side-channel.
-  - `decode.py`: Parses raw query string or mapping → nested dict/list. Mirrors control flow of upstream `qs` for parity; stages: early option cloning, tokenization (`_parse_query_string_values`), structural reconstruction (`_parse_keys` / `_parse_object`), merge via `Utils.merge`, final compaction.
-- Support code in `utils/` (`utils.py`, `decode_utils.py`) and enums/models folders. Option dataclasses centralize behavioral switches; never scatter ad-hoc flags.
+- Core encode/decode modules:
+  - `encode.py` (with `encode_dates.py` and `encode_traversal.py`): Converts mappings/sequences → query string. Emphasizes deterministic ordering, flexible list formats, dot vs bracket notation, charset sentinel emission, null/undefined semantics, cycle detection via a `WeakKeyDictionary` side-channel.
+  - `decode.py` (with `decode_keys.py`): Parses raw query string or mapping → nested dict/list. Mirrors control flow of upstream `qs` for parity; stages: early option cloning, tokenization (`_parse_query_string_values`), structural reconstruction (`_parse_keys` / `_parse_object`), merge via `Utils.merge`, final compaction.
+- Support code in `utils/` (`utils.py`, `merge_engine.py`, `decode_utils.py`) and enums/models folders. Option dataclasses centralize behavioral switches; never scatter ad-hoc flags.
 
 ## 2. Key Behavioral Invariants
 - DO NOT mutate caller inputs—copy/normalize (shallow copy for mappings; deep-copy only when a callable filter may mutate; index-projection for sequences) before traversal.

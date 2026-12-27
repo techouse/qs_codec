@@ -80,7 +80,7 @@ class UntrustedList(list):
 
 def _assert_reuse_is_working(monkeypatch: pytest.MonkeyPatch) -> None:
     """Fail at a small depth, so that a deep case cannot hang if shared lists are walked at every occurrence."""
-    encode_module = import_module("qs_codec.encode")
+    dates_module = import_module("qs_codec.encode_dates")
     walks = 0
 
     def counting_iter(value: t.Iterable[t.Any]) -> t.Iterator[t.Any]:
@@ -95,7 +95,7 @@ def _assert_reuse_is_working(monkeypatch: pytest.MonkeyPatch) -> None:
     for dag in (_make_dag(16), as_tuple):
         walks = 0
         with monkeypatch.context() as patched:
-            patched.setattr(encode_module, "iter", counting_iter, raising=False)
+            patched.setattr(dates_module, "iter", counting_iter, raising=False)
             encode(
                 {"a": [dag]},
                 EncodeOptions(list_format=ListFormat.COMMA, encode_values_only=True, encoder=lambda *_: "."),
@@ -498,7 +498,7 @@ class TestStageECommaDag:
                 )
                 super().invalidate()
 
-        monkeypatch.setattr(import_module("qs_codec.encode"), "_CommaDatePrepState", RecordingState)
+        monkeypatch.setattr(import_module("qs_codec.encode_dates"), "_CommaDatePrepState", RecordingState)
 
         def check_release(stage: str) -> None:
             assert len(invalidations) == 1
