@@ -25,31 +25,15 @@ from types import MethodType
 from weakref import WeakKeyDictionary
 
 from .constants.encode_constants import MAX_ENCODING_DEPTH_EXCEEDED, PHASE_AWAIT_CHILD, PHASE_ITERATE, PHASE_START
-
-# Keep the original private helper imports available to callers and tests.
-from .encode_dates import (  # noqa: I101  # pylint: disable=unused-import
-    _MIN_CACHE_SUBTREE_WORK,
-    _CommaDatePrepState,
-    _materialize_open_date_frames,
-    _serialize_cached_dates,
-    _serialize_comma_items_dates,
-    _serialize_nested_dates,
-    _serialize_uncached_dates,
-)
-from .encode_traversal import (  # pylint: disable=unused-import
-    _BRACKETS_GENERATOR,
+from .encode_dates import _serialize_comma_items_dates
+from .encode_traversal import (
     _COMMA_GENERATOR,
-    _INDICES_GENERATOR,
-    _REPEAT_GENERATOR,
     _bootstrap_cycle_state_from_side_channel,
     _compute_step_and_check_cycle,
     _get_max_encode_depth,
-    _identity_key,
-    _linear_chain_fast_path_eligible,
     _next_path_for_sequence,
     _pop_current_node,
     _push_current_node,
-    _sentinel,
     _try_encode_linear_chain,
     _try_encode_linear_chain_plain_dict,
     _uses_legacy_cycle_state,

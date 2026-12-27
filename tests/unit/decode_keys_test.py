@@ -6,7 +6,7 @@ import typing as t
 import pytest
 
 from qs_codec import Charset, DecodeOptions, decode
-from qs_codec.decode import _parse_object
+from qs_codec.decode_keys import _parse_object
 from qs_codec.enums.decode_kind import DecodeKind
 from qs_codec.utils.decode_utils import DecodeUtils
 

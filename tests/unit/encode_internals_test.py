@@ -10,8 +10,8 @@ from weakref import WeakKeyDictionary
 import pytest
 
 from qs_codec import Charset, EncodeOptions, Format, ListFormat, encode
-from qs_codec.encode import (
-    _encode,
+from qs_codec.encode import _encode
+from qs_codec.encode_traversal import (
     _pop_current_node,
     _sentinel,
     _try_encode_linear_chain,

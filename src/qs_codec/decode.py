@@ -19,17 +19,11 @@ import typing as t
 from collections.abc import Mapping
 from math import isinf, isnan
 
-# Keep the original private helper imports available to callers and tests.
-from .decode_keys import (  # noqa: I101  # pylint: disable=unused-import
-    _first_structured_split_index,
+from .decode_keys import (
     _fold_bracket_spellings,
-    _is_bracketed_ascii_digits,
-    _KeyTreeNode,
-    _leading_structured_root,
     _list_limit_exceeded_message,
     _parse_array_value,
     _parse_keys,
-    _parse_object,
     _scan_structured_keys,
 )
 from .enums.charset import Charset

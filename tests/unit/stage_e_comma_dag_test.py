@@ -12,7 +12,7 @@ from weakref import proxy, ref
 import pytest
 
 from qs_codec import EncodeOptions, ListFormat, encode
-from qs_codec.encode import _serialize_nested_dates
+from qs_codec.encode_dates import _serialize_nested_dates
 
 
 def _make_dag(depth: int, leaf: t.Any = "x") -> t.List[t.Any]:
@@ -278,7 +278,7 @@ class TestStageECommaDag:
         from collections import UserList
         from datetime import timedelta, tzinfo
 
-        from qs_codec.encode import _CommaDatePrepState
+        from qs_codec.encode_dates import _CommaDatePrepState
 
         # H1: Custom tzinfo whose utcoffset() mutates both ancestor prefix and a cached sibling
         s_tz: t.List[t.Any] = ["x"] * 130
@@ -484,7 +484,7 @@ class TestStageECommaDag:
 
     def test_comma_prep_releases_cache_before_rendering_and_later_filter(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """Check retained cache entries directly, regardless of interpreter GC timing."""
-        from qs_codec.encode import _CommaDatePrepState
+        from qs_codec.encode_dates import _CommaDatePrepState
 
         clean_child = ["x"] * 150
         prepared_child: t.Optional[t.List[str]] = None
