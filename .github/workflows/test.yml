@@ -121,6 +121,22 @@ jobs:
         with:
           project-token: ${{ secrets.CODACY_PROJECT_TOKEN }}
           coverage-reports: coverage.xml
+  scaling:
+    name: "Scaling guard"
+    needs: analyze
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.x"
+          cache: "pip"
+      - name: Install dependencies
+        run: pip install -r requirements_dev.txt
+      - name: Check that decoder work grows linearly
+        run: tox -e scaling
   ensure_compatibility:
     name: "Ensure compatibility with qs"
     needs: analyze
@@ -167,11 +183,13 @@ jobs:
     needs:
       - analyze
       - test
+      - scaling
       - ensure_compatibility
     runs-on: ubuntu-latest
     env:
       ANALYZE_RESULT: ${{ needs.analyze.result }}
       TEST_RESULT: ${{ needs.test.result }}
+      SCALING_RESULT: ${{ needs.scaling.result }}
       ENSURE_COMPATIBILITY_RESULT: ${{ needs.ensure_compatibility.result }}
     steps:
       - name: Verify required job results
@@ -181,6 +199,7 @@ jobs:
           results=(
             "analyze:${ANALYZE_RESULT}"
             "test:${TEST_RESULT}"
+            "scaling:${SCALING_RESULT}"
             "ensure_compatibility:${ENSURE_COMPATIBILITY_RESULT}"
           )
 

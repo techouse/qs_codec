@@ -58,12 +58,39 @@ jobs:
       - name: Install build dependencies
         id: install_build_dependencies
         run: pip install build setuptools wheel twine
+      - name: Detect a pre-release version
+        id: detect_prerelease
+        run: |
+          set -euo pipefail
+          # PEP 440: a, b, rc and dev versions are pre-releases, post releases are not.
+          # packaging comes with build and twine.
+          IS_PRERELEASE=$(python -c 'import sys; from packaging.version import Version; print(str(Version(sys.argv[1]).is_prerelease).lower())' "$VERSION")
+          echo "IS_PRERELEASE=$IS_PRERELEASE" >> "$GITHUB_ENV"
       - name: Build a binary wheel and a source tarball
         id: build
         run: python -m build --sdist --wheel --outdir dist/ .
       - name: Check built artifacts metadata (twine)
         id: twine_check
         run: python -m twine check dist/*
+      - name: Verify source archive excludes comparison dependencies
+        id: verify_sdist
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import glob, sys, tarfile
+          sdists = glob.glob("dist/*.tar.gz")
+          if len(sdists) != 1:
+              sys.exit(f"Expected 1 sdist tarball, found {sdists}")
+          with tarfile.open(sdists[0], "r:gz") as tf:
+              bad = [
+                  m.name
+                  for m in tf.getmembers()
+                  if "/tests/comparison/node_modules" in f"/{m.name}"
+              ]
+          if bad:
+              sys.exit(f"Source archive unexpectedly contains comparison node_modules entries: {bad[:10]}")
+          print(f"OK {sdists[0]}: no tests/comparison/node_modules entries found")
+          PY
       - name: Publish distribution package to PyPI
         id: publish
         if: startsWith(github.ref, 'refs/tags')
@@ -88,6 +115,7 @@ jobs:
           name: ${{ env.VERSION }}
           tag_name: ${{ github.ref }}
           body_path: ${{ env.CHANGELOG_PATH }}
+          prerelease: ${{ env.IS_PRERELEASE == 'true' }}
           files: |
             dist/*.whl
             dist/*.tar.gz

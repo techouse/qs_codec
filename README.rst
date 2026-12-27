@@ -208,25 +208,44 @@ values before merging or compacting the result. During copying, nested mapping
 types such as ``OrderedDict`` and ``defaultdict`` become plain ``dict`` objects,
 and list subclasses become plain ``list`` objects. The library retains its own
 overflow and conflict markers and preserves shared references and cycles within
-the copy.
+the copy. A list or dictionary that the decoder returned for several values is
+therefore one object wherever it appears in the result, so a later merge that
+writes into it shows in all of those places: with ``a=x&a=S,S`` and
+``list_limit=1``, where the decoder returns a dictionary for ``S``, a following
+``a[1][new]=z`` adds ``new`` to each of them. A merge that turns a list into a
+dictionary affects only the key being merged into, and so does a further value
+for the same key (``b=x`` or ``b[]=x``), which is combined into a new list or
+dictionary.
+The caller's container is never changed.
+
+When a merge would grow a shared list past ``list_limit`` and
+``raise_on_limit_exceeded`` is off, only the key being merged into becomes an
+overflow ``dict``; other places that hold the list keep it as it was before that
+merge (Node ``qs`` leaves them grown):
+
+.. code:: python
+
+   import qs_codec as qs
+
+   items = ['p']
+   assert qs.decode(
+       {'x': items, 'y': items, '[x]': ['a', 'b']},
+       qs.DecodeOptions(list_limit=2),
+   ) == {'x': {'0': 'p', '1': 'a', '2': 'b'}, 'y': ['p']}
 
 ``decode()`` raises ``ValueError`` when a container occurs in several places and
-merging, copying and scanning visit too many entries: more than 100,000, or ten
-times the size of the input if that is more. A container occurs in several places
-when a mapping input holds it more than once, or a custom decoder returns one
-object for several values. Once a container occurs in several places, every merge,
-copy and scan of that decode counts. An entry that is only walked through, in a
-dictionary or in a list ``decode()`` built, counts a hundredth, as does a hole in
-such a list. So does an entry of a list from the input that takes further values
-without being searched: it is searched when ``parse_lists`` is ``False`` or it
-grows past ``list_limit``. The further copies of a container that merges inside
-each other keep at the same time may not pass the limit either. The size of the
-input is the length of its top-level keys, the entries of each container in it
-or returned by the decoder, counted once, and the elements of comma-separated
-values. The limit applies whatever ``raise_on_limit_exceeded`` says. Nothing is
-refused when every container occurs once, so a query string decoded with the
-default decoder is not affected, and neither is a custom decoder whose
-containers, and what they hold, are new for every value.
+merging and copying visit too many entries: more than 100,000, or ten times the
+size of the input if that is more. A container occurs in several places when a
+mapping input holds it more than once, or a custom decoder returns one object for
+several values. In such a decode every merge counts, as do the copies
+for ``[]`` keys and for the further values of a key, and scans of a list for
+``list_limit``. The size of the input is the length of its top-level keys, the
+entries of each container in it or returned by the decoder, counted once, and the
+elements of comma-separated values. The limit applies whatever
+``raise_on_limit_exceeded`` says. Nothing is refused when every container occurs
+once, so a query string decoded with the default decoder is not affected, and
+neither is a custom decoder whose containers, and what they hold, are new for
+every value.
 
 dictionaries
 ^^^^^^^^^^^^
@@ -582,8 +601,8 @@ With ``comma=True``, raw query-string comma values on non-``[]=`` keys (both
 flat ``a=1,2,3,4`` and nested ``a[b]=1,2,3,4``) promote to numeric-keyed
 mappings above ``list_limit`` when ``raise_on_limit_exceeded=False`` (whereas on
 pre-tokenized ``Mapping`` inputs, ``qs.decode({'a': '1,2,3,4'}, DecodeOptions(comma=True, list_limit=3))``
-keeps ``{'a': ['1', '2', '3', '4']}`` in soft mode, matching Node.js ``qs``;
-``raise_on_limit_exceeded=True`` raises ``ValueError`` in both modes). A value
+converts to ``{'a': {'0': '1', '1': '2', '2': '3', '3': '4'}}`` the same way, matching
+Node.js ``qs``; ``raise_on_limit_exceeded=True`` raises ``ValueError`` in both modes). A value
 assigned through ``[]=`` counts as one outer list element, so
 ``a[]=b,c&a[]=d`` decodes to ``{'a': [['b', 'c'], 'd']}``, whereas flat
 ``a=b,c&a=d`` decodes to ``{'a': ['b', 'c', 'd']}``. Without raising, an
@@ -593,12 +612,27 @@ group raises too. ``list_limit`` applies independently to the lists the decoder
 builds or grows. Lists already present in mapping input are not recursively
 checked. Scalars and explicitly allowed empty lists (``a[]=`` with
 ``allow_empty_lists=True``) remain accepted even when ``list_limit <= 0``.
-When duplicate comma values extend an already-overflowed numeric-keyed mapping,
-an incoming list or tuple spreads into successive numeric keys. If a later comma
-group also exceeds ``list_limit``, it becomes an overflow mapping stored under
-one key instead. Bracketed comma groups in raw query strings remain one nested
+A numeric-keyed overflow mapping stands for a list past the limit, so whatever
+joins it is added to it as list elements: a later value (``a[]=x``), a later
+comma group (``a=x&a=y,z``), and an oversized comma group appended to another
+one all spread into numeric keys of the same mapping. They usually go after its
+highest index, but, as in Node ``qs``, they can first fill positions left vacant
+below it (``a[5]=x&a[]=y&a[]=z`` with ``list_limit=3`` is
+``{'a': {'5': 'x', '0': 'y', '1': 'z'}}``). An index
+written past the limit (``a[21]=x``) stays the key it was given, whether a
+plain value comes before it (``a=y&a[21]=x`` is ``{'a': {'0': 'y', '21': 'x'}}``)
+or after it. Empty strings, ``0``, ``False`` and ``None`` are values like any
+other when they meet an existing value, so ``m[a]=1&m=`` decodes to
+``{'m': [{'a': '1'}, '']}``. Bracketed comma groups in raw query strings remain one nested
 value apiece (whereas on pre-tokenized ``Mapping`` inputs, ``qs.decode({'a[]': 'b,c'}, DecodeOptions(comma=True))``
 returns ``{'a': ['b', 'c']}``, matching Node.js ``qs``).
+
+An overflow mapping from an earlier result can come back through a custom decoder or a mapping input. With
+``raise_on_limit_exceeded=True``, combining it with a list or a single value under the same key raises ``ValueError``
+if an item would be added at or moved to index ``list_limit`` or higher, or if a prepend merge checks a resulting
+highest destination index at or above ``list_limit`` (even when an existing index above ``0`` did not shift).
+On its own it is kept. Node ``qs`` 6.17.2 differs: if its decoder returns such a value for ``B``, ``a=x&a=B`` succeeds
+at any limit and ``a=B&a=x`` fails at any limit.
 
 To disable ``list`` parsing entirely, set `parse_lists <https://techouse.github.io/qs_codec/qs_codec.models.html#qs_codec.models.decode_options.DecodeOptions.parse_lists>`__
 to ``False``.
@@ -645,6 +679,22 @@ By default, all values are parsed as ``str``\ings.
 
 Encoding
 ~~~~~~~~
+
+The default encoder writes ``str``, ``bytes``, ``int``, ``float``, ``bool``, ``Decimal``, ``Enum`` and ``datetime``
+values as text. Mappings, lists and tuples are walked. Any other value is written as its ``str()`` if its class defines
+a ``__str__`` of its own, as ``date``, ``UUID`` and path classes do, and as empty otherwise, as a ``set``, a generator
+or a plain object is; a ``bytearray`` is empty too. ``encode=False`` writes ``str()`` of each of them. ``date`` and
+``time`` values do not go through ``serialize_date``, which only takes a ``datetime``. Convert a numpy array with
+``.tolist()``, or it is written as ``[1 2]``.
+
+A key that is not a ``str`` is written as text, at the top level as below it: ``{None: 'a', True: 'b', 2.0: 'c'}`` is
+``None=a&True=b&2=c``, where Node ``qs`` writes ``null`` and ``true``. An ``int`` or ``float`` key is written as that
+value is (``2.0`` is ``2``). Other keys are written with ``str()``, so a ``bytes`` key is ``b'…'``: decode it first.
+
+The default encoder reads ``bytes`` values as UTF-8, whichever ``charset`` is
+selected, and raises ``UnicodeDecodeError`` for bytes that are not valid UTF-8
+(Node ``qs`` writes ``U+FFFD`` instead). Decode them yourself, for example with
+``errors='replace'``, if they may be malformed.
 
 When encoding, `encode <https://techouse.github.io/qs_codec/qs_codec.models.html#qs_codec.encode>`__ by default URI encodes output. ``dict``\ s are
 encoded as you would expect:
@@ -693,6 +743,8 @@ Maximum encoding depth
 You can cap how deep the encoder will traverse by setting the
 `max_depth <https://techouse.github.io/qs_codec/qs_codec.models.html#qs_codec.models.encode_options.EncodeOptions.max_depth>`__
 option. If unset, traversal is unbounded by this option. When set, the provided limit is enforced directly.
+Lists and tuples nested inside a ``ListFormat.COMMA`` list are prepared and joined into one comma-formatted value and
+are not counted toward ``max_depth``.
 
 .. code:: python
 
@@ -843,6 +895,17 @@ format of the output ``list``:
 Set the `comma_compact_nulls <https://techouse.github.io/qs_codec/qs_codec.models.html#qs_codec.models.encode_options.EncodeOptions.comma_compact_nulls>`__ option to ``True`` with the same
 format when you'd like to drop ``None`` entries instead of keeping empty slots (e.g. ``[True, False, None, True]`` becomes
 ``true,false,true``).
+
+With ``COMMA``, each item is encoded on its own and the separator between items is a literal ``,``
+(``{'a': ['b,c', 'd']}`` becomes ``a=b%2Cc,d``), so a comma inside an item is still written as ``%2C``. A ``list`` nested in
+a comma list is joined into one item first, with its own commas written as ``%2C``. A list holding a single ``''`` writes ``a=`` (``['', '']`` writes ``a=,``)
+(it is not treated as ``None``). Decode such a query string with ``DecodeOptions(comma=True)``.
+In a comma list, dates directly in the list are serialized before dates in nested lists. Node ``qs`` serializes in list
+order.
+
+Only a ``list`` or a ``tuple`` is treated as a list. A ``set``, a generator or a ``range``, for example, is not joined:
+the default encoder writes it as an empty item, and ``encode=False`` writes its ``str()``. Dates in it are not passed to
+``serialize_date``. The same holds when it is the value of a key (``{'a': {1, 2}}`` is ``a=``).
 
 `BRACKETS <https://techouse.github.io/qs_codec/qs_codec.models.html#qs_codec.enums.list_format.ListFormat.BRACKETS>`__ notation is used for encoding ``dict``\s by default:
 
@@ -1014,6 +1077,7 @@ objects, you can provide a ``Callable`` in the
 
 The callable ``filter`` runs before date serialization. A date retained or
 returned by the filter still passes through ``serialize_date``.
+Neither ``serialize_date`` nor a custom ``encoder`` should change the value being encoded.
 
 
 To affect the order of parameter keys, you can set a ``Callable`` in the
@@ -1034,7 +1098,9 @@ To affect the order of parameter keys, you can set a ``Callable`` in the
 Finally, you can use the `filter <https://techouse.github.io/qs_codec/qs_codec.models.html#qs_codec.models.encode_options.EncodeOptions.filter>`__ option to restrict
 which keys will be included in the encoded output. If you pass a ``Callable``, it will be called for each key to obtain
 the replacement value. Otherwise, if you pass a ``list``, it will be used to select properties and ``list`` indices to
-be encoded:
+be encoded. An entry selects the key that is equal to it, so ``1`` selects the key ``1`` and not ``'1'`` (Node ``qs``
+selects both). A ``list`` item is selected by its ``int`` index; in a ``list`` passed to ``encode`` itself, the index as
+a ``str`` selects it too.
 
 .. code:: python
 
@@ -1254,7 +1320,7 @@ The default `format <https://techouse.github.io/qs_codec/qs_codec.models.html#qs
 `RFC3986 <https://techouse.github.io/qs_codec/qs_codec.models.html#qs_codec.enums.format.Format.RFC3986>`__ which encodes
 ``' '`` to ``%20`` which is backward compatible. You can also set the
 `format <https://techouse.github.io/qs_codec/qs_codec.models.html#qs_codec.models.encode_options.EncodeOptions.format>`__ to
-`RFC1738 <https://techouse.github.io/qs_codec/qs_codec.models.html#qs_codec.enums.format.Format.RFC1738>`__ (encodes ``' '`` to ``+`` and leaves ``(`` / ``)`` unencoded), or
+`RFC1738 <https://techouse.github.io/qs_codec/qs_codec.models.html#qs_codec.enums.format.Format.RFC1738>`__ (encodes ``' '`` to ``+`` and leaves ``(`` / ``)`` unencoded, except with ``Charset.LATIN1``), or
 `WHATWG <https://techouse.github.io/qs_codec/qs_codec.models.html#qs_codec.enums.format.Format.WHATWG>`__ (matches WHATWG ``URLSearchParams`` in UTF-8: ``A-Za-z0-9-._*`` unencoded, ``' '`` to ``+``, ``~`` / ``(`` / ``)`` percent-encoded).
 
 .. code:: python
@@ -1278,14 +1344,15 @@ The default `format <https://techouse.github.io/qs_codec/qs_codec.models.html#qs
        qs.EncodeOptions(format=qs.Format.WHATWG)
    ) == 'a=%7E*%28%29+'
 
-Security & compatibility notes (``qs`` v6.17.1)
+Security & compatibility notes (``qs`` v6.17.2)
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
 - **Parser-differential guidance:** ``decode`` splits each ``key=value`` part on
-  the first ``]=`` before falling back to ``=`` (after normalizing ``%5B`` /
-  ``%5D`` to literal brackets), matching Node ``qs``. Inputs such as
-  ``a=b[c]=d``, ``q=%5B1%5D=2``, ``role=guest%5Bx%5Dy%5D=z``, or
-  ``role=guest%5D=admin`` therefore split at ``]=`` rather than the first ``=``.
+  a ``]=`` only when a bracket group opens before the first ``=`` (including
+  ``%5B`` / ``%5D``) or when the raw input contains a literal ``]=``, matching
+  Node ``qs`` v6.17.2. Inputs such as ``a=b[c]=d`` still split at the literal
+  ``]=``, whereas percent-encoded brackets after the first ``=`` (such as
+  ``q=%5B1%5D=2`` or ``role=guest%5D=admin``) stay in the value.
   Avoid parsing the same query string with both a flat parser (such as a proxy
   or ``urllib.parse.parse_qs``) and ``qs_codec`` for security decisions; keep
   ``parameter_limit``, ``depth`` (with ``strict_depth=True``), and ``list_limit``
@@ -1296,17 +1363,18 @@ Security & compatibility notes (``qs`` v6.17.1)
   (including ``2^53`` and 4,300+ digit keys) stay ordinary dictionary string
   keys, avoiding IEEE-754 precision-loss overwrites and Python 3.11+ ``int``
   string-digit conversion limits.
-- **Numeric entities (out-of-range and surrogates — intentional divergence):**
-  ``interpret_numeric_entities=True`` matches ASCII ``&#[0-9]+;``, decodes
-  Unicode scalar values in ``0..=0x10FFFF`` (including astral code points) and
+- **Numeric entities:**
+  ``interpret_numeric_entities=True`` matches ASCII ``&#[0-9]+;`` and, as Node ``qs`` 6.17.2 does,
+  decodes Unicode scalar values in ``0..=0x10FFFF`` (including astral code points) and
   combines adjacent UTF-16 surrogate pairs (e.g., ``&#55357;&#56832;`` → ``😀``)
-  into a single scalar character, while keeping unpaired surrogate entities
-  (``0xD800..=0xDFFF``) and values above ``0x10FFFF`` verbatim so decoded
-  strings remain valid UTF-8.
-- **Cyclic merge guard (post-v6.17.1 safety exception):**
-  ``Utils.merge`` tracks active container pairs along the current merge path
-  (derived from upstream ``ljharb/qs`` commit ``6b64e77``). This lets it merge
-  cyclic containers from structured mapping inputs or custom decoder values.
+  into a single scalar character. A lone surrogate half (``0xD800..=0xDFFF``) and any value above
+  ``0x10FFFF`` become ``U+FFFD``, however many digits it has (parsing is bounded, so a 5,000-digit
+  entity is cheap), so decoded strings remain valid UTF-8.
+- **Cyclic merge guard:**
+  ``Utils.merge`` tracks active container pairs along the current merge path,
+  as Node ``qs`` 6.17.2 does (upstream ``ljharb/qs`` commit ``6b64e77``). This
+  lets it merge cyclic containers from structured mapping inputs or custom
+  decoder values.
 - **Python-specific semantics:** ``decode_dot_in_keys=True`` requires
   ``allow_dots=True``; sparse holes are represented internally via ``Undefined``;
   JavaScript prototype-key dropping does not apply to Python dicts; when
@@ -1314,11 +1382,12 @@ Security & compatibility notes (``qs`` v6.17.1)
   root under ``raise_on_limit_exceeded=True``, the existing ``list``/``tuple``
   size or UTF-16 ``str`` code-unit length at that index counts toward
   ``list_limit`` (independent of ``parse_lists``) without duck-typing dict
-  ``"length"`` keys or JS ``Array.prototype`` members (Decision D10); and under
+  ``"length"`` keys or JS ``Array.prototype`` members; and under
   ``strict_merge=False``, non-string scalar sources merging into an ordinary
   (non-overflow) mapping that are not merge no-ops (merge no-ops are ``None``,
-  ``Undefined``, ``False``, ``0``, ``0.0``, ``NaN``, and ``""``; overflow
-  mappings append at the next numeric index) preserve the ``1.x``
+  ``False``, ``0``, ``0.0``, ``NaN``, and ``""``; with the default
+  ``strict_merge=True`` they are values to keep, as in Node.js ``qs`` 6.17.2;
+  overflow mappings append at the next numeric index) preserve the ``1.x``
   ``[target, source]`` wrapping behavior while enforcing ``list_limit`` and
   ``raise_on_limit_exceeded`` (degrading to ``OverflowDict`` in soft mode or
   raising ``ValueError`` in strict mode).

@@ -22,6 +22,7 @@ class EncodeFrame:
         "allow_dots",
         "allow_empty_lists",
         "charset",
+        "child_pre_encoded",
         "comma_compact_nulls",
         "comma_round_trip",
         "cycle_level",
@@ -45,6 +46,7 @@ class EncodeFrame:
         "obj_keys",
         "path",
         "phase",
+        "pre_encoded",
         "prefix",
         "serialize_date",
         "side_channel",
@@ -92,6 +94,8 @@ class EncodeFrame:
     cycle_state: t.Optional[CycleState]
     cycle_level: t.Optional[int]
     cycle_pushed: bool
+    pre_encoded: t.Optional[str]
+    child_pre_encoded: t.Optional[str]
 
     def __init__(
         self,
@@ -121,6 +125,7 @@ class EncodeFrame:
         path: t.Optional[KeyPathNode] = None,
         cycle_state: t.Optional[CycleState] = None,
         cycle_level: t.Optional[int] = None,
+        pre_encoded: t.Optional[str] = None,
     ) -> None:
         """Initialize an EncodeFrame with the given parameters."""
         self.value = value
@@ -160,3 +165,6 @@ class EncodeFrame:
         self.cycle_state = cycle_state
         self.cycle_level = cycle_level
         self.cycle_pushed = False
+        # A comma list's joined value: each item was already encoded, so the leaf writes it as is.
+        self.pre_encoded = pre_encoded
+        self.child_pre_encoded = None

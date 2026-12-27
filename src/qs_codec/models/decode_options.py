@@ -51,12 +51,15 @@ class DecodeOptions:
     notation, and comma-split values when ``comma=True``. A result exactly at the limit remains
     a list. Above the limit, decoding either uses a numeric-keyed mapping or raises ``ValueError``
     when ``raise_on_limit_exceeded=True``. For ``comma=True`` when ``raise_on_limit_exceeded=False``,
-    soft overflow conversion applies to raw query-string values assigned to non-``[]=`` keys
-    (e.g., ``decode("a=1,2,3,4", DecodeOptions(comma=True, list_limit=3))`` →
-    ``{"a": {"0": "1", "1": "2", "2": "3", "3": "4"}}``), whereas pre-tokenized mapping inputs
-    (e.g., ``decode({"a": "1,2,3,4"}, DecodeOptions(comma=True, list_limit=3))``) keep
-    ``{"a": ["1", "2", "3", "4"]}`` (matching Node ``qs``); ``raise_on_limit_exceeded=True``
-    raises ``ValueError`` in both modes.
+    soft overflow conversion applies to comma-split values assigned to non-``[]=`` keys, in raw
+    query strings and in pre-tokenized mapping inputs alike
+    (e.g., ``decode("a=1,2,3,4", DecodeOptions(comma=True, list_limit=3))`` and
+    ``decode({"a": "1,2,3,4"}, DecodeOptions(comma=True, list_limit=3))`` both give
+    ``{"a": {"0": "1", "1": "2", "2": "3", "3": "4"}}``, matching Node ``qs`` 6.17.2);
+    ``raise_on_limit_exceeded=True`` raises ``ValueError`` in both modes. Later values and comma
+    groups that join such a mapping become further numeric keys, usually after its highest index
+    (as in Node ``qs``, they can first fill vacant positions below it); an index past the limit
+    keeps its own key.
 
     For bracket-array assignments such as ``foo[]=1,2,3``, each comma-split payload is wrapped as one
     outer list element (``a[]=b,c&a[]=d`` yields ``{"a": [["b", "c"], "d"]}``, whereas flat
@@ -126,9 +129,9 @@ class DecodeOptions:
     """Set to ``True`` to interpret ASCII decimal HTML numeric entities (``&#...;``) in Latin-1 mode.
 
     Decodes Unicode scalar values in ``0..=0x10FFFF`` (including astral characters) and adjacent
-    UTF-16 surrogate pairs (e.g., ``&#55357;&#56832;`` → ``😀``), while preserving unpaired
-    surrogate entities (``0xD800..=0xDFFF``) and out-of-range values above ``0x10FFFF`` verbatim
-    and keeping comma-split lists intact."""
+    UTF-16 surrogate pairs (e.g., ``&#55357;&#56832;`` → ``😀``). A lone surrogate half
+    (``0xD800..=0xDFFF``) and any value above ``0x10FFFF`` become ``U+FFFD``, as in Node ``qs`` 6.17.2.
+    Comma-split lists stay intact."""
 
     parse_lists: bool = True
     """To disable ``list`` parsing entirely, set ``parse_lists`` to ``False``."""

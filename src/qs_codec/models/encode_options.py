@@ -66,8 +66,8 @@ class EncodeOptions:
 
     format: Format = Format.RFC3986
     """Space handling and percent-encoding style. `RFC3986` encodes spaces as `%20`,
-    `RFC1738` encodes spaces as `+` while leaving `(` and `)` unencoded, and `WHATWG`
-    matches `URLSearchParams` in UTF-8 (`A-Za-z0-9-._*` unencoded, spaces as `+`)."""
+    `RFC1738` encodes spaces as `+` while leaving `(` and `)` unencoded (except with `Charset.LATIN1`),
+    and `WHATWG` matches `URLSearchParams` in UTF-8 (`A-Za-z0-9-._*` unencoded, spaces as `+`)."""
 
     filter: t.Optional[t.Union[t.Callable[[str, t.Any], t.Any], t.Sequence[t.Union[str, int]]]] = field(default=None)
     """Restrict which keys get included.
@@ -82,7 +82,8 @@ class EncodeOptions:
 
     serialize_date: t.Union[t.Callable[[datetime], t.Optional[str]], str] = EncodeUtils.serialize_date
     """Hook to stringify `datetime` values before encoding. Returning `None` is treated as a null value
-    (subject to null-handling options). If a non-callable is provided, datetimes fall back to ISO-8601."""
+    (subject to null-handling options). If a non-callable is provided, datetimes fall back to ISO-8601.
+    It should not change the value being encoded."""
 
     encoder: t.Callable[[t.Any, t.Optional[Charset], t.Optional[Format]], str] = field(  # type: ignore [assignment]
         default=EncodeUtils.encode, init=False, repr=False
@@ -113,6 +114,8 @@ class EncodeOptions:
         ) -> str:
             return _encoder(value, c, f)
 
+        # `encode` reads this to tell the library's own encoder from a caller's.
+        setattr(bound_encoder, "raw_encoder", raw_encoder)  # noqa: B010
         return bound_encoder
 
     @encoder.setter
@@ -137,7 +140,8 @@ class EncodeOptions:
     """Maximum nesting depth allowed during encoding.
 
     When ``None``, encoding depth is unbounded by this option.
-    When set, the value is enforced directly.
+    When set, the value is enforced directly. Lists and tuples nested inside a ``ListFormat.COMMA``
+    list are prepared and joined into a single value and are not counted toward ``max_depth``.
     """
 
     def __post_init__(self) -> None:

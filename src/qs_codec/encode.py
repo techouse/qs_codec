@@ -25,6 +25,7 @@ from datetime import datetime
 from decimal import Decimal
 from enum import Enum
 from functools import cmp_to_key
+from types import MethodType
 from weakref import WeakKeyDictionary
 
 from .constants.encode_constants import MAX_ENCODING_DEPTH_EXCEEDED, PHASE_AWAIT_CHILD, PHASE_ITERATE, PHASE_START
@@ -38,6 +39,7 @@ from .models.encode_options import EncodeOptions
 from .models.key_path_node import KeyPathNode
 from .models.undefined import UNDEFINED, Undefined
 from .models.weak_wrapper import WeakWrapper
+from .utils.encode_utils import EncodeUtils, encoding_comma_items, join_nested_list
 from .utils.js_number import to_js_string
 from .utils.utils import Utils
 
@@ -62,6 +64,8 @@ def encode(value: t.Any, options: t.Optional[EncodeOptions] = None) -> str:
           filter is used.
         - If a callable `filter` is provided, it can transform the root object.
         - If an iterable filter is provided, it selects which *root* keys to emit.
+        - A key that is not a ``str`` is written with the same text at the top level as below it: ``{1: "a"}`` is
+          ``1=a``, and ``{None: "a"}`` is ``None=a``.
     """
     # Treat `None` as "nothing to encode".
     if value is None:
@@ -82,12 +86,11 @@ def encode(value: t.Any, options: t.Optional[EncodeOptions] = None) -> str:
         opts.encoder if opts.encode else None
     )
     formatter: t.Optional[t.Callable[[str], str]] = opts.format.formatter
-
     # Normalize the root into a mapping we can traverse deterministically:
     # - Mapping  -> shallow copy (deep-copy only when a callable filter may mutate)
     # - Sequence -> optionally deep-copy for callable filters, then promote to {"0": v0, "1": v1, ...}
     # - Other    -> empty (encodes to "")
-    obj: t.Mapping[str, t.Any]
+    obj: t.Mapping[t.Any, t.Any]
     if isinstance(value, ABCMapping):
         obj = deepcopy(value) if filter_is_callable else dict(value)
     elif isinstance(value, (list, tuple)):
@@ -112,7 +115,11 @@ def encode(value: t.Any, options: t.Optional[EncodeOptions] = None) -> str:
             obj = filter_fn("", obj)
         elif filter_is_sequence:
             filter_keys = t.cast(t.Sequence[t.Union[str, int]], filter_opt)
-            obj_keys = list(filter_keys)
+            obj_keys = [
+                filter_key
+                for filter_key in filter_keys
+                if filter_key is not None and not isinstance(filter_key, Undefined)
+            ]
             effective_filter = obj_keys
 
     # Single-item list round-trip marker when using comma format.
@@ -133,14 +140,23 @@ def encode(value: t.Any, options: t.Optional[EncodeOptions] = None) -> str:
     side_channel: WeakKeyDictionary[t.Any, t.Any] = WeakKeyDictionary()
     max_depth: int = _get_max_encode_depth(opts.max_depth)
 
+    # A root list that a sequence filter goes through is indexed by ``int`` keys, as a nested list is.
+    filtered_items: t.Optional[t.Sequence[t.Any]] = (
+        value if filter_is_sequence and isinstance(value, (list, tuple)) else None
+    )
+
     # Encode each selected root key.
     missing: t.Any = _MISSING
     for _key in obj_keys:
-        if not isinstance(_key, str):
-            # Skip non-string keys; parity with ports that stringify key paths.
-            continue
-
-        obj_value: t.Any = obj.get(_key, missing)
+        if isinstance(_key, str):
+            key_text: str = _key
+            obj_value: t.Any = obj.get(_key, missing)
+        else:
+            obj_value = _get_by_other_key(obj, _key, filtered_items)
+            # Its text is asked for only if something may be written, because `str` of a key can fail.
+            if (obj_value is missing and not filter_is_callable) or (opts.skip_nulls and obj_value is None):
+                continue
+            key_text = to_js_string(_key)  # the text a nested key of its type gets
         key_is_undefined: bool = obj_value is missing
 
         # Optionally drop explicit nulls at the root.
@@ -151,7 +167,7 @@ def encode(value: t.Any, options: t.Optional[EncodeOptions] = None) -> str:
             value=None if key_is_undefined else obj_value,
             is_undefined=key_is_undefined,
             side_channel=side_channel,
-            prefix=_key.replace(".", "%2E") if opts.encode_dot_in_keys else _key,
+            prefix=key_text.replace(".", "%2E") if opts.encode_dot_in_keys else key_text,
             generate_array_prefix=list_format.generator,
             comma_round_trip=comma_round_trip,
             comma_compact_nulls=list_format == ListFormat.COMMA and opts.comma_compact_nulls,
@@ -203,6 +219,20 @@ _MISSING = object()
 
 # Unique placeholder used as a key within the side-channel chain to pass context down traversal frames.
 _sentinel: WeakWrapper = WeakWrapper({})
+
+
+def _get_by_other_key(obj: t.Mapping[t.Any, t.Any], key: t.Any, items: t.Optional[t.Sequence[t.Any]]) -> t.Any:
+    """Return the value under a root key that is not a ``str``, or ``_MISSING``.
+
+    The key is looked up as a nested key is: an ``int`` indexes ``items``, the root list that a sequence filter goes
+    through, and a lookup that fails leaves the key out.
+    """
+    try:
+        if items is not None and isinstance(key, int):
+            return items[key]
+        return obj.get(key, _MISSING)
+    except Exception:  # noqa: BLE001  # pylint: disable=broad-exception-caught
+        return _MISSING
 
 
 def _get_max_encode_depth(max_depth: t.Optional[int]) -> int:
@@ -294,6 +324,322 @@ def _pop_current_node(state: CycleState, node_key: t.Any) -> None:
     entries.pop()
     if not entries:
         del state.entries[key_id]
+
+
+# A list is remembered once its walk counted this many items, itself included; 128 spares small lists an entry each.
+_MIN_CACHE_SUBTREE_WORK: int = 128
+
+
+class _CommaDatePrepState:
+    """Per-walk identity cache of clean trusted `list`/`tuple` subgraphs during COMMA preparation."""
+
+    __slots__ = ("clean", "cache_disabled")
+
+    def __init__(self) -> None:
+        # Maps id(container) -> container so cached objects stay strongly referenced for the
+        # lifetime of this preparation walk and their id() cannot be recycled.
+        self.clean: t.Dict[int, t.Union[t.List[t.Any], t.Tuple[t.Any, ...]]] = {}
+        self.cache_disabled: bool = False
+
+    def invalidate(self) -> None:
+        """Disable memoisation and release cached references immediately."""
+        self.cache_disabled = True
+        if self.clean:
+            self.clean.clear()
+
+
+def _materialize_open_date_frames(stack: t.List[t.List[t.Any]]) -> None:
+    """Snapshot accepted prefixes and discard the cache fields before resuming uncached."""
+    for open_frame in stack:
+        if open_frame[2] is None:
+            open_frame[2] = list(open_frame[0][: open_frame[4]])
+        del open_frame[4:]
+
+
+def _serialize_uncached_dates(
+    stack: t.List[t.List[t.Any]],
+    active: t.Set[int],
+    serialize_date: t.Union[t.Callable[[datetime], t.Optional[str]], str],
+    last_completed: t.Optional[t.List[t.Any]] = None,
+    pending: t.Optional[t.List[t.Any]] = None,
+) -> t.Union[t.List[t.Any], t.Tuple[t.Any, ...]]:
+    """Finish the walk with live iterators and materialized prefixes after caching is disabled."""
+    list_or_tuple = (list, tuple)
+    source: t.Union[t.List[t.Any], t.Tuple[t.Any, ...]]
+    if last_completed:
+        # Match the original walk: retain the last popped source and entries until the next pop.
+        source, entries = last_completed
+        last_completed.clear()
+    while True:
+        frame = stack[-1]
+        iterator = frame[1]
+        exhausted = False
+        while True:
+            if pending:
+                entry = pending.pop()
+            else:
+                try:
+                    entry = next(iterator)
+                except StopIteration:
+                    exhausted = True
+                    break
+            # Exact datetimes cannot match (list, tuple) or have dynamic __class__.
+            is_exact_date = type(entry) is datetime  # pylint: disable=unidiomatic-typecheck
+            if not is_exact_date and isinstance(entry, list_or_tuple):
+                entry_id = id(entry)
+                if entry_id in active:
+                    frame[2].append("")
+                    frame[3] = True
+                    continue
+                active.add(entry_id)
+                stack.append([entry, iter(entry), [], False])
+                break
+            if is_exact_date or isinstance(entry, datetime):
+                frame[2].append(serialize_date(entry) if callable(serialize_date) else entry.isoformat())
+                frame[3] = True
+            else:
+                frame[2].append(entry)
+        if not exhausted:
+            continue
+        source, _, entries, changed = stack.pop()
+        active.discard(id(source))
+        result: t.Union[t.List[t.Any], t.Tuple[t.Any, ...]] = source
+        if changed:
+            result = tuple(entries) if isinstance(source, tuple) else entries
+        if not stack:
+            return result
+        parent = stack[-1]
+        parent[2].append(result)
+        parent[3] = parent[3] or result is not source
+
+
+# Taken once, so that a replaced `EncodeUtils.encode` counts as a custom encoder.
+_LIBRARY_ENCODER: t.Any = EncodeUtils.encode
+
+
+def _is_library_encoder(encoder: t.Any) -> bool:
+    """Whether an encoder from ``EncodeOptions.encoder`` calls ``EncodeUtils.encode`` itself and not a caller's own."""
+    raw_encoder: t.Any = getattr(encoder, "raw_encoder", None)
+    # pylint: disable-next=comparison-with-callable
+    return isinstance(raw_encoder, MethodType) and raw_encoder == _LIBRARY_ENCODER
+
+
+def _encode_comma_items(  # pylint: disable=protected-access,unidiomatic-typecheck
+    encoder: t.Callable[..., t.Any],
+    items: t.List[t.Any],
+    charset: t.Optional[Charset],
+    format: t.Optional[Format],
+) -> str:
+    """Encode each item of a comma list on its own and join them with literal commas.
+
+    Under the library's own encoder, plain text and numbers are written without the full encoder call.
+    """
+    comma_scope: t.List[bool] = [True]
+    comma_token = encoding_comma_items.set(comma_scope)
+    try:
+        if not _is_library_encoder(encoder):
+            return ",".join(["" if item is None else str(encoder(item, charset, format)) for item in items])
+        utf8: bool = charset != Charset.LATIN1
+        parts: t.List[str] = []
+        for item in items:
+            kind: type = type(item)
+            if kind is not str:
+                if item is None:
+                    item = ""
+                elif kind is int or kind is bool or kind is float:
+                    item = EncodeUtils._convert_value_to_string(item)
+                else:
+                    parts.append(_LIBRARY_ENCODER(item, charset, format))
+                    continue
+            if item.isalnum() and item.isascii():
+                parts.append(item)  # ASCII letters and digits are written as they are in every charset and format
+            elif utf8:
+                parts.append(EncodeUtils._encode_string(item, format))
+            else:
+                parts.append(_LIBRARY_ENCODER(item, charset, format))
+        return ",".join(parts)
+    finally:
+        comma_scope[0] = False
+        encoding_comma_items.reset(comma_token)
+
+
+def _serialize_comma_items_dates(
+    comma_items: t.List[t.Any],
+    serialize_date: t.Union[t.Callable[[datetime], t.Optional[str]], str],
+) -> t.List[t.Any]:
+    """Prepare nested dates across top-level comma items with strictly scoped cache lifetime."""
+    state = _CommaDatePrepState()
+    list_or_tuple = (list, tuple)
+    result: t.List[t.Any] = []
+    try:
+        for item in comma_items:
+            item_type = type(item)
+            if item_type is list or item_type is tuple:
+                result.append(_serialize_nested_dates(item, serialize_date, state))
+            elif (
+                item_type is str
+                or item_type is int
+                or item_type is float
+                or item_type is bool
+                or item_type is bytes
+                or item is None
+            ):
+                result.append(item)
+            else:
+                del item_type
+                if not state.cache_disabled:
+                    state.invalidate()
+                if isinstance(item, list_or_tuple):
+                    result.append(_serialize_nested_dates(item, serialize_date, state))
+                else:
+                    result.append(item)
+        return result
+    finally:
+        state.invalidate()
+
+
+def _serialize_cached_dates(
+    stack: t.List[t.List[t.Any]],
+    active: t.Set[int],
+    state: _CommaDatePrepState,
+    last_completed: t.List[t.Any],
+    pending: t.List[t.Any],
+) -> t.Optional[t.Union[t.List[t.Any], t.Tuple[t.Any, ...]]]:
+    """Walk trusted entries until complete or until the stack must resume uncached."""
+    clean = state.clean
+    min_work = _MIN_CACHE_SUBTREE_WORK
+    done: t.Optional[t.List[t.Any]] = None
+    last_reused: t.Optional[t.Union[t.List[t.Any], t.Tuple[t.Any, ...]]] = None
+    while True:
+        frame = stack[-1]
+        entries: t.Optional[t.List[t.Any]] = frame[2]
+        accepted: int = frame[4]
+        work: int = frame[5]
+
+        for entry in frame[1]:
+            entry_type = type(entry)
+            if (
+                entry_type is str
+                or entry_type is int
+                or entry_type is float
+                or entry_type is bool
+                or entry_type is bytes
+                or entry is None
+            ):
+                if entries is not None:
+                    entries.append(entry)
+                accepted += 1
+                work += 1
+                continue
+
+            if entry_type is list or entry_type is tuple:
+                entry_id: int = id(entry)
+                if entry_id in active:
+                    if entries is None:
+                        entries = list(frame[0][:accepted])
+                        frame[2] = entries
+                    entries.append("")
+                    frame[3] = True
+                    accepted += 1
+                    work += 1
+                    continue
+                if clean and entry_id in clean:
+                    if entries is not None:
+                        entries.append(entry)
+                    last_reused = entry
+                    accepted += 1
+                    work += min_work
+                    continue
+                frame[4] = accepted
+                frame[5] = work
+                active.add(entry_id)
+                stack.append([entry, iter(entry), None, False, 0, 1, entry_id])
+                break
+
+            # Snapshot accepted entries and clear cached siblings before dynamic classification
+            # or formatting. Continue with the current entry and the same live iterators.
+            frame[4] = accepted
+            _materialize_open_date_frames(stack)
+            if last_reused is not None:
+                last_completed.extend((last_reused, list(last_reused)))
+            elif done is not None:
+                last_completed.extend((done[0], done[2] if done[2] is not None else list(done[0])))
+            state.invalidate()
+            # Hand off the entry directly so no wrapper iterator retains it across callbacks.
+            pending.append(entry)
+            return None
+        else:
+            done = stack.pop()
+            last_reused = None
+            active.discard(done[6])
+            result: t.Union[t.List[t.Any], t.Tuple[t.Any, ...]] = done[0]
+            if done[3]:
+                done_entries: t.List[t.Any] = done[2]
+                result = tuple(done_entries) if isinstance(done[0], tuple) else done_entries
+            elif work >= min_work:
+                clean[done[6]] = done[0]
+            if not stack:
+                return result
+            parent = stack[-1]
+            parent[5] += work
+            if done[3]:
+                if parent[2] is None:
+                    parent[2] = list(parent[0][: parent[4]])
+                parent[3] = True
+            if parent[2] is not None:
+                parent[2].append(result)
+            parent[4] += 1
+
+
+def _serialize_nested_dates(
+    value: t.Union[t.List[t.Any], t.Tuple[t.Any, ...]],
+    serialize_date: t.Union[t.Callable[[datetime], t.Optional[str]], str],
+    _state: t.Optional[_CommaDatePrepState] = None,
+) -> t.Union[t.List[t.Any], t.Tuple[t.Any, ...]]:
+    """Serialize the dates of a list nested in a comma list, as Node ``qs`` does before the encoder sees it.
+
+    A list that needs no change is returned as it is. A changed one is copied, and there a list that is already being
+    walked (a cycle) is an empty string. The walk is iterative, so nesting depth is not limited by recursion.
+
+    Trusted exact ``list``/``tuple`` subgraphs that finish acyclic, unchanged, and free of user-code interactions are
+    memoised by object identity for the lifetime of the preparation pass only (when subtree work reaches the threshold
+    that amortises dictionary overhead). Any date formatting, untrusted sequence subclass, or non-inert object that
+    requires dynamic ``isinstance`` classification snapshots open prefixes and invalidates the cache immediately so
+    mutations to previously visited siblings or open ancestors are always observed.
+
+    Identity-based reuse assumes process-wide instrumentation (such as CPython audit hooks on ``id``) leaves the input
+    alone. Memoisation changes the number and order of these internal identity operations.
+    """
+    owns_state: bool = _state is None
+    state: _CommaDatePrepState = _CommaDatePrepState() if _state is None else _state
+    clean = state.clean
+    root_id: int = id(value)
+    if root_id in clean:
+        return value
+
+    active: t.Set[int] = {root_id}
+    try:
+        if state.cache_disabled:
+            return _serialize_uncached_dates([[value, iter(value), [], False]], active, serialize_date)
+        # Exact types are required here because subclasses can run code during iteration.
+        if type(value) is not list and type(value) is not tuple:  # pylint: disable=unidiomatic-typecheck
+            state.invalidate()
+            return _serialize_uncached_dates([[value, iter(value), [], False]], active, serialize_date)
+
+        # [source, iterator, entries_or_None, changed, accepted_count, work, source_id]
+        # While caching is enabled, a frame is ineligible exactly when it or a child was changed by a cycle.
+        stack: t.List[t.List[t.Any]] = [[value, iter(value), None, False, 0, 1, root_id]]
+        last_completed: t.List[t.Any] = []
+        pending: t.List[t.Any] = []
+        result = _serialize_cached_dates(stack, active, state, last_completed, pending)
+        if result is not None:
+            return result
+        # The cache-enabled walk has returned, so none of its traversal locals
+        # can keep previously visited objects alive through later callbacks.
+        return _serialize_uncached_dates(stack, active, serialize_date, last_completed, pending)
+    finally:
+        if owns_state:
+            state.invalidate()
 
 
 _INDICES_GENERATOR: t.Callable[[str, t.Optional[str]], str] = ListFormat.INDICES.generator
@@ -851,6 +1197,8 @@ def _encode(
                     )
                     if isinstance(obj, bool):
                         value_part = "true" if obj else "false"
+                    elif isinstance(obj, str) and obj == frame.pre_encoded:
+                        value_part = obj
                     else:
                         value_part = frame.encoder(obj, frame.charset, frame.format)
                     result_token = f"{frame.formatter(key_value)}={frame.formatter(value_part)}"
@@ -893,22 +1241,37 @@ def _encode(
                     comma_items = [item for item in comma_items if item is not None]
                 comma_effective_length = len(comma_items)
 
-                if frame.encode_values_only and callable(frame.encoder):
-                    encoded_items = [
-                        None if item is None else frame.encoder(item, frame.charset, frame.format)
-                        for item in comma_items
-                    ]
-                    obj_keys_value: str = ",".join("" if e is None else str(e) for e in encoded_items)
+                # Each item is encoded on its own and the separator is a literal comma, as in Node qs 6.17.2. The
+                # encoder is given the item itself; while ``encoding_comma_items`` is set, ``EncodeUtils.encode`` joins a
+                # nested list, so its commas are encoded.
+                comma_values: t.List[t.Any] = _serialize_comma_items_dates(comma_items, frame.serialize_date)
+                if callable(frame.encoder):
+                    obj_keys_value: str = _encode_comma_items(frame.encoder, comma_values, frame.charset, frame.format)
                 else:
-                    obj_keys_value = ",".join(Utils.normalize_comma_elem(e) for e in comma_items)
+                    obj_keys_value = ",".join(
+                        (
+                            join_nested_list(item, Utils.normalize_comma_elem)
+                            if isinstance(item, (list, tuple))
+                            else Utils.normalize_comma_elem(item)
+                        )
+                        for item in comma_values
+                    )
 
-                if comma_items:
-                    frame.obj_keys = [{"value": obj_keys_value if obj_keys_value else None}]
-                else:
+                if not comma_items:
                     frame.obj_keys = [{"value": UNDEFINED}]
+                elif comma_effective_length == 1 and comma_items[0] is None:
+                    frame.obj_keys = [{"value": None}]
+                else:
+                    # An array of only "" is the empty string, not null (`a=`, not a bare `a` or nothing).
+                    frame.obj_keys = [{"value": obj_keys_value}]
+                    frame.child_pre_encoded = obj_keys_value if callable(frame.encoder) else None
             elif filter_is_sequence:
                 filter_keys: t.Sequence[t.Union[str, int]] = t.cast(t.Sequence[t.Union[str, int]], filter_opt)
-                frame.obj_keys = list(filter_keys)
+                frame.obj_keys = [
+                    filter_key
+                    for filter_key in filter_keys
+                    if filter_key is not None and not isinstance(filter_key, Undefined)
+                ]
             else:
                 if frame.is_mapping:
                     keys: t.List[t.Any] = list(obj) if isinstance(obj, dict) else list(obj.keys())
@@ -1069,6 +1432,7 @@ def _encode(
                     cycle_level=(
                         (frame.cycle_level + 1) if use_legacy_cycle_state and frame.cycle_level is not None else None
                     ),
+                    pre_encoded=frame.child_pre_encoded,
                 )
             )
             continue

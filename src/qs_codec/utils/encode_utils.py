@@ -2,13 +2,25 @@
 
 import re
 import typing as t
+from contextvars import ContextVar
 from datetime import datetime
 from decimal import Decimal
 from enum import Enum
+from types import MappingProxyType
 
 from ..enums.charset import Charset
 from ..enums.format import Format
+from ..models.undefined import Undefined
 from .js_number import to_js_string
+
+# Active `[True]` scope while `encode` hands the items of a comma list to an encoder. An item arrives there as it is,
+# and `EncodeUtils.encode` then joins a nested list, whether it is the encoder itself or a custom encoder delegates to
+# it. Expiring `scope[0] = False` on exit prevents copied async contexts (such as `asyncio.create_task`) from observing
+# COMMA mode after the owning `encode()` call returns, while preserving `ContextVar.reset` restoration for nested calls.
+encoding_comma_items: "ContextVar[t.Optional[t.List[bool]]]" = ContextVar(
+    "qs_codec_encoding_comma_items",
+    default=None,
+)
 
 
 class EncodeUtils:
@@ -41,7 +53,8 @@ class EncodeUtils:
     RFC1738_SAFE_CHARS_ASCII: t.Tuple[bool, ...] = tuple(map(RFC1738_SAFE_CHARS.__contains__, range(0x80)))
     WHATWG_SAFE_CHARS_ASCII: t.Tuple[bool, ...] = tuple(map(WHATWG_SAFE_CHARS.__contains__, range(0x80)))
 
-    _RE_UXXXX = re.compile(r"%u([0-9a-fA-F]{4})")
+    # `escape` writes a surrogate pair as two `%uXXXX` units; browsers write one numeric entity per code point.
+    _RE_LATIN1_ESCAPE_UNIT = re.compile(r"%u(D[89AB][0-9A-F]{2})%u(D[C-F][0-9A-F]{2})|%u([0-9A-F]{4})", re.IGNORECASE)
 
     @classmethod
     def escape(
@@ -108,12 +121,29 @@ class EncodeUtils:
     ) -> str:
         """Encode a scalar value to a URL-encoded string.
 
-        - Accepts numbers, `Decimal`, `Enum`, `str`, `bool`, and `bytes`. Any other type (including `None`) yields an empty string, matching the Node `qs` behavior.
+        - `str`, `bytes`, `bool`, `int`, `float`, `Decimal` and `Enum` values are written as text.
+        - Any other value is written as its `str()` if its class defines a `__str__` of its own, as `date`, `UUID` and
+          path classes do. Otherwise it yields an empty string, as `None`, a `list`, a `set`, a generator, a function
+          and a plain object do.
+        - A `datetime`, a `bytearray` and a `MappingProxyType` yield an empty string too. `qs_codec.encode` passes a
+          `datetime` through `serialize_date` before it gets here.
+        - While `qs_codec.encode` is running the encoder for an item of a `ListFormat.COMMA` list, a list or tuple is
+          joined with commas, as Node `qs` does, so a custom encoder can delegate comma items to this method. This
+          covers everything passed to it during that time, also lists of the encoder's own.
         - For `Charset.LATIN1`, the output mirrors the JS `%uXXXX` + numeric entity trick so the result can be safely transported as latin-1.
+          Each code point outside Latin-1 becomes one numeric entity (`😀` is `%26%23128512%3B`), a lone surrogate becomes U+FFFD
+          (`%26%2365533%3B`), and `format` is ignored: `(` and `)` are always written as `%28` and `%29`, as Node `qs` 6.17.2 does.
         - Otherwise, values are encoded as UTF-8 using `_encode_string`.
         """
-        if value is None or not isinstance(value, (int, float, Decimal, Enum, str, bool, bytes)):
-            return ""
+        # Text, bytes and numbers are the usual values and need nothing here.
+        if not isinstance(value, (str, int, float, bytes, Decimal, Enum)):
+            comma_scope: t.Optional[t.List[bool]] = (
+                encoding_comma_items.get() if isinstance(value, (list, tuple)) else None
+            )
+            if comma_scope is not None and comma_scope[0]:
+                value = join_nested_list(value, _nested_list_leaf_text)
+            else:
+                value = _other_value_text(value)
 
         string: str = cls._convert_value_to_string(value)
 
@@ -121,11 +151,24 @@ class EncodeUtils:
             return ""
 
         if charset == Charset.LATIN1:
-            u_escape_pattern: t.Pattern[str] = cls._RE_UXXXX
-            escaped: str = cls.escape(string, format)
-            return u_escape_pattern.sub(lambda m: f"%26%23{int(m.group(1), 16)}%3B", escaped).replace("+", "%2B")
+            # `format` does not apply to Latin-1 output: `escape` leaves `(` and `)` unreserved only for RFC 1738, but
+            # the Latin-1 path writes them as `%28`/`%29` in every format.
+            escaped: str = cls.escape(string)
+            return cls._RE_LATIN1_ESCAPE_UNIT.sub(cls._latin1_entity, escaped).replace("+", "%2B")
 
         return cls._encode_string(string, format)
+
+    @staticmethod
+    def _latin1_entity(match: t.Match[str]) -> str:
+        """Write one `%uXXXX` unit, or one high+low surrogate pair, as a single URL-encoded numeric entity."""
+        high: t.Optional[str] = match.group(1)
+        if high is not None:
+            code_point: int = 0x10000 + ((int(high, 16) - 0xD800) << 10) + (int(match.group(2), 16) - 0xDC00)
+        else:
+            code_point = int(match.group(3), 16)
+            if 0xD800 <= code_point <= 0xDFFF:
+                code_point = 0xFFFD
+        return f"%26%23{code_point}%3B"
 
     @staticmethod
     def _convert_value_to_string(value: t.Any) -> str:
@@ -312,3 +355,52 @@ class EncodeUtils:
     def serialize_date(dt: datetime) -> str:
         """Serialize a `datetime` to ISO-8601 using `datetime.isoformat()`."""
         return dt.isoformat()
+
+
+def join_nested_list(items: t.Union[t.List[t.Any], t.Tuple[t.Any, ...]], leaf_text: t.Callable[[t.Any], str]) -> str:
+    """Join a list nested in a comma list and the lists inside it, as JavaScript ``Array.prototype.join`` does.
+
+    Nested lists are flattened into one comma-separated text, an empty list is an empty entry, and a list that is
+    already being joined (a cycle) is an empty entry. ``leaf_text`` writes everything else. The walk is iterative.
+    """
+    parts: t.List[str] = []
+    stack: t.List[t.Tuple[int, t.Iterator[t.Any]]] = [(id(items), iter(items))]
+    active: t.Set[int] = {id(items)}
+    while stack:
+        for entry in stack[-1][1]:
+            if isinstance(entry, (list, tuple)):
+                if not entry or id(entry) in active:
+                    parts.append("")
+                    continue
+                active.add(id(entry))
+                stack.append((id(entry), iter(entry)))
+                break
+            parts.append(leaf_text(entry))
+        else:
+            active.discard(stack.pop()[0])
+    return ",".join(parts)
+
+
+def _other_value_text(value: t.Any) -> str:
+    """Return the text the default encoder writes for a value of a type it has no rule for.
+
+    That is the value's ``str()`` if its class defines a ``__str__`` of its own (a ``date``, a ``UUID``, a path).
+    ``object.__str__`` only returns the ``repr()``, which for a plain object, a generator or a function holds a memory
+    address; such a value is empty. So are ``bytearray`` and ``MappingProxyType``, which only repeat their ``repr()``,
+    and a ``datetime``, which ``serialize_date`` handles.
+    """
+    if value is None or isinstance(value, (datetime, Undefined, bytearray, MappingProxyType)):
+        return ""
+    # PyPy 3.8-3.9 defines a custom complex.__str__ instead of inheriting object.__str__.
+    return "" if type(value).__str__ in (object.__str__, complex.__str__) else str(value)
+
+
+def _nested_list_leaf_text(item: t.Any) -> str:
+    """Return the text the default encoder reads from an item of a list nested in a comma list."""
+    if isinstance(item, bytes):
+        return item.decode("utf-8")
+    if isinstance(item, bool):
+        return "true" if item else "false"
+    if isinstance(item, (int, float, Decimal, Enum, str)):
+        return to_js_string(item)
+    return _other_value_text(item)
