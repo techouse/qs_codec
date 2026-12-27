@@ -1,4 +1,3 @@
-# pylint: disable=too-many-lines
 """Query-string *encoder* (stringifier).
 
 This module converts Python mappings and sequences into a percent-encoded query string with feature parity to the
@@ -16,19 +15,45 @@ Nothing in this module mutates caller objects: inputs are shallow-normalized and
 
 from __future__ import annotations
 
-import sys
 import typing as t
 from collections.abc import Mapping as ABCMapping
 from collections.abc import Sequence as ABCSequence
 from copy import deepcopy
 from datetime import datetime
-from decimal import Decimal
-from enum import Enum
 from functools import cmp_to_key
 from types import MethodType
 from weakref import WeakKeyDictionary
 
 from .constants.encode_constants import MAX_ENCODING_DEPTH_EXCEEDED, PHASE_AWAIT_CHILD, PHASE_ITERATE, PHASE_START
+
+# Keep the original private helper imports available to callers and tests.
+from .encode_dates import (  # noqa: I101  # pylint: disable=unused-import
+    _MIN_CACHE_SUBTREE_WORK,
+    _CommaDatePrepState,
+    _materialize_open_date_frames,
+    _serialize_cached_dates,
+    _serialize_comma_items_dates,
+    _serialize_nested_dates,
+    _serialize_uncached_dates,
+)
+from .encode_traversal import (  # pylint: disable=unused-import
+    _BRACKETS_GENERATOR,
+    _COMMA_GENERATOR,
+    _INDICES_GENERATOR,
+    _REPEAT_GENERATOR,
+    _bootstrap_cycle_state_from_side_channel,
+    _compute_step_and_check_cycle,
+    _get_max_encode_depth,
+    _identity_key,
+    _linear_chain_fast_path_eligible,
+    _next_path_for_sequence,
+    _pop_current_node,
+    _push_current_node,
+    _sentinel,
+    _try_encode_linear_chain,
+    _try_encode_linear_chain_plain_dict,
+    _uses_legacy_cycle_state,
+)
 from .enums.charset import Charset
 from .enums.format import Format
 from .enums.list_format import ListFormat
@@ -38,7 +63,6 @@ from .models.encode_frame import EncodeFrame
 from .models.encode_options import EncodeOptions
 from .models.key_path_node import KeyPathNode
 from .models.undefined import UNDEFINED, Undefined
-from .models.weak_wrapper import WeakWrapper
 from .utils.encode_utils import EncodeUtils, encoding_comma_items, join_nested_list
 from .utils.js_number import to_js_string
 from .utils.utils import Utils
@@ -217,9 +241,6 @@ dumps = encode  # public alias (parity with `json.dumps` / Node `qs.stringify`)
 
 _MISSING = object()
 
-# Unique placeholder used as a key within the side-channel chain to pass context down traversal frames.
-_sentinel: WeakWrapper = WeakWrapper({})
-
 
 def _get_by_other_key(obj: t.Mapping[t.Any, t.Any], key: t.Any, items: t.Optional[t.Sequence[t.Any]]) -> t.Any:
     """Return the value under a root key that is not a ``str``, or ``_MISSING``.
@@ -233,184 +254,6 @@ def _get_by_other_key(obj: t.Mapping[t.Any, t.Any], key: t.Any, items: t.Optiona
         return obj.get(key, _MISSING)
     except Exception:  # noqa: BLE001  # pylint: disable=broad-exception-caught
         return _MISSING
-
-
-def _get_max_encode_depth(max_depth: t.Optional[int]) -> int:
-    if max_depth is None:
-        return sys.maxsize
-    return max_depth
-
-
-def _identity_key(value: t.Any) -> int:
-    """Return an identity-stable integer key for cycle bookkeeping.
-
-    This helper accepts raw ``id(obj)`` integers and returns them unchanged.
-    For ``WeakWrapper`` values it returns ``id(value.value)``; if the wrapped
-    object is unavailable (``ReferenceError``), it falls back to ``id(value)``.
-
-    Callers should pass object references or ``id(obj)`` values only; arbitrary
-    non-id integers are treated as precomputed identity keys.
-    """
-    if isinstance(value, int):
-        return value
-    if isinstance(value, WeakWrapper):
-        try:
-            return id(value.value)
-        except ReferenceError:
-            return id(value)
-    return id(value)
-
-
-def _bootstrap_cycle_state_from_side_channel(
-    side_channel: WeakKeyDictionary[t.Any, t.Any],
-) -> t.Tuple[CycleState, int]:
-    """
-    Build O(1) ancestry lookup state from an existing side-channel chain.
-
-    Returns:
-        Tuple of (state, current_level), where current_level is the chain length
-        from the current frame to the top-most side-channel mapping.
-    """
-    chain: t.List[WeakKeyDictionary[t.Any, t.Any]] = []
-    tmp_sc: t.Any = side_channel.get(_sentinel)
-    while isinstance(tmp_sc, WeakKeyDictionary):
-        chain.append(tmp_sc)
-        tmp_sc = tmp_sc.get(_sentinel)  # type: ignore[assignment]
-
-    state: CycleState = CycleState()
-    for level, ancestor in enumerate(reversed(chain)):
-        is_top = ancestor.get(_sentinel) is None
-        for key, pos in ancestor.items():
-            if key is _sentinel:
-                continue
-            state.entries.setdefault(_identity_key(key), []).append((level, pos, is_top))
-
-    return state, len(chain)
-
-
-def _compute_step_and_check_cycle(state: CycleState, node_key: t.Any, current_level: int) -> int:
-    """
-    Compute the current cycle-detection "step" and raise on circular reference.
-
-    Semantics intentionally match the legacy side-channel chain scan:
-      * nearest ancestor match wins
-      * raise when ancestor_pos == distance
-      * return 0 when no match or when nearest match is the top-most side-channel
-    """
-    key_id: int = node_key if isinstance(node_key, int) else _identity_key(node_key)
-    entries: t.Optional[t.List[t.Tuple[int, int, bool]]] = state.entries.get(key_id)
-    if not entries:
-        return 0
-
-    ancestor_level, ancestor_pos, is_top = entries[-1]
-    distance = current_level - ancestor_level
-    if ancestor_pos == distance:
-        raise ValueError("Circular reference detected")  # noqa: TRY003
-
-    return 0 if is_top else distance
-
-
-def _push_current_node(state: CycleState, node_key: t.Any, current_level: int, pos: int, is_top: bool) -> None:
-    key_id: int = node_key if isinstance(node_key, int) else _identity_key(node_key)
-    state.entries.setdefault(key_id, []).append((current_level, pos, is_top))
-
-
-def _pop_current_node(state: CycleState, node_key: t.Any) -> None:
-    key_id: int = node_key if isinstance(node_key, int) else _identity_key(node_key)
-    entries: t.Optional[t.List[t.Tuple[int, int, bool]]] = state.entries.get(key_id)
-    if not entries:
-        return
-
-    entries.pop()
-    if not entries:
-        del state.entries[key_id]
-
-
-# A list is remembered once its walk counted this many items, itself included; 128 spares small lists an entry each.
-_MIN_CACHE_SUBTREE_WORK: int = 128
-
-
-class _CommaDatePrepState:
-    """Per-walk identity cache of clean trusted `list`/`tuple` subgraphs during COMMA preparation."""
-
-    __slots__ = ("clean", "cache_disabled")
-
-    def __init__(self) -> None:
-        # Maps id(container) -> container so cached objects stay strongly referenced for the
-        # lifetime of this preparation walk and their id() cannot be recycled.
-        self.clean: t.Dict[int, t.Union[t.List[t.Any], t.Tuple[t.Any, ...]]] = {}
-        self.cache_disabled: bool = False
-
-    def invalidate(self) -> None:
-        """Disable memoisation and release cached references immediately."""
-        self.cache_disabled = True
-        if self.clean:
-            self.clean.clear()
-
-
-def _materialize_open_date_frames(stack: t.List[t.List[t.Any]]) -> None:
-    """Snapshot accepted prefixes and discard the cache fields before resuming uncached."""
-    for open_frame in stack:
-        if open_frame[2] is None:
-            open_frame[2] = list(open_frame[0][: open_frame[4]])
-        del open_frame[4:]
-
-
-def _serialize_uncached_dates(
-    stack: t.List[t.List[t.Any]],
-    active: t.Set[int],
-    serialize_date: t.Union[t.Callable[[datetime], t.Optional[str]], str],
-    last_completed: t.Optional[t.List[t.Any]] = None,
-    pending: t.Optional[t.List[t.Any]] = None,
-) -> t.Union[t.List[t.Any], t.Tuple[t.Any, ...]]:
-    """Finish the walk with live iterators and materialized prefixes after caching is disabled."""
-    list_or_tuple = (list, tuple)
-    source: t.Union[t.List[t.Any], t.Tuple[t.Any, ...]]
-    if last_completed:
-        # Match the original walk: retain the last popped source and entries until the next pop.
-        source, entries = last_completed
-        last_completed.clear()
-    while True:
-        frame = stack[-1]
-        iterator = frame[1]
-        exhausted = False
-        while True:
-            if pending:
-                entry = pending.pop()
-            else:
-                try:
-                    entry = next(iterator)
-                except StopIteration:
-                    exhausted = True
-                    break
-            # Exact datetimes cannot match (list, tuple) or have dynamic __class__.
-            is_exact_date = type(entry) is datetime  # pylint: disable=unidiomatic-typecheck
-            if not is_exact_date and isinstance(entry, list_or_tuple):
-                entry_id = id(entry)
-                if entry_id in active:
-                    frame[2].append("")
-                    frame[3] = True
-                    continue
-                active.add(entry_id)
-                stack.append([entry, iter(entry), [], False])
-                break
-            if is_exact_date or isinstance(entry, datetime):
-                frame[2].append(serialize_date(entry) if callable(serialize_date) else entry.isoformat())
-                frame[3] = True
-            else:
-                frame[2].append(entry)
-        if not exhausted:
-            continue
-        source, _, entries, changed = stack.pop()
-        active.discard(id(source))
-        result: t.Union[t.List[t.Any], t.Tuple[t.Any, ...]] = source
-        if changed:
-            result = tuple(entries) if isinstance(source, tuple) else entries
-        if not stack:
-            return result
-        parent = stack[-1]
-        parent[2].append(result)
-        parent[3] = parent[3] or result is not source
 
 
 # Taken once, so that a replaced `EncodeUtils.encode` counts as a custom encoder.
@@ -461,487 +304,6 @@ def _encode_comma_items(  # pylint: disable=protected-access,unidiomatic-typeche
     finally:
         comma_scope[0] = False
         encoding_comma_items.reset(comma_token)
-
-
-def _serialize_comma_items_dates(
-    comma_items: t.List[t.Any],
-    serialize_date: t.Union[t.Callable[[datetime], t.Optional[str]], str],
-) -> t.List[t.Any]:
-    """Prepare nested dates across top-level comma items with strictly scoped cache lifetime."""
-    state = _CommaDatePrepState()
-    list_or_tuple = (list, tuple)
-    result: t.List[t.Any] = []
-    try:
-        for item in comma_items:
-            item_type = type(item)
-            if item_type is list or item_type is tuple:
-                result.append(_serialize_nested_dates(item, serialize_date, state))
-            elif (
-                item_type is str
-                or item_type is int
-                or item_type is float
-                or item_type is bool
-                or item_type is bytes
-                or item is None
-            ):
-                result.append(item)
-            else:
-                del item_type
-                if not state.cache_disabled:
-                    state.invalidate()
-                if isinstance(item, list_or_tuple):
-                    result.append(_serialize_nested_dates(item, serialize_date, state))
-                else:
-                    result.append(item)
-        return result
-    finally:
-        state.invalidate()
-
-
-def _serialize_cached_dates(
-    stack: t.List[t.List[t.Any]],
-    active: t.Set[int],
-    state: _CommaDatePrepState,
-    last_completed: t.List[t.Any],
-    pending: t.List[t.Any],
-) -> t.Optional[t.Union[t.List[t.Any], t.Tuple[t.Any, ...]]]:
-    """Walk trusted entries until complete or until the stack must resume uncached."""
-    clean = state.clean
-    min_work = _MIN_CACHE_SUBTREE_WORK
-    done: t.Optional[t.List[t.Any]] = None
-    last_reused: t.Optional[t.Union[t.List[t.Any], t.Tuple[t.Any, ...]]] = None
-    while True:
-        frame = stack[-1]
-        entries: t.Optional[t.List[t.Any]] = frame[2]
-        accepted: int = frame[4]
-        work: int = frame[5]
-
-        for entry in frame[1]:
-            entry_type = type(entry)
-            if (
-                entry_type is str
-                or entry_type is int
-                or entry_type is float
-                or entry_type is bool
-                or entry_type is bytes
-                or entry is None
-            ):
-                if entries is not None:
-                    entries.append(entry)
-                accepted += 1
-                work += 1
-                continue
-
-            if entry_type is list or entry_type is tuple:
-                entry_id: int = id(entry)
-                if entry_id in active:
-                    if entries is None:
-                        entries = list(frame[0][:accepted])
-                        frame[2] = entries
-                    entries.append("")
-                    frame[3] = True
-                    accepted += 1
-                    work += 1
-                    continue
-                if clean and entry_id in clean:
-                    if entries is not None:
-                        entries.append(entry)
-                    last_reused = entry
-                    accepted += 1
-                    work += min_work
-                    continue
-                frame[4] = accepted
-                frame[5] = work
-                active.add(entry_id)
-                stack.append([entry, iter(entry), None, False, 0, 1, entry_id])
-                break
-
-            # Snapshot accepted entries and clear cached siblings before dynamic classification
-            # or formatting. Continue with the current entry and the same live iterators.
-            frame[4] = accepted
-            _materialize_open_date_frames(stack)
-            if last_reused is not None:
-                last_completed.extend((last_reused, list(last_reused)))
-            elif done is not None:
-                last_completed.extend((done[0], done[2] if done[2] is not None else list(done[0])))
-            state.invalidate()
-            # Hand off the entry directly so no wrapper iterator retains it across callbacks.
-            pending.append(entry)
-            return None
-        else:
-            done = stack.pop()
-            last_reused = None
-            active.discard(done[6])
-            result: t.Union[t.List[t.Any], t.Tuple[t.Any, ...]] = done[0]
-            if done[3]:
-                done_entries: t.List[t.Any] = done[2]
-                result = tuple(done_entries) if isinstance(done[0], tuple) else done_entries
-            elif work >= min_work:
-                clean[done[6]] = done[0]
-            if not stack:
-                return result
-            parent = stack[-1]
-            parent[5] += work
-            if done[3]:
-                if parent[2] is None:
-                    parent[2] = list(parent[0][: parent[4]])
-                parent[3] = True
-            if parent[2] is not None:
-                parent[2].append(result)
-            parent[4] += 1
-
-
-def _serialize_nested_dates(
-    value: t.Union[t.List[t.Any], t.Tuple[t.Any, ...]],
-    serialize_date: t.Union[t.Callable[[datetime], t.Optional[str]], str],
-    _state: t.Optional[_CommaDatePrepState] = None,
-) -> t.Union[t.List[t.Any], t.Tuple[t.Any, ...]]:
-    """Serialize the dates of a list nested in a comma list, as Node ``qs`` does before the encoder sees it.
-
-    A list that needs no change is returned as it is. A changed one is copied, and there a list that is already being
-    walked (a cycle) is an empty string. The walk is iterative, so nesting depth is not limited by recursion.
-
-    Trusted exact ``list``/``tuple`` subgraphs that finish acyclic, unchanged, and free of user-code interactions are
-    memoised by object identity for the lifetime of the preparation pass only (when subtree work reaches the threshold
-    that amortises dictionary overhead). Any date formatting, untrusted sequence subclass, or non-inert object that
-    requires dynamic ``isinstance`` classification snapshots open prefixes and invalidates the cache immediately so
-    mutations to previously visited siblings or open ancestors are always observed.
-
-    Identity-based reuse assumes process-wide instrumentation (such as CPython audit hooks on ``id``) leaves the input
-    alone. Memoisation changes the number and order of these internal identity operations.
-    """
-    owns_state: bool = _state is None
-    state: _CommaDatePrepState = _CommaDatePrepState() if _state is None else _state
-    clean = state.clean
-    root_id: int = id(value)
-    if root_id in clean:
-        return value
-
-    active: t.Set[int] = {root_id}
-    try:
-        if state.cache_disabled:
-            return _serialize_uncached_dates([[value, iter(value), [], False]], active, serialize_date)
-        # Exact types are required here because subclasses can run code during iteration.
-        if type(value) is not list and type(value) is not tuple:  # pylint: disable=unidiomatic-typecheck
-            state.invalidate()
-            return _serialize_uncached_dates([[value, iter(value), [], False]], active, serialize_date)
-
-        # [source, iterator, entries_or_None, changed, accepted_count, work, source_id]
-        # While caching is enabled, a frame is ineligible exactly when it or a child was changed by a cycle.
-        stack: t.List[t.List[t.Any]] = [[value, iter(value), None, False, 0, 1, root_id]]
-        last_completed: t.List[t.Any] = []
-        pending: t.List[t.Any] = []
-        result = _serialize_cached_dates(stack, active, state, last_completed, pending)
-        if result is not None:
-            return result
-        # The cache-enabled walk has returned, so none of its traversal locals
-        # can keep previously visited objects alive through later callbacks.
-        return _serialize_uncached_dates(stack, active, serialize_date, last_completed, pending)
-    finally:
-        if owns_state:
-            state.invalidate()
-
-
-_INDICES_GENERATOR: t.Callable[[str, t.Optional[str]], str] = ListFormat.INDICES.generator
-_BRACKETS_GENERATOR: t.Callable[[str, t.Optional[str]], str] = ListFormat.BRACKETS.generator
-_REPEAT_GENERATOR: t.Callable[[str, t.Optional[str]], str] = ListFormat.REPEAT.generator
-_COMMA_GENERATOR: t.Callable[[str, t.Optional[str]], str] = ListFormat.COMMA.generator
-
-
-def _uses_legacy_cycle_state(side_channel: WeakKeyDictionary[t.Any, t.Any]) -> bool:
-    return isinstance(side_channel.get(_sentinel), WeakKeyDictionary)
-
-
-def _linear_chain_fast_path_eligible(
-    is_undefined: bool,
-    side_channel: WeakKeyDictionary[t.Any, t.Any],
-    comma_round_trip: t.Optional[bool],
-    comma_compact_nulls: bool,
-    encoder: t.Optional[t.Callable[[t.Any, t.Optional[Charset], t.Optional[Format]], str]],
-    sort: t.Optional[t.Callable[[t.Any, t.Any], int]],
-    filter_: t.Optional[t.Union[t.Callable[[str, t.Any], t.Any], t.Sequence[t.Union[str, int]]]],
-    generate_array_prefix: t.Callable[[str, t.Optional[str]], str],
-    allow_empty_lists: bool,
-    strict_null_handling: bool,
-    skip_nulls: bool,
-    encode_dot_in_keys: bool,
-    allow_dots: bool,
-    encode_values_only: bool,
-) -> bool:
-    # Both linear-chain helpers only model the plain "encode=False nested dict
-    # chain" behavior. Any option that changes container semantics, null
-    # semantics, key syntax, or side-channel handling must fall back.
-    return not (
-        is_undefined
-        or encoder is not None
-        or sort is not None
-        or filter_ is not None
-        or allow_dots
-        or encode_dot_in_keys
-        or encode_values_only
-        or strict_null_handling
-        or skip_nulls
-        or allow_empty_lists
-        or generate_array_prefix is not _INDICES_GENERATOR
-        or bool(comma_round_trip)
-        or comma_compact_nulls
-        or _uses_legacy_cycle_state(side_channel)
-    )
-
-
-def _try_encode_linear_chain_plain_dict(
-    value: t.Any,
-    is_undefined: bool,
-    side_channel: WeakKeyDictionary[t.Any, t.Any],
-    prefix: t.Optional[str],
-    comma_round_trip: t.Optional[bool],
-    comma_compact_nulls: bool,
-    encoder: t.Optional[t.Callable[[t.Any, t.Optional[Charset], t.Optional[Format]], str]],
-    serialize_date: t.Union[t.Callable[[datetime], t.Optional[str]], str],
-    sort: t.Optional[t.Callable[[t.Any, t.Any], int]],
-    filter_: t.Optional[t.Union[t.Callable[[str, t.Any], t.Any], t.Sequence[t.Union[str, int]]]],
-    formatter: t.Optional[t.Callable[[str], str]],
-    format: Format,
-    generate_array_prefix: t.Callable[[str, t.Optional[str]], str],
-    allow_empty_lists: bool,
-    strict_null_handling: bool,
-    skip_nulls: bool,
-    encode_dot_in_keys: bool,
-    allow_dots: bool,
-    encode_values_only: bool,
-    add_query_prefix: bool,
-    _depth: int,
-    _max_depth: t.Optional[int],
-) -> t.Optional[t.List[str]]:
-    # This is the narrowest CPython fast path in the encoder: it only handles a
-    # deep chain of plain `dict` instances under the benchmark-friendly
-    # `encode=False` configuration. The payoff is that we can stay on exact
-    # `dict` operations and a simple parts list instead of touching any of the
-    # generic container/option machinery.
-    if not _linear_chain_fast_path_eligible(
-        is_undefined=is_undefined,
-        side_channel=side_channel,
-        comma_round_trip=comma_round_trip,
-        comma_compact_nulls=comma_compact_nulls,
-        encoder=encoder,
-        sort=sort,
-        filter_=filter_,
-        generate_array_prefix=generate_array_prefix,
-        allow_empty_lists=allow_empty_lists,
-        strict_null_handling=strict_null_handling,
-        skip_nulls=skip_nulls,
-        encode_dot_in_keys=encode_dot_in_keys,
-        allow_dots=allow_dots,
-        encode_values_only=encode_values_only,
-    ):
-        return None
-
-    current: t.Any = value
-    if type(current) is not dict:  # pylint: disable=unidiomatic-typecheck
-        return None
-
-    current_depth: int = _depth
-    max_depth: int = _get_max_encode_depth(_max_depth)
-    formatter_fn: t.Callable[[str], str] = formatter if formatter is not None else format.formatter
-    prefix_value: str = prefix if prefix is not None else ("?" if add_query_prefix else "")
-    path_parts: t.List[str] = [prefix_value]
-    # Match the generic walker so bounded cyclic payloads still let `max_depth`
-    # win before the eventual cycle error on the same shapes.
-    cycle_state: CycleState = CycleState()
-    root_level: int = _depth
-
-    while True:
-        if current_depth > max_depth:
-            raise ValueError(MAX_ENCODING_DEPTH_EXCEEDED)
-
-        current_type = type(current)
-        if current_type is dict:  # pylint: disable=unidiomatic-typecheck
-            # Exact-type checks are intentional here: dict subclasses frequently
-            # override behavior, so they are routed to the broader linear helper.
-            current_dict = t.cast(t.Dict[t.Any, t.Any], current)
-            current_id = id(current_dict)
-            step = _compute_step_and_check_cycle(cycle_state, current_id, current_depth)
-
-            if len(current_dict) != 1:
-                return None
-
-            _push_current_node(cycle_state, current_id, current_depth, step, current_depth == root_level)
-            raw_key, current = next(iter(current_dict.items()))
-            path_parts.extend(("[", to_js_string(raw_key), "]"))
-            current_depth += 1
-            continue
-
-        if current is None:
-            path: str = formatter_fn("".join(path_parts))
-            return [f"{path}="]
-
-        if current_type is bool:
-            value_str: str = "true" if current else "false"
-            path = formatter_fn("".join(path_parts))
-            return [f"{path}={formatter_fn(value_str)}"]
-
-        if current_type is bytes:
-            path = formatter_fn("".join(path_parts))
-            return [f"{path}={formatter_fn(str(current))}"]
-
-        if current_type is datetime:
-            date_value: datetime = t.cast(datetime, current)
-            current = serialize_date(date_value) if callable(serialize_date) else date_value.isoformat()
-            continue
-
-        if current_type in (str, int, float):
-            path = formatter_fn("".join(path_parts))
-            return [f"{path}={formatter_fn(to_js_string(current))}"]
-
-        if isinstance(current, (Decimal, Enum)):
-            path = formatter_fn("".join(path_parts))
-            return [f"{path}={formatter_fn(to_js_string(current))}"]
-
-        return None
-
-
-def _try_encode_linear_chain(
-    value: t.Any,
-    is_undefined: bool,
-    side_channel: WeakKeyDictionary[t.Any, t.Any],
-    prefix: t.Optional[str],
-    comma_round_trip: t.Optional[bool],
-    comma_compact_nulls: bool,
-    encoder: t.Optional[t.Callable[[t.Any, t.Optional[Charset], t.Optional[Format]], str]],
-    serialize_date: t.Union[t.Callable[[datetime], t.Optional[str]], str],
-    sort: t.Optional[t.Callable[[t.Any, t.Any], int]],
-    filter_: t.Optional[t.Union[t.Callable[[str, t.Any], t.Any], t.Sequence[t.Union[str, int]]]],
-    formatter: t.Optional[t.Callable[[str], str]],
-    format: Format,
-    generate_array_prefix: t.Callable[[str, t.Optional[str]], str],
-    allow_empty_lists: bool,
-    strict_null_handling: bool,
-    skip_nulls: bool,
-    encode_dot_in_keys: bool,
-    allow_dots: bool,
-    encode_values_only: bool,
-    add_query_prefix: bool,
-    _depth: int,
-    _max_depth: t.Optional[int],
-) -> t.Optional[t.List[str]]:
-    # Broader linear helper used after the plain-dict specialization above.
-    # This still optimizes the single-key mapping chain case, but accepts
-    # generic mappings and therefore keeps a few more guardrails/fallbacks.
-    if not _linear_chain_fast_path_eligible(
-        is_undefined=is_undefined,
-        side_channel=side_channel,
-        comma_round_trip=comma_round_trip,
-        comma_compact_nulls=comma_compact_nulls,
-        encoder=encoder,
-        sort=sort,
-        filter_=filter_,
-        generate_array_prefix=generate_array_prefix,
-        allow_empty_lists=allow_empty_lists,
-        strict_null_handling=strict_null_handling,
-        skip_nulls=skip_nulls,
-        encode_dot_in_keys=encode_dot_in_keys,
-        allow_dots=allow_dots,
-        encode_values_only=encode_values_only,
-    ):
-        return None
-
-    current: t.Any = value
-    if type(current) is not dict and not isinstance(current, ABCMapping):  # pylint: disable=unidiomatic-typecheck
-        return None
-
-    current_depth: int = _depth
-    max_depth: int = _get_max_encode_depth(_max_depth)
-    formatter_fn: t.Callable[[str], str] = formatter if formatter is not None else format.formatter
-    prefix_value: str = prefix if prefix is not None else ("?" if add_query_prefix else "")
-    path_segments: t.List[str] = []
-    # Match the generic walker so bounded cyclic payloads still let `max_depth`
-    # win before the eventual cycle error on the same shapes.
-    cycle_state: CycleState = CycleState()
-    root_level: int = _depth
-
-    while True:
-        if current_depth > max_depth:
-            raise ValueError(MAX_ENCODING_DEPTH_EXCEEDED)
-
-        current_type = type(current)
-
-        if current is None:
-            path: str = prefix_value + "".join(path_segments)
-            return [f"{formatter_fn(path)}="]
-
-        if current_type is bool:
-            value_str: str = "true" if current else "false"
-            path = prefix_value + "".join(path_segments)
-            return [f"{formatter_fn(path)}={formatter_fn(value_str)}"]
-
-        if current_type is bytes:
-            value_str = str(current)
-            path = prefix_value + "".join(path_segments)
-            return [f"{formatter_fn(path)}={formatter_fn(value_str)}"]
-
-        if current_type is datetime:
-            date_value: datetime = t.cast(datetime, current)
-            current = serialize_date(date_value) if callable(serialize_date) else date_value.isoformat()
-            continue
-
-        if current_type in (str, int, float):
-            value_str = to_js_string(current)
-            path = prefix_value + "".join(path_segments)
-            return [f"{formatter_fn(path)}={formatter_fn(value_str)}"]
-
-        if isinstance(current, (Decimal, Enum)):
-            value_str = to_js_string(current)
-            path = prefix_value + "".join(path_segments)
-            return [f"{formatter_fn(path)}={formatter_fn(value_str)}"]
-
-        mapping: t.Mapping[t.Any, t.Any]
-        if type(current) is dict:  # pylint: disable=unidiomatic-typecheck
-            mapping = current
-        elif isinstance(current, ABCMapping):
-            mapping = current
-        else:
-            return None
-
-        current_id: int = id(mapping)
-        step: int = _compute_step_and_check_cycle(cycle_state, current_id, current_depth)
-
-        if len(mapping) != 1:
-            return None
-
-        try:
-            raw_key, current = next(iter(mapping.items()))
-        except StopIteration:
-            return None
-
-        _push_current_node(cycle_state, current_id, current_depth, step, current_depth == root_level)
-        path_segments.append(f"[{to_js_string(raw_key)}]")
-        current_depth += 1
-
-
-def _next_path_for_sequence(
-    path: KeyPathNode,
-    generator: t.Callable[[str, t.Optional[str]], str],
-    encoded_key: str,
-    bracket_segment: t.Optional[t.Callable[[str], str]] = None,
-) -> KeyPathNode:
-    if generator is _INDICES_GENERATOR:
-        segment = bracket_segment(encoded_key) if bracket_segment is not None else f"[{encoded_key}]"
-        return path.append(segment)
-    if generator is _BRACKETS_GENERATOR:
-        return path.append("[]")
-    if generator is _REPEAT_GENERATOR or generator is _COMMA_GENERATOR:
-        return path
-
-    parent: str = path.materialize()
-    child: str = generator(parent, encoded_key)
-    if child.startswith(parent):
-        return path.append(child[len(parent) :])
-
-    # Deliberate fallback for custom generators: a non-prefixed child string is
-    # treated as a fully materialized root path, so ancestor linkage is dropped.
-    # Downstream materialize()/as_dot_encoded() calls then operate on this new
-    # root only. Custom generators should prefix with `parent` to preserve ancestry.
-    return KeyPathNode.from_materialized(child)
 
 
 def _encode(

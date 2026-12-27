@@ -1,8 +1,8 @@
 """
 Internal helpers for :meth:`qs_codec.utils.utils.Utils.merge` and :meth:`~qs_codec.utils.utils.Utils.combine`.
 
-They hold the list-limit, overflow-mapping and strict-merge conflict rules so that ``utils.py`` keeps the merge state
-machine itself. Nothing here is public API.
+They hold the list-limit, overflow-mapping and strict-merge conflict rules used by ``merge_engine.py`` and
+``Utils.combine``. Nothing here is public API.
 """
 
 import copy
