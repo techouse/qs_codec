@@ -34,7 +34,7 @@ class TestEncode:
 
     def test_circular_reference_at_different_position(self) -> None:
         # Create a structure where a circular reference is detected at a different position
-        # than the current step, which should trigger lines 152-155 and 157 in encode.py
+        # than the current step in encode_traversal.py
         a: t.Dict[str, t.Any] = {}
         b: t.Dict[str, t.Any] = {"a": a}
         c: t.Dict[str, t.Any] = {"b": b}
@@ -70,7 +70,7 @@ class TestEncode:
 
     def test_exception_in_getitem(self) -> None:
         # Test that the code handles exceptions when accessing object properties
-        # This should trigger the try-except block in lines 242-246 of encode.py
+        # via the try-except fallback in encode_traversal.py
 
         class BrokenObject:
             def __getitem__(self, key):

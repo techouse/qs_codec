@@ -253,9 +253,7 @@ class TestListLimit:
             )
 
     def test_current_list_length_calculation(self) -> None:
-        # Test for line 166 in decode.py
-        # This test creates a scenario where the current list length is calculated
-        # when a parent key is found in a list
+        # Verify current list length calculation when a parent key is found in a list
 
         # Create a query string with a nested array
         query = "a[0][]=1&a[0][]=2&a[0][]=3"
