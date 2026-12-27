@@ -1,0 +1,755 @@
+<!DOCTYPE html>
+
+<html lang="en" data-content_root="../../">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>qs_codec.decode &#8212; qs-codec 2.0.0 documentation</title>
+    <link rel="stylesheet" type="text/css" href="../../_static/pygments.css?v=5ecbeea2" />
+    <link rel="stylesheet" type="text/css" href="../../_static/basic.css?v=b08954a9" />
+    <link rel="stylesheet" type="text/css" href="../../_static/alabaster.css?v=27fed22d" />
+    <script src="../../_static/documentation_options.js?v=51b770b3"></script>
+    <script src="../../_static/doctools.js?v=fd6eb6e6"></script>
+    <script src="../../_static/sphinx_highlight.js?v=6ffebe34"></script>
+    <link rel="index" title="Index" href="../../genindex.html" />
+    <link rel="search" title="Search" href="../../search.html" />
+   
+  <link rel="stylesheet" href="../../_static/custom.css" type="text/css" />
+  
+
+  
+  
+
+  </head><body>
+  
+
+    <div class="document">
+      <div class="documentwrapper">
+        <div class="bodywrapper">
+          
+
+          <div class="body" role="main">
+            
+  <h1>Source code for qs_codec.decode</h1><div class="highlight"><pre>
+<span></span><span class="sd">"""Query string **decoder** (a.k.a. parser) with feature parity to the Node.js `qs` package.</span>
+
+<span class="sd">Highlights</span>
+<span class="sd">----------</span>
+<span class="sd">- Accepts either a raw query string or a pre-tokenized mapping (mirrors `qs.parse`).</span>
+<span class="sd">- Supports RFC 3986 / 1738 percent-decoding via `DecodeOptions.decoder`.</span>
+<span class="sd">- Handles bracket notation, indices, dotted keys (opt-in), and duplicate keys strategies.</span>
+<span class="sd">- Respects list parsing limits, depth limits, and charset sentinels (`utf8=%E2%9C%93` / `utf8=%26%2310003%3B`).</span>
+<span class="sd">- Returns plain `dict` / `list` containers and never mutates the caller’s input.</span>
+
+<span class="sd">This module intentionally keeps the control flow close to the original reference implementation</span>
+<span class="sd">so that behavior across ports stays predictable and easy to verify with shared test vectors.</span>
+<span class="sd">"""</span>
+
+<span class="kn">from</span><span class="w"> </span><span class="nn">__future__</span><span class="w"> </span><span class="kn">import</span> <span class="n">annotations</span>
+
+<span class="kn">import</span><span class="w"> </span><span class="nn">re</span>
+<span class="kn">import</span><span class="w"> </span><span class="nn">typing</span><span class="w"> </span><span class="k">as</span><span class="w"> </span><span class="nn">t</span>
+<span class="kn">from</span><span class="w"> </span><span class="nn">collections.abc</span><span class="w"> </span><span class="kn">import</span> <span class="n">Mapping</span>
+<span class="kn">from</span><span class="w"> </span><span class="nn">math</span><span class="w"> </span><span class="kn">import</span> <span class="n">isinf</span><span class="p">,</span> <span class="n">isnan</span>
+
+<span class="kn">from</span><span class="w"> </span><span class="nn">.decode_keys</span><span class="w"> </span><span class="kn">import</span> <span class="p">(</span>
+    <span class="n">_fold_bracket_spellings</span><span class="p">,</span>
+    <span class="n">_list_limit_exceeded_message</span><span class="p">,</span>
+    <span class="n">_parse_array_value</span><span class="p">,</span>
+    <span class="n">_parse_keys</span><span class="p">,</span>
+    <span class="n">_scan_structured_keys</span><span class="p">,</span>
+<span class="p">)</span>
+<span class="kn">from</span><span class="w"> </span><span class="nn">.enums.charset</span><span class="w"> </span><span class="kn">import</span> <span class="n">Charset</span>
+<span class="kn">from</span><span class="w"> </span><span class="nn">.enums.decode_kind</span><span class="w"> </span><span class="kn">import</span> <span class="n">DecodeKind</span>
+<span class="kn">from</span><span class="w"> </span><span class="nn">.enums.duplicates</span><span class="w"> </span><span class="kn">import</span> <span class="n">Duplicates</span>
+<span class="kn">from</span><span class="w"> </span><span class="nn">.enums.sentinel</span><span class="w"> </span><span class="kn">import</span> <span class="n">Sentinel</span>
+<span class="kn">from</span><span class="w"> </span><span class="nn">.models.decode_options</span><span class="w"> </span><span class="kn">import</span> <span class="n">DecodeOptions</span>
+<span class="kn">from</span><span class="w"> </span><span class="nn">.models.overflow_dict</span><span class="w"> </span><span class="kn">import</span> <span class="n">CommaOverflowDict</span><span class="p">,</span> <span class="n">ConflictDict</span><span class="p">,</span> <span class="n">ConflictList</span><span class="p">,</span> <span class="n">OverflowDict</span><span class="p">,</span> <span class="n">parse_canonical_index</span>
+<span class="kn">from</span><span class="w"> </span><span class="nn">.models.structured_key_scan</span><span class="w"> </span><span class="kn">import</span> <span class="n">StructuredKeyScan</span>
+<span class="kn">from</span><span class="w"> </span><span class="nn">.utils.decode_utils</span><span class="w"> </span><span class="kn">import</span> <span class="n">DecodeUtils</span>
+<span class="kn">from</span><span class="w"> </span><span class="nn">.utils.merge_support</span><span class="w"> </span><span class="kn">import</span> <span class="n">CONTAINER_INPUT_TYPES</span><span class="p">,</span> <span class="n">MergeBudget</span><span class="p">,</span> <span class="n">SparseList</span>
+<span class="kn">from</span><span class="w"> </span><span class="nn">.utils.utils</span><span class="w"> </span><span class="kn">import</span> <span class="n">Utils</span>
+
+<span class="c1"># Percent escapes are case-insensitive, so the sentinels are compared lower-cased.</span>
+<span class="n">_CHARSET_SENTINEL</span><span class="p">:</span> <span class="nb">str</span> <span class="o">=</span> <span class="n">Sentinel</span><span class="o">.</span><span class="n">CHARSET</span><span class="o">.</span><span class="n">encoded</span><span class="o">.</span><span class="n">lower</span><span class="p">()</span>
+<span class="n">_ISO_SENTINEL</span><span class="p">:</span> <span class="nb">str</span> <span class="o">=</span> <span class="n">Sentinel</span><span class="o">.</span><span class="n">ISO</span><span class="o">.</span><span class="n">encoded</span><span class="o">.</span><span class="n">lower</span><span class="p">()</span>
+<span class="n">_MAX_JS_ARRAY_INDEX</span><span class="p">:</span> <span class="nb">int</span> <span class="o">=</span> <span class="mi">4_294_967_294</span>  <span class="c1"># 2^32 - 2</span>
+
+
+<span class="k">def</span><span class="w"> </span><span class="nf">_js_ordered_items</span><span class="p">(</span><span class="n">mapping</span><span class="p">:</span> <span class="n">t</span><span class="o">.</span><span class="n">Mapping</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="n">t</span><span class="o">.</span><span class="n">Any</span><span class="p">])</span> <span class="o">-&gt;</span> <span class="n">t</span><span class="o">.</span><span class="n">List</span><span class="p">[</span><span class="n">t</span><span class="o">.</span><span class="n">Tuple</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="n">t</span><span class="o">.</span><span class="n">Any</span><span class="p">]]:</span>
+<span class="w">    </span><span class="sd">"""Return mapping items in JS ``Object.keys`` order: array indices ``0..2^32-2`` ascending, then insertion order."""</span>
+    <span class="n">indexed</span><span class="p">:</span> <span class="n">t</span><span class="o">.</span><span class="n">List</span><span class="p">[</span><span class="n">t</span><span class="o">.</span><span class="n">Tuple</span><span class="p">[</span><span class="nb">int</span><span class="p">,</span> <span class="nb">str</span><span class="p">,</span> <span class="n">t</span><span class="o">.</span><span class="n">Any</span><span class="p">]]</span> <span class="o">=</span> <span class="p">[]</span>
+    <span class="n">others</span><span class="p">:</span> <span class="n">t</span><span class="o">.</span><span class="n">List</span><span class="p">[</span><span class="n">t</span><span class="o">.</span><span class="n">Tuple</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="n">t</span><span class="o">.</span><span class="n">Any</span><span class="p">]]</span> <span class="o">=</span> <span class="p">[]</span>
+    <span class="n">ordered</span><span class="p">:</span> <span class="nb">bool</span> <span class="o">=</span> <span class="kc">True</span>
+    <span class="n">previous</span><span class="p">:</span> <span class="nb">int</span> <span class="o">=</span> <span class="mi">0</span>
+
+    <span class="k">for</span> <span class="n">key</span><span class="p">,</span> <span class="n">val</span> <span class="ow">in</span> <span class="n">mapping</span><span class="o">.</span><span class="n">items</span><span class="p">():</span>
+        <span class="n">index</span><span class="p">:</span> <span class="n">t</span><span class="o">.</span><span class="n">Optional</span><span class="p">[</span><span class="nb">int</span><span class="p">]</span> <span class="o">=</span> <span class="n">parse_canonical_index</span><span class="p">(</span><span class="n">key</span><span class="p">)</span>
+        <span class="k">if</span> <span class="n">index</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span> <span class="ow">and</span> <span class="n">index</span> <span class="o">&lt;=</span> <span class="n">_MAX_JS_ARRAY_INDEX</span><span class="p">:</span>
+            <span class="k">if</span> <span class="n">others</span> <span class="ow">or</span> <span class="p">(</span><span class="n">indexed</span> <span class="ow">and</span> <span class="n">index</span> <span class="o">&lt;</span> <span class="n">previous</span><span class="p">):</span>
+                <span class="n">ordered</span> <span class="o">=</span> <span class="kc">False</span>
+            <span class="n">previous</span> <span class="o">=</span> <span class="n">index</span>
+            <span class="n">indexed</span><span class="o">.</span><span class="n">append</span><span class="p">((</span><span class="n">index</span><span class="p">,</span> <span class="n">key</span><span class="p">,</span> <span class="n">val</span><span class="p">))</span>
+        <span class="k">else</span><span class="p">:</span>
+            <span class="n">others</span><span class="o">.</span><span class="n">append</span><span class="p">((</span><span class="n">key</span><span class="p">,</span> <span class="n">val</span><span class="p">))</span>
+
+    <span class="k">if</span> <span class="ow">not</span> <span class="n">indexed</span><span class="p">:</span>
+        <span class="k">return</span> <span class="n">others</span>
+    <span class="k">if</span> <span class="ow">not</span> <span class="n">ordered</span><span class="p">:</span>
+        <span class="n">indexed</span><span class="o">.</span><span class="n">sort</span><span class="p">(</span><span class="n">key</span><span class="o">=</span><span class="k">lambda</span> <span class="n">item</span><span class="p">:</span> <span class="n">item</span><span class="p">[</span><span class="mi">0</span><span class="p">])</span>
+    <span class="k">return</span> <span class="p">[(</span><span class="n">key</span><span class="p">,</span> <span class="n">val</span><span class="p">)</span> <span class="k">for</span> <span class="n">_</span><span class="p">,</span> <span class="n">key</span><span class="p">,</span> <span class="n">val</span> <span class="ow">in</span> <span class="n">indexed</span><span class="p">]</span> <span class="o">+</span> <span class="n">others</span>
+
+
+<span class="k">def</span><span class="w"> </span><span class="nf">_alloc_copy_shell</span><span class="p">(</span><span class="n">src</span><span class="p">:</span> <span class="n">t</span><span class="o">.</span><span class="n">Any</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">t</span><span class="o">.</span><span class="n">Any</span><span class="p">:</span>
+<span class="w">    </span><span class="sd">"""Allocate an empty detached container shell matching ``src``'s merge/overflow kind."""</span>
+    <span class="k">if</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">src</span><span class="p">,</span> <span class="n">OverflowDict</span><span class="p">):</span>
+        <span class="k">return</span> <span class="n">src</span><span class="o">.</span><span class="vm">__class__</span><span class="p">(</span><span class="n">max_index</span><span class="o">=</span><span class="n">src</span><span class="o">.</span><span class="n">max_index</span><span class="p">,</span> <span class="n">named</span><span class="o">=</span><span class="n">src</span><span class="o">.</span><span class="n">named</span><span class="p">)</span>
+    <span class="k">if</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">src</span><span class="p">,</span> <span class="n">ConflictDict</span><span class="p">):</span>
+        <span class="k">return</span> <span class="n">ConflictDict</span><span class="p">(</span><span class="n">max_index</span><span class="o">=</span><span class="n">src</span><span class="o">.</span><span class="n">max_index</span><span class="p">)</span>
+    <span class="k">if</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">src</span><span class="p">,</span> <span class="n">Mapping</span><span class="p">):</span>
+        <span class="k">return</span> <span class="p">{}</span>
+    <span class="k">if</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">src</span><span class="p">,</span> <span class="n">ConflictList</span><span class="p">):</span>
+        <span class="k">return</span> <span class="n">ConflictList</span><span class="p">()</span>
+    <span class="k">return</span> <span class="p">[]</span>
+
+
+<span class="k">def</span><span class="w"> </span><span class="nf">_resolve_copy_value</span><span class="p">(</span>
+    <span class="n">root_val</span><span class="p">:</span> <span class="n">t</span><span class="o">.</span><span class="n">Any</span><span class="p">,</span>
+    <span class="n">memo</span><span class="p">:</span> <span class="n">t</span><span class="o">.</span><span class="n">Dict</span><span class="p">[</span><span class="nb">int</span><span class="p">,</span> <span class="n">t</span><span class="o">.</span><span class="n">Any</span><span class="p">],</span>
+    <span class="n">keepalive</span><span class="p">:</span> <span class="n">t</span><span class="o">.</span><span class="n">List</span><span class="p">[</span><span class="n">t</span><span class="o">.</span><span class="n">Any</span><span class="p">],</span>
+    <span class="n">pending_mutables</span><span class="p">:</span> <span class="n">t</span><span class="o">.</span><span class="n">List</span><span class="p">[</span><span class="n">t</span><span class="o">.</span><span class="n">Tuple</span><span class="p">[</span><span class="n">t</span><span class="o">.</span><span class="n">Any</span><span class="p">,</span> <span class="n">t</span><span class="o">.</span><span class="n">Any</span><span class="p">]],</span>
+    <span class="n">budget</span><span class="p">:</span> <span class="n">MergeBudget</span><span class="p">,</span>
+<span class="p">)</span> <span class="o">-&gt;</span> <span class="n">t</span><span class="o">.</span><span class="n">Any</span><span class="p">:</span>
+<span class="w">    </span><span class="sd">"""Resolve a copied value iteratively, preserving tuples and cycles through mutable shells."""</span>
+    <span class="k">if</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">root_val</span><span class="p">,</span> <span class="p">(</span><span class="n">Mapping</span><span class="p">,</span> <span class="nb">list</span><span class="p">)):</span>
+        <span class="n">obj_id</span><span class="p">:</span> <span class="nb">int</span> <span class="o">=</span> <span class="nb">id</span><span class="p">(</span><span class="n">root_val</span><span class="p">)</span>
+        <span class="k">if</span> <span class="n">obj_id</span> <span class="ow">in</span> <span class="n">memo</span><span class="p">:</span>
+            <span class="n">budget</span><span class="o">.</span><span class="n">shared</span> <span class="o">=</span> <span class="kc">True</span>
+        <span class="k">else</span><span class="p">:</span>
+            <span class="n">shell</span><span class="p">:</span> <span class="n">t</span><span class="o">.</span><span class="n">Any</span> <span class="o">=</span> <span class="n">_alloc_copy_shell</span><span class="p">(</span><span class="n">root_val</span><span class="p">)</span>
+            <span class="n">memo</span><span class="p">[</span><span class="n">obj_id</span><span class="p">]</span> <span class="o">=</span> <span class="n">shell</span>
+            <span class="n">keepalive</span><span class="o">.</span><span class="n">append</span><span class="p">(</span><span class="n">root_val</span><span class="p">)</span>
+            <span class="n">pending_mutables</span><span class="o">.</span><span class="n">append</span><span class="p">((</span><span class="n">root_val</span><span class="p">,</span> <span class="n">shell</span><span class="p">))</span>
+        <span class="k">return</span> <span class="n">memo</span><span class="p">[</span><span class="n">obj_id</span><span class="p">]</span>
+
+    <span class="k">if</span> <span class="ow">not</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">root_val</span><span class="p">,</span> <span class="nb">tuple</span><span class="p">):</span>
+        <span class="k">return</span> <span class="n">root_val</span>
+
+    <span class="n">root_id</span><span class="p">:</span> <span class="nb">int</span> <span class="o">=</span> <span class="nb">id</span><span class="p">(</span><span class="n">root_val</span><span class="p">)</span>
+    <span class="k">if</span> <span class="n">root_id</span> <span class="ow">in</span> <span class="n">memo</span><span class="p">:</span>
+        <span class="n">budget</span><span class="o">.</span><span class="n">shared</span> <span class="o">=</span> <span class="kc">True</span>
+        <span class="k">return</span> <span class="n">memo</span><span class="p">[</span><span class="n">root_id</span><span class="p">]</span>
+
+    <span class="n">tuple_stack</span><span class="p">:</span> <span class="n">t</span><span class="o">.</span><span class="n">List</span><span class="p">[</span><span class="n">t</span><span class="o">.</span><span class="n">Tuple</span><span class="p">[</span><span class="n">t</span><span class="o">.</span><span class="n">Tuple</span><span class="p">[</span><span class="n">t</span><span class="o">.</span><span class="n">Any</span><span class="p">,</span> <span class="o">...</span><span class="p">],</span> <span class="nb">bool</span><span class="p">]]</span> <span class="o">=</span> <span class="p">[(</span><span class="n">root_val</span><span class="p">,</span> <span class="kc">False</span><span class="p">)]</span>
+    <span class="k">while</span> <span class="n">tuple_stack</span><span class="p">:</span>
+        <span class="n">cur_tuple</span><span class="p">,</span> <span class="n">expanded</span> <span class="o">=</span> <span class="n">tuple_stack</span><span class="o">.</span><span class="n">pop</span><span class="p">()</span>
+        <span class="n">cur_id</span><span class="p">:</span> <span class="nb">int</span> <span class="o">=</span> <span class="nb">id</span><span class="p">(</span><span class="n">cur_tuple</span><span class="p">)</span>
+        <span class="k">if</span> <span class="n">cur_id</span> <span class="ow">in</span> <span class="n">memo</span><span class="p">:</span>
+            <span class="n">budget</span><span class="o">.</span><span class="n">shared</span> <span class="o">=</span> <span class="kc">True</span>
+            <span class="k">continue</span>
+        <span class="k">if</span> <span class="n">expanded</span><span class="p">:</span>
+            <span class="n">budget</span><span class="o">.</span><span class="n">entries</span> <span class="o">+=</span> <span class="nb">len</span><span class="p">(</span><span class="n">cur_tuple</span><span class="p">)</span>
+            <span class="n">memo</span><span class="p">[</span><span class="n">cur_id</span><span class="p">]</span> <span class="o">=</span> <span class="nb">tuple</span><span class="p">(</span>
+                <span class="n">memo</span><span class="p">[</span><span class="nb">id</span><span class="p">(</span><span class="n">item</span><span class="p">)]</span> <span class="k">if</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">item</span><span class="p">,</span> <span class="p">(</span><span class="n">Mapping</span><span class="p">,</span> <span class="nb">list</span><span class="p">,</span> <span class="nb">tuple</span><span class="p">))</span> <span class="k">else</span> <span class="n">item</span> <span class="k">for</span> <span class="n">item</span> <span class="ow">in</span> <span class="n">cur_tuple</span>
+            <span class="p">)</span>
+            <span class="n">keepalive</span><span class="o">.</span><span class="n">append</span><span class="p">(</span><span class="n">cur_tuple</span><span class="p">)</span>
+            <span class="k">continue</span>
+        <span class="n">tuple_stack</span><span class="o">.</span><span class="n">append</span><span class="p">((</span><span class="n">cur_tuple</span><span class="p">,</span> <span class="kc">True</span><span class="p">))</span>
+        <span class="k">for</span> <span class="n">item</span> <span class="ow">in</span> <span class="n">cur_tuple</span><span class="p">:</span>
+            <span class="k">if</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">item</span><span class="p">,</span> <span class="p">(</span><span class="n">Mapping</span><span class="p">,</span> <span class="nb">list</span><span class="p">)):</span>
+                <span class="n">item_id</span><span class="p">:</span> <span class="nb">int</span> <span class="o">=</span> <span class="nb">id</span><span class="p">(</span><span class="n">item</span><span class="p">)</span>
+                <span class="k">if</span> <span class="n">item_id</span> <span class="ow">in</span> <span class="n">memo</span><span class="p">:</span>
+                    <span class="n">budget</span><span class="o">.</span><span class="n">shared</span> <span class="o">=</span> <span class="kc">True</span>
+                <span class="k">else</span><span class="p">:</span>
+                    <span class="n">item_shell</span><span class="p">:</span> <span class="n">t</span><span class="o">.</span><span class="n">Any</span> <span class="o">=</span> <span class="n">_alloc_copy_shell</span><span class="p">(</span><span class="n">item</span><span class="p">)</span>
+                    <span class="n">memo</span><span class="p">[</span><span class="n">item_id</span><span class="p">]</span> <span class="o">=</span> <span class="n">item_shell</span>
+                    <span class="n">keepalive</span><span class="o">.</span><span class="n">append</span><span class="p">(</span><span class="n">item</span><span class="p">)</span>
+                    <span class="n">pending_mutables</span><span class="o">.</span><span class="n">append</span><span class="p">((</span><span class="n">item</span><span class="p">,</span> <span class="n">item_shell</span><span class="p">))</span>
+            <span class="k">elif</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">item</span><span class="p">,</span> <span class="nb">tuple</span><span class="p">):</span>
+                <span class="k">if</span> <span class="nb">id</span><span class="p">(</span><span class="n">item</span><span class="p">)</span> <span class="ow">in</span> <span class="n">memo</span><span class="p">:</span>
+                    <span class="n">budget</span><span class="o">.</span><span class="n">shared</span> <span class="o">=</span> <span class="kc">True</span>
+                <span class="k">else</span><span class="p">:</span>
+                    <span class="n">tuple_stack</span><span class="o">.</span><span class="n">append</span><span class="p">((</span><span class="n">item</span><span class="p">,</span> <span class="kc">False</span><span class="p">))</span>
+
+    <span class="k">return</span> <span class="n">memo</span><span class="p">[</span><span class="n">root_id</span><span class="p">]</span>
+
+
+<span class="k">def</span><span class="w"> </span><span class="nf">_copy_input</span><span class="p">(</span><span class="n">mapping</span><span class="p">:</span> <span class="n">t</span><span class="o">.</span><span class="n">Mapping</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="n">t</span><span class="o">.</span><span class="n">Any</span><span class="p">],</span> <span class="n">budget</span><span class="p">:</span> <span class="n">MergeBudget</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">t</span><span class="o">.</span><span class="n">Dict</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="n">t</span><span class="o">.</span><span class="n">Any</span><span class="p">]:</span>
+<span class="w">    </span><span class="sd">"""Iteratively copy structured caller input so ``merge`` and ``compact`` never mutate it.</span>
+
+<span class="sd">    Copies every ``Mapping`` to a fresh ``dict`` (preserving ``OverflowDict``/``CommaOverflowDict``</span>
+<span class="sd">    and ``ConflictDict`` metadata), every ``list`` to a fresh ``list`` (preserving ``ConflictList``),</span>
+<span class="sd">    and every ``tuple`` to a fresh ``tuple`` with copied elements. Shared references and cycles</span>
+<span class="sd">    (including cycles passing through tuples) are preserved; opaque objects are kept by reference.</span>
+<span class="sd">    ``budget`` learns whether a container is met a second time and how many entries there are.</span>
+<span class="sd">    """</span>
+    <span class="n">result</span><span class="p">:</span> <span class="n">t</span><span class="o">.</span><span class="n">Dict</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="n">t</span><span class="o">.</span><span class="n">Any</span><span class="p">]</span> <span class="o">=</span> <span class="p">{}</span>
+    <span class="n">memo</span><span class="p">:</span> <span class="n">t</span><span class="o">.</span><span class="n">Dict</span><span class="p">[</span><span class="nb">int</span><span class="p">,</span> <span class="n">t</span><span class="o">.</span><span class="n">Any</span><span class="p">]</span> <span class="o">=</span> <span class="p">{</span><span class="nb">id</span><span class="p">(</span><span class="n">mapping</span><span class="p">):</span> <span class="n">result</span><span class="p">}</span>
+    <span class="c1"># Pin every memoized source container for the duration of the copy so lazy Mapping</span>
+    <span class="c1"># implementations cannot have transient containers freed and their id() reused.</span>
+    <span class="n">keepalive</span><span class="p">:</span> <span class="n">t</span><span class="o">.</span><span class="n">List</span><span class="p">[</span><span class="n">t</span><span class="o">.</span><span class="n">Any</span><span class="p">]</span> <span class="o">=</span> <span class="p">[</span><span class="n">mapping</span><span class="p">]</span>
+    <span class="n">pending_mutables</span><span class="p">:</span> <span class="n">t</span><span class="o">.</span><span class="n">List</span><span class="p">[</span><span class="n">t</span><span class="o">.</span><span class="n">Tuple</span><span class="p">[</span><span class="n">t</span><span class="o">.</span><span class="n">Any</span><span class="p">,</span> <span class="n">t</span><span class="o">.</span><span class="n">Any</span><span class="p">]]</span> <span class="o">=</span> <span class="p">[(</span><span class="n">mapping</span><span class="p">,</span> <span class="n">result</span><span class="p">)]</span>
+
+    <span class="k">while</span> <span class="n">pending_mutables</span><span class="p">:</span>
+        <span class="n">src</span><span class="p">,</span> <span class="n">dst</span> <span class="o">=</span> <span class="n">pending_mutables</span><span class="o">.</span><span class="n">pop</span><span class="p">()</span>
+        <span class="k">if</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">src</span><span class="p">,</span> <span class="n">Mapping</span><span class="p">):</span>
+            <span class="k">if</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">dst</span><span class="p">,</span> <span class="p">(</span><span class="n">OverflowDict</span><span class="p">,</span> <span class="n">ConflictDict</span><span class="p">)):</span>
+                <span class="k">for</span> <span class="n">k</span><span class="p">,</span> <span class="n">v</span> <span class="ow">in</span> <span class="n">src</span><span class="o">.</span><span class="n">items</span><span class="p">():</span>
+                    <span class="nb">dict</span><span class="o">.</span><span class="fm">__setitem__</span><span class="p">(</span><span class="n">dst</span><span class="p">,</span> <span class="n">k</span><span class="p">,</span> <span class="n">_resolve_copy_value</span><span class="p">(</span><span class="n">v</span><span class="p">,</span> <span class="n">memo</span><span class="p">,</span> <span class="n">keepalive</span><span class="p">,</span> <span class="n">pending_mutables</span><span class="p">,</span> <span class="n">budget</span><span class="p">))</span>
+                <span class="k">if</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">dst</span><span class="p">,</span> <span class="n">OverflowDict</span><span class="p">)</span> <span class="ow">and</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">src</span><span class="p">,</span> <span class="n">OverflowDict</span><span class="p">):</span>
+                    <span class="n">dst</span><span class="o">.</span><span class="n">merge_generated_from</span><span class="p">(</span><span class="n">src</span><span class="p">)</span>
+            <span class="k">else</span><span class="p">:</span>
+                <span class="k">for</span> <span class="n">k</span><span class="p">,</span> <span class="n">v</span> <span class="ow">in</span> <span class="n">src</span><span class="o">.</span><span class="n">items</span><span class="p">():</span>
+                    <span class="n">dst</span><span class="p">[</span><span class="n">k</span><span class="p">]</span> <span class="o">=</span> <span class="n">_resolve_copy_value</span><span class="p">(</span><span class="n">v</span><span class="p">,</span> <span class="n">memo</span><span class="p">,</span> <span class="n">keepalive</span><span class="p">,</span> <span class="n">pending_mutables</span><span class="p">,</span> <span class="n">budget</span><span class="p">)</span>
+        <span class="k">elif</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">src</span><span class="p">,</span> <span class="nb">list</span><span class="p">):</span>
+            <span class="k">for</span> <span class="n">item</span> <span class="ow">in</span> <span class="n">src</span><span class="p">:</span>
+                <span class="n">dst</span><span class="o">.</span><span class="n">append</span><span class="p">(</span><span class="n">_resolve_copy_value</span><span class="p">(</span><span class="n">item</span><span class="p">,</span> <span class="n">memo</span><span class="p">,</span> <span class="n">keepalive</span><span class="p">,</span> <span class="n">pending_mutables</span><span class="p">,</span> <span class="n">budget</span><span class="p">))</span>
+        <span class="n">budget</span><span class="o">.</span><span class="n">entries</span> <span class="o">+=</span> <span class="nb">len</span><span class="p">(</span><span class="n">dst</span><span class="p">)</span>
+
+    <span class="k">return</span> <span class="n">result</span>
+
+
+<div class="viewcode-block" id="decode">
+<a class="viewcode-back" href="../../qs_codec.html#qs_codec.decode.decode">[docs]</a>
+<span class="k">def</span><span class="w"> </span><span class="nf">decode</span><span class="p">(</span>
+    <span class="n">value</span><span class="p">:</span> <span class="n">t</span><span class="o">.</span><span class="n">Optional</span><span class="p">[</span><span class="n">t</span><span class="o">.</span><span class="n">Union</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="n">Mapping</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="n">t</span><span class="o">.</span><span class="n">Any</span><span class="p">]]],</span>
+    <span class="n">options</span><span class="p">:</span> <span class="n">t</span><span class="o">.</span><span class="n">Optional</span><span class="p">[</span><span class="n">DecodeOptions</span><span class="p">]</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
+<span class="p">)</span> <span class="o">-&gt;</span> <span class="n">t</span><span class="o">.</span><span class="n">Dict</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="n">t</span><span class="o">.</span><span class="n">Any</span><span class="p">]:</span>
+<span class="w">    </span><span class="sd">"""</span>
+<span class="sd">    Decode a query string (or a pre-tokenized mapping) into a nested ``Dict[str, Any]``.</span>
+
+<span class="sd">    Parameters</span>
+<span class="sd">    ----------</span>
+<span class="sd">    value:</span>
+<span class="sd">        Either a raw query string (``str``) or an already-parsed mapping (``Mapping[str, Any]``).</span>
+<span class="sd">        Passing a mapping is useful in tests or when a custom tokenizer is used upstream.</span>
+<span class="sd">    options:</span>
+<span class="sd">        ``DecodeOptions`` controlling delimiter, duplicates policy, list &amp; depth limits, dot-notation, decoding charset, and more.</span>
+
+<span class="sd">    Returns</span>
+<span class="sd">    -------</span>
+<span class="sd">    Dict[str, Any]</span>
+<span class="sd">        A freshly-allocated mapping containing nested dicts/lists/values.</span>
+
+<span class="sd">    Raises</span>
+<span class="sd">    ------</span>
+<span class="sd">    ValueError</span>
+<span class="sd">        If ``value`` is neither ``str`` nor ``Mapping``, or when limits are violated under ``raise_on_limit_exceeded=True``.</span>
+<span class="sd">        Also, whatever the options, when a container occurs in several places and merging and copying visit more than</span>
+<span class="sd">        100,000 entries, or ten times the size of the input if that is more. A container occurs in several places when a</span>
+<span class="sd">        mapping input holds it more than once, or a custom decoder returns one object for several values.</span>
+
+<span class="sd">    Notes</span>
+<span class="sd">    -----</span>
+<span class="sd">    - Empty/falsey ``value`` returns an empty dict.</span>
+<span class="sd">    - ``parse_lists`` is honored directly throughout decoding. ``list_limit`` is enforced while constructing and</span>
+<span class="sd">      merging lists without changing the configured list-parsing mode.</span>
+<span class="sd">    - Containers in mapping inputs and custom decoder values are copied before merging or compacting.</span>
+<span class="sd">      The copy converts nested mappings and list subclasses to plain ``dict`` and ``list``, preserving the</span>
+<span class="sd">      library's overflow and conflict markers and any shared references and cycles within the copy. A list or</span>
+<span class="sd">      dictionary the decoder returned for several values is therefore one object in the result, so a later merge that</span>
+<span class="sd">      writes into it shows in every place that holds it. A merge that turns a list into a dictionary affects only the</span>
+<span class="sd">      key being merged into, and so does a further value for the same key, which is combined into a new list or</span>
+<span class="sd">      dictionary.</span>
+<span class="sd">    """</span>
+    <span class="n">obj</span><span class="p">:</span> <span class="n">t</span><span class="o">.</span><span class="n">Dict</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="n">t</span><span class="o">.</span><span class="n">Any</span><span class="p">]</span> <span class="o">=</span> <span class="p">{}</span>
+
+    <span class="k">if</span> <span class="ow">not</span> <span class="n">value</span><span class="p">:</span>
+        <span class="k">return</span> <span class="n">obj</span>
+
+    <span class="k">if</span> <span class="ow">not</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">value</span><span class="p">,</span> <span class="p">(</span><span class="nb">str</span><span class="p">,</span> <span class="n">Mapping</span><span class="p">)):</span>
+        <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span><span class="s2">"value must be a str or a Mapping[str, Any]"</span><span class="p">)</span>
+
+    <span class="n">opts</span><span class="p">:</span> <span class="n">DecodeOptions</span> <span class="o">=</span> <span class="n">options</span> <span class="k">if</span> <span class="n">options</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span> <span class="k">else</span> <span class="n">DecodeOptions</span><span class="p">()</span>
+    <span class="n">decode_from_string</span><span class="p">:</span> <span class="nb">bool</span> <span class="o">=</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">value</span><span class="p">,</span> <span class="nb">str</span><span class="p">)</span>
+    <span class="n">str_value</span><span class="p">:</span> <span class="nb">str</span> <span class="o">=</span> <span class="n">t</span><span class="o">.</span><span class="n">cast</span><span class="p">(</span><span class="nb">str</span><span class="p">,</span> <span class="n">value</span><span class="p">)</span> <span class="k">if</span> <span class="n">decode_from_string</span> <span class="k">else</span> <span class="s2">""</span>
+    <span class="n">mapping_value</span><span class="p">:</span> <span class="n">t</span><span class="o">.</span><span class="n">Mapping</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="n">t</span><span class="o">.</span><span class="n">Any</span><span class="p">]</span> <span class="o">=</span> <span class="n">t</span><span class="o">.</span><span class="n">cast</span><span class="p">(</span><span class="n">t</span><span class="o">.</span><span class="n">Mapping</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="n">t</span><span class="o">.</span><span class="n">Any</span><span class="p">],</span> <span class="n">value</span><span class="p">)</span> <span class="k">if</span> <span class="ow">not</span> <span class="n">decode_from_string</span> <span class="k">else</span> <span class="p">{}</span>
+
+    <span class="c1"># Only a custom decoder or a mapping input can put one container in several places, so only they have a budget for</span>
+    <span class="c1"># the merge limit.</span>
+    <span class="n">budget</span><span class="p">:</span> <span class="n">t</span><span class="o">.</span><span class="n">Optional</span><span class="p">[</span><span class="n">MergeBudget</span><span class="p">]</span> <span class="o">=</span> <span class="kc">None</span>
+    <span class="n">temp_obj</span><span class="p">:</span> <span class="n">t</span><span class="o">.</span><span class="n">Optional</span><span class="p">[</span><span class="n">t</span><span class="o">.</span><span class="n">Dict</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="n">t</span><span class="o">.</span><span class="n">Any</span><span class="p">]]</span>
+    <span class="k">if</span> <span class="n">decode_from_string</span><span class="p">:</span>
+        <span class="n">default_decoder</span><span class="p">:</span> <span class="n">t</span><span class="o">.</span><span class="n">Any</span> <span class="o">=</span> <span class="n">DecodeUtils</span><span class="o">.</span><span class="n">decode</span>
+        <span class="k">if</span> <span class="nb">getattr</span><span class="p">(</span><span class="n">opts</span><span class="o">.</span><span class="n">decoder</span><span class="p">,</span> <span class="s2">"__func__"</span><span class="p">,</span> <span class="kc">None</span><span class="p">)</span> <span class="ow">is</span> <span class="ow">not</span> <span class="nb">getattr</span><span class="p">(</span><span class="n">default_decoder</span><span class="p">,</span> <span class="s2">"__func__"</span><span class="p">,</span> <span class="n">default_decoder</span><span class="p">):</span>
+            <span class="n">budget</span> <span class="o">=</span> <span class="n">MergeBudget</span><span class="p">()</span>
+        <span class="n">temp_obj</span> <span class="o">=</span> <span class="n">_parse_query_string_values</span><span class="p">(</span><span class="n">str_value</span><span class="p">,</span> <span class="n">opts</span><span class="p">,</span> <span class="n">budget</span><span class="p">)</span>
+    <span class="k">else</span><span class="p">:</span>
+        <span class="n">budget</span> <span class="o">=</span> <span class="n">MergeBudget</span><span class="p">()</span>
+        <span class="n">temp_obj</span> <span class="o">=</span> <span class="n">_copy_input</span><span class="p">(</span><span class="n">mapping_value</span><span class="p">,</span> <span class="n">budget</span><span class="p">)</span>
+    <span class="k">if</span> <span class="ow">not</span> <span class="n">temp_obj</span><span class="p">:</span>
+        <span class="k">return</span> <span class="n">obj</span>
+
+    <span class="c1"># Entries are counted against a limit only when the input holds a container in several places.</span>
+    <span class="n">counted</span><span class="p">:</span> <span class="n">t</span><span class="o">.</span><span class="n">Optional</span><span class="p">[</span><span class="n">MergeBudget</span><span class="p">]</span> <span class="o">=</span> <span class="kc">None</span>
+    <span class="k">if</span> <span class="n">budget</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span> <span class="ow">and</span> <span class="n">budget</span><span class="o">.</span><span class="n">shared</span><span class="p">:</span>
+        <span class="n">budget</span><span class="o">.</span><span class="n">allow_for</span><span class="p">(</span><span class="n">temp_obj</span><span class="o">.</span><span class="n">items</span><span class="p">(),</span> <span class="n">split_commas</span><span class="o">=</span><span class="n">opts</span><span class="o">.</span><span class="n">comma</span> <span class="ow">and</span> <span class="ow">not</span> <span class="n">decode_from_string</span><span class="p">)</span>
+        <span class="n">budget</span><span class="o">.</span><span class="n">check</span><span class="p">()</span>  <span class="c1"># what was copied while the query was read</span>
+        <span class="n">counted</span> <span class="o">=</span> <span class="n">budget</span>
+
+    <span class="n">structured_scan</span><span class="p">:</span> <span class="n">StructuredKeyScan</span> <span class="o">=</span> <span class="p">(</span>
+        <span class="n">_scan_structured_keys</span><span class="p">(</span><span class="n">temp_obj</span><span class="p">,</span> <span class="n">opts</span><span class="p">)</span> <span class="k">if</span> <span class="n">decode_from_string</span> <span class="k">else</span> <span class="n">StructuredKeyScan</span><span class="o">.</span><span class="n">empty</span><span class="p">()</span>
+    <span class="p">)</span>
+    <span class="k">if</span> <span class="n">decode_from_string</span> <span class="ow">and</span> <span class="ow">not</span> <span class="n">structured_scan</span><span class="o">.</span><span class="n">has_any_structured_syntax</span><span class="p">:</span>
+        <span class="k">return</span> <span class="n">Utils</span><span class="o">.</span><span class="n">compact</span><span class="p">(</span><span class="n">temp_obj</span><span class="p">)</span>
+
+    <span class="c1"># Track lists promoted to `SparseList` so aliases and cycles keep one list identity across merges and compaction.</span>
+    <span class="n">sparse_by_origin</span><span class="p">:</span> <span class="n">t</span><span class="o">.</span><span class="n">Dict</span><span class="p">[</span><span class="nb">int</span><span class="p">,</span> <span class="n">SparseList</span><span class="p">]</span> <span class="o">=</span> <span class="p">{}</span>
+
+    <span class="c1"># The copied mapping can also be a nested merge target if the input references its root.</span>
+    <span class="c1"># For string queries, follow JS `Object.keys(tempObj)` order (array indices 0..2^32-2 ascending, then others).</span>
+    <span class="n">tokens</span> <span class="o">=</span> <span class="n">_js_ordered_items</span><span class="p">(</span><span class="n">temp_obj</span><span class="p">)</span> <span class="k">if</span> <span class="n">decode_from_string</span> <span class="k">else</span> <span class="nb">list</span><span class="p">(</span><span class="n">temp_obj</span><span class="o">.</span><span class="n">items</span><span class="p">())</span>
+    <span class="k">for</span> <span class="n">key</span><span class="p">,</span> <span class="n">val</span> <span class="ow">in</span> <span class="n">tokens</span><span class="p">:</span>
+        <span class="k">if</span> <span class="p">(</span>
+            <span class="n">decode_from_string</span>
+            <span class="ow">and</span> <span class="n">key</span> <span class="ow">not</span> <span class="ow">in</span> <span class="n">structured_scan</span><span class="o">.</span><span class="n">structured_keys</span>
+            <span class="ow">and</span> <span class="n">key</span> <span class="ow">not</span> <span class="ow">in</span> <span class="n">structured_scan</span><span class="o">.</span><span class="n">structured_roots</span>
+        <span class="p">):</span>
+            <span class="c1"># Fast path for flat keys: direct assignment when safe.</span>
+            <span class="c1"># If a structured key already materialized the same key, preserve</span>
+            <span class="c1"># historical merge semantics instead of overwriting.</span>
+            <span class="k">if</span> <span class="n">key</span> <span class="ow">in</span> <span class="n">obj</span><span class="p">:</span>
+                <span class="n">obj</span> <span class="o">=</span> <span class="n">Utils</span><span class="o">.</span><span class="n">merge</span><span class="p">(</span>  <span class="c1"># type: ignore [assignment]</span>
+                    <span class="n">obj</span><span class="p">,</span> <span class="p">{</span><span class="n">key</span><span class="p">:</span> <span class="n">val</span><span class="p">},</span> <span class="n">opts</span><span class="p">,</span> <span class="n">_own</span><span class="o">=</span><span class="kc">True</span><span class="p">,</span> <span class="n">_sparse_by_origin</span><span class="o">=</span><span class="n">sparse_by_origin</span><span class="p">,</span> <span class="n">_budget</span><span class="o">=</span><span class="n">counted</span>
+                <span class="p">)</span>
+            <span class="k">else</span><span class="p">:</span>
+                <span class="n">obj</span><span class="p">[</span><span class="n">key</span><span class="p">]</span> <span class="o">=</span> <span class="n">val</span>
+            <span class="k">continue</span>
+
+        <span class="n">new_obj</span><span class="p">:</span> <span class="n">t</span><span class="o">.</span><span class="n">Any</span> <span class="o">=</span> <span class="n">_parse_keys</span><span class="p">(</span>
+            <span class="n">key</span><span class="p">,</span>
+            <span class="n">val</span><span class="p">,</span>
+            <span class="n">opts</span><span class="p">,</span>
+            <span class="n">decode_from_string</span><span class="p">,</span>
+            <span class="n">parse_lists</span><span class="o">=</span><span class="n">opts</span><span class="o">.</span><span class="n">parse_lists</span><span class="p">,</span>
+            <span class="n">_sparse_by_origin</span><span class="o">=</span><span class="n">sparse_by_origin</span><span class="p">,</span>
+            <span class="n">_budget</span><span class="o">=</span><span class="n">counted</span><span class="p">,</span>
+            <span class="n">_made_leaf</span><span class="o">=</span><span class="n">counted</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span> <span class="ow">and</span> <span class="n">key</span> <span class="ow">in</span> <span class="n">counted</span><span class="o">.</span><span class="n">made</span><span class="p">,</span>
+        <span class="p">)</span>
+
+        <span class="k">if</span> <span class="ow">not</span> <span class="n">obj</span> <span class="ow">and</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">new_obj</span><span class="p">,</span> <span class="nb">dict</span><span class="p">)</span> <span class="ow">and</span> <span class="ow">not</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">new_obj</span><span class="p">,</span> <span class="p">(</span><span class="n">OverflowDict</span><span class="p">,</span> <span class="n">ConflictDict</span><span class="p">)):</span>
+            <span class="n">obj</span> <span class="o">=</span> <span class="n">new_obj</span>
+            <span class="k">continue</span>
+
+        <span class="n">obj</span> <span class="o">=</span> <span class="n">Utils</span><span class="o">.</span><span class="n">merge</span><span class="p">(</span>  <span class="c1"># type: ignore [assignment]</span>
+            <span class="n">obj</span><span class="p">,</span> <span class="n">new_obj</span><span class="p">,</span> <span class="n">opts</span><span class="p">,</span> <span class="n">_own</span><span class="o">=</span><span class="kc">True</span><span class="p">,</span> <span class="n">_sparse_by_origin</span><span class="o">=</span><span class="n">sparse_by_origin</span><span class="p">,</span> <span class="n">_budget</span><span class="o">=</span><span class="n">counted</span>
+        <span class="p">)</span>
+
+    <span class="k">return</span> <span class="n">Utils</span><span class="o">.</span><span class="n">compact</span><span class="p">(</span><span class="n">obj</span><span class="p">,</span> <span class="n">_sparse_by_origin</span><span class="o">=</span><span class="n">sparse_by_origin</span><span class="p">)</span></div>
+
+
+
+<span class="c1"># Alias for decode function</span>
+<span class="n">load</span> <span class="o">=</span> <span class="n">decode</span>
+
+
+<div class="viewcode-block" id="loads">
+<a class="viewcode-back" href="../../qs_codec.html#qs_codec.decode.loads">[docs]</a>
+<span class="k">def</span><span class="w"> </span><span class="nf">loads</span><span class="p">(</span><span class="n">value</span><span class="p">:</span> <span class="n">t</span><span class="o">.</span><span class="n">Optional</span><span class="p">[</span><span class="nb">str</span><span class="p">],</span> <span class="n">options</span><span class="p">:</span> <span class="n">t</span><span class="o">.</span><span class="n">Optional</span><span class="p">[</span><span class="n">DecodeOptions</span><span class="p">]</span> <span class="o">=</span> <span class="kc">None</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">t</span><span class="o">.</span><span class="n">Dict</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="n">t</span><span class="o">.</span><span class="n">Any</span><span class="p">]:</span>
+<span class="w">    </span><span class="sd">"""</span>
+<span class="sd">    Alias for ``decode``. Decodes a query string into a ``Dict[str, Any]``.</span>
+
+<span class="sd">    Use ``decode`` if you want to pass a ``Dict[str, Any]``.</span>
+<span class="sd">    """</span>
+    <span class="k">return</span> <span class="n">decode</span><span class="p">(</span><span class="n">value</span><span class="p">,</span> <span class="n">options</span><span class="p">)</span></div>
+
+
+
+<span class="c1"># The lookahead reads the next entity, if one follows directly, without consuming it, so a high surrogate half can</span>
+<span class="c1"># see whether a low half comes right after it.</span>
+<span class="n">_NUMERIC_ENTITY_RE</span><span class="p">:</span> <span class="n">t</span><span class="o">.</span><span class="n">Pattern</span><span class="p">[</span><span class="nb">str</span><span class="p">]</span> <span class="o">=</span> <span class="n">re</span><span class="o">.</span><span class="n">compile</span><span class="p">(</span><span class="sa">r</span><span class="s2">"&amp;#([0-9]+);(?=(?:&amp;#([0-9]+);)?)"</span><span class="p">)</span>
+
+<span class="n">_REPLACEMENT_CHARACTER</span><span class="p">:</span> <span class="nb">str</span> <span class="o">=</span> <span class="s2">"</span><span class="se">\ufffd</span><span class="s2">"</span>
+
+
+<span class="k">def</span><span class="w"> </span><span class="nf">_parse_numeric_entity_code_point</span><span class="p">(</span><span class="n">digits_raw</span><span class="p">:</span> <span class="nb">str</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">t</span><span class="o">.</span><span class="n">Optional</span><span class="p">[</span><span class="nb">int</span><span class="p">]:</span>
+<span class="w">    </span><span class="sd">"""Parse an ASCII decimal numeric entity into ``0..=0x10FFFF`` before ``int()`` conversion.</span>
+
+<span class="sd">    More than seven digits (after leading zeros) is above ``0x10FFFF`` whatever the digits are, so the digit run is</span>
+<span class="sd">    never converted: a 5,000-digit entity costs one comparison, not a big-integer parse.</span>
+<span class="sd">    """</span>
+    <span class="n">digits</span><span class="p">:</span> <span class="nb">str</span> <span class="o">=</span> <span class="n">digits_raw</span><span class="o">.</span><span class="n">lstrip</span><span class="p">(</span><span class="s2">"0"</span><span class="p">)</span> <span class="ow">or</span> <span class="s2">"0"</span>
+    <span class="k">if</span> <span class="nb">len</span><span class="p">(</span><span class="n">digits</span><span class="p">)</span> <span class="o">&gt;</span> <span class="mi">7</span><span class="p">:</span>
+        <span class="k">return</span> <span class="kc">None</span>
+    <span class="n">code_point</span><span class="p">:</span> <span class="nb">int</span> <span class="o">=</span> <span class="nb">int</span><span class="p">(</span><span class="n">digits</span><span class="p">,</span> <span class="mi">10</span><span class="p">)</span>
+    <span class="k">return</span> <span class="n">code_point</span> <span class="k">if</span> <span class="n">code_point</span> <span class="o">&lt;=</span> <span class="mh">0x10FFFF</span> <span class="k">else</span> <span class="kc">None</span>
+
+
+<span class="k">def</span><span class="w"> </span><span class="nf">_interpret_numeric_entities</span><span class="p">(</span><span class="n">value</span><span class="p">:</span> <span class="nb">str</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">str</span><span class="p">:</span>
+<span class="w">    </span><span class="sd">"""Convert HTML numeric entities (e.g., ``&amp;#169;``) to their character equivalents.</span>
+
+<span class="sd">    Only used when ``options.interpret_numeric_entities`` is True and the effective charset</span>
+<span class="sd">    is Latin-1; matches ASCII digits ``[0-9]+`` and follows Node ``qs`` 6.17.2:</span>
+
+<span class="sd">    - a code point in ``0..=0x10FFFF`` becomes that character (including astral ones such as ``&amp;#128512;``),</span>
+<span class="sd">    - a high surrogate half directly followed by a low surrogate half (``&amp;#55357;&amp;#56832;``, which older ``qs`` wrote</span>
+<span class="sd">      for an astral character in ISO-8859-1 mode) becomes the one character they spell,</span>
+<span class="sd">    - any other surrogate half (``&amp;#55296;``..``&amp;#57343;``) and any value above ``0x10FFFF``, however many digits it</span>
+<span class="sd">      has, becomes ``U+FFFD``, as HTML does.</span>
+<span class="sd">    """</span>
+    <span class="k">if</span> <span class="s2">"&amp;#"</span> <span class="ow">not</span> <span class="ow">in</span> <span class="n">value</span><span class="p">:</span>
+        <span class="k">return</span> <span class="n">value</span>
+
+    <span class="n">skip_low_surrogate</span><span class="p">:</span> <span class="n">t</span><span class="o">.</span><span class="n">List</span><span class="p">[</span><span class="nb">bool</span><span class="p">]</span> <span class="o">=</span> <span class="p">[</span><span class="kc">False</span><span class="p">]</span>
+
+    <span class="k">def</span><span class="w"> </span><span class="nf">replace</span><span class="p">(</span><span class="n">match</span><span class="p">:</span> <span class="n">t</span><span class="o">.</span><span class="n">Match</span><span class="p">[</span><span class="nb">str</span><span class="p">])</span> <span class="o">-&gt;</span> <span class="nb">str</span><span class="p">:</span>
+        <span class="k">if</span> <span class="n">skip_low_surrogate</span><span class="p">[</span><span class="mi">0</span><span class="p">]:</span>
+            <span class="c1"># the low half was consumed together with the high half before it</span>
+            <span class="n">skip_low_surrogate</span><span class="p">[</span><span class="mi">0</span><span class="p">]</span> <span class="o">=</span> <span class="kc">False</span>
+            <span class="k">return</span> <span class="s2">""</span>
+        <span class="n">code_point</span><span class="p">:</span> <span class="n">t</span><span class="o">.</span><span class="n">Optional</span><span class="p">[</span><span class="nb">int</span><span class="p">]</span> <span class="o">=</span> <span class="n">_parse_numeric_entity_code_point</span><span class="p">(</span><span class="n">match</span><span class="o">.</span><span class="n">group</span><span class="p">(</span><span class="mi">1</span><span class="p">))</span>
+        <span class="k">if</span> <span class="n">code_point</span> <span class="ow">is</span> <span class="kc">None</span><span class="p">:</span>
+            <span class="k">return</span> <span class="n">_REPLACEMENT_CHARACTER</span>
+        <span class="k">if</span> <span class="mh">0xD800</span> <span class="o">&lt;=</span> <span class="n">code_point</span> <span class="o">&lt;=</span> <span class="mh">0xDFFF</span><span class="p">:</span>
+            <span class="n">next_digits</span><span class="p">:</span> <span class="n">t</span><span class="o">.</span><span class="n">Optional</span><span class="p">[</span><span class="nb">str</span><span class="p">]</span> <span class="o">=</span> <span class="n">match</span><span class="o">.</span><span class="n">group</span><span class="p">(</span><span class="mi">2</span><span class="p">)</span>
+            <span class="n">low</span><span class="p">:</span> <span class="n">t</span><span class="o">.</span><span class="n">Optional</span><span class="p">[</span><span class="nb">int</span><span class="p">]</span> <span class="o">=</span> <span class="n">_parse_numeric_entity_code_point</span><span class="p">(</span><span class="n">next_digits</span><span class="p">)</span> <span class="k">if</span> <span class="n">next_digits</span> <span class="k">else</span> <span class="kc">None</span>
+            <span class="k">if</span> <span class="n">code_point</span> <span class="o">&lt;=</span> <span class="mh">0xDBFF</span> <span class="ow">and</span> <span class="n">low</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span> <span class="ow">and</span> <span class="mh">0xDC00</span> <span class="o">&lt;=</span> <span class="n">low</span> <span class="o">&lt;=</span> <span class="mh">0xDFFF</span><span class="p">:</span>
+                <span class="n">skip_low_surrogate</span><span class="p">[</span><span class="mi">0</span><span class="p">]</span> <span class="o">=</span> <span class="kc">True</span>
+                <span class="k">return</span> <span class="nb">chr</span><span class="p">(</span><span class="mh">0x10000</span> <span class="o">+</span> <span class="p">((</span><span class="n">code_point</span> <span class="o">-</span> <span class="mh">0xD800</span><span class="p">)</span> <span class="o">&lt;&lt;</span> <span class="mi">10</span><span class="p">)</span> <span class="o">+</span> <span class="p">(</span><span class="n">low</span> <span class="o">-</span> <span class="mh">0xDC00</span><span class="p">))</span>
+            <span class="k">return</span> <span class="n">_REPLACEMENT_CHARACTER</span>
+        <span class="k">return</span> <span class="nb">chr</span><span class="p">(</span><span class="n">code_point</span><span class="p">)</span>
+
+    <span class="k">return</span> <span class="n">_NUMERIC_ENTITY_RE</span><span class="o">.</span><span class="n">sub</span><span class="p">(</span><span class="n">replace</span><span class="p">,</span> <span class="n">value</span><span class="p">)</span>
+
+
+<span class="k">def</span><span class="w"> </span><span class="nf">_is_truthy_for_entity_interpretation</span><span class="p">(</span><span class="n">value</span><span class="p">:</span> <span class="n">t</span><span class="o">.</span><span class="n">Any</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">bool</span><span class="p">:</span>
+<span class="w">    </span><span class="sd">"""Match JavaScript truthiness for numeric-entity interpretation (including ``NaN`` as falsy)."""</span>
+    <span class="k">return</span> <span class="nb">bool</span><span class="p">(</span><span class="n">value</span><span class="p">)</span> <span class="ow">and</span> <span class="ow">not</span> <span class="p">(</span><span class="nb">isinstance</span><span class="p">(</span><span class="n">value</span><span class="p">,</span> <span class="nb">float</span><span class="p">)</span> <span class="ow">and</span> <span class="n">isnan</span><span class="p">(</span><span class="n">value</span><span class="p">))</span>
+
+
+<span class="k">def</span><span class="w"> </span><span class="nf">_split_parts</span><span class="p">(</span><span class="n">text</span><span class="p">:</span> <span class="nb">str</span><span class="p">,</span> <span class="n">options</span><span class="p">:</span> <span class="n">DecodeOptions</span><span class="p">,</span> <span class="n">limit</span><span class="p">:</span> <span class="n">t</span><span class="o">.</span><span class="n">Optional</span><span class="p">[</span><span class="nb">int</span><span class="p">])</span> <span class="o">-&gt;</span> <span class="n">t</span><span class="o">.</span><span class="n">List</span><span class="p">[</span><span class="nb">str</span><span class="p">]:</span>
+<span class="w">    </span><span class="sd">"""Split a query string at the delimiter, as far as ``parameter_limit`` asks for."""</span>
+    <span class="k">if</span> <span class="n">limit</span> <span class="ow">is</span> <span class="kc">None</span><span class="p">:</span>
+        <span class="c1"># Unlimited parameters: split fully</span>
+        <span class="k">if</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">options</span><span class="o">.</span><span class="n">delimiter</span><span class="p">,</span> <span class="n">re</span><span class="o">.</span><span class="n">Pattern</span><span class="p">):</span>
+            <span class="k">return</span> <span class="n">re</span><span class="o">.</span><span class="n">split</span><span class="p">(</span><span class="n">options</span><span class="o">.</span><span class="n">delimiter</span><span class="p">,</span> <span class="n">text</span><span class="p">)</span>
+        <span class="k">return</span> <span class="n">text</span><span class="o">.</span><span class="n">split</span><span class="p">(</span><span class="n">options</span><span class="o">.</span><span class="n">delimiter</span><span class="p">)</span>
+    <span class="k">if</span> <span class="n">options</span><span class="o">.</span><span class="n">raise_on_limit_exceeded</span><span class="p">:</span>
+        <span class="c1"># Split to at most limit+1 parts so we can detect overflow</span>
+        <span class="k">if</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">options</span><span class="o">.</span><span class="n">delimiter</span><span class="p">,</span> <span class="n">re</span><span class="o">.</span><span class="n">Pattern</span><span class="p">):</span>
+            <span class="k">return</span> <span class="n">re</span><span class="o">.</span><span class="n">split</span><span class="p">(</span><span class="n">options</span><span class="o">.</span><span class="n">delimiter</span><span class="p">,</span> <span class="n">text</span><span class="p">,</span> <span class="n">maxsplit</span><span class="o">=</span><span class="n">limit</span><span class="p">)</span>
+        <span class="k">return</span> <span class="n">text</span><span class="o">.</span><span class="n">split</span><span class="p">(</span><span class="n">options</span><span class="o">.</span><span class="n">delimiter</span><span class="p">,</span> <span class="n">limit</span><span class="p">)</span>
+    <span class="c1"># Silent degrade: split fully, then take the first `limit` parts</span>
+    <span class="k">if</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">options</span><span class="o">.</span><span class="n">delimiter</span><span class="p">,</span> <span class="n">re</span><span class="o">.</span><span class="n">Pattern</span><span class="p">):</span>
+        <span class="k">return</span> <span class="n">re</span><span class="o">.</span><span class="n">split</span><span class="p">(</span><span class="n">options</span><span class="o">.</span><span class="n">delimiter</span><span class="p">,</span> <span class="n">text</span><span class="p">)[:</span><span class="n">limit</span><span class="p">]</span>
+    <span class="k">return</span> <span class="n">text</span><span class="o">.</span><span class="n">split</span><span class="p">(</span><span class="n">options</span><span class="o">.</span><span class="n">delimiter</span><span class="p">)[:</span><span class="n">limit</span><span class="p">]</span>
+
+
+<span class="k">def</span><span class="w"> </span><span class="nf">_parse_query_string_values</span><span class="p">(</span>
+    <span class="n">value</span><span class="p">:</span> <span class="nb">str</span><span class="p">,</span> <span class="n">options</span><span class="p">:</span> <span class="n">DecodeOptions</span><span class="p">,</span> <span class="n">budget</span><span class="p">:</span> <span class="n">t</span><span class="o">.</span><span class="n">Optional</span><span class="p">[</span><span class="n">MergeBudget</span><span class="p">]</span> <span class="o">=</span> <span class="kc">None</span>
+<span class="p">)</span> <span class="o">-&gt;</span> <span class="n">t</span><span class="o">.</span><span class="n">Dict</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="n">t</span><span class="o">.</span><span class="n">Any</span><span class="p">]:</span>
+<span class="w">    </span><span class="sd">"""Tokenize a raw query string into a flat ``Dict[str, Any]``.</span>
+
+<span class="sd">    Responsibilities</span>
+<span class="sd">    ----------------</span>
+<span class="sd">    - Strip a leading '?' if ``ignore_query_prefix`` is True.</span>
+<span class="sd">    - Normalize percent-encoded square brackets (``%5B/%5D``) (case-insensitive) so the key splitter can operate.</span>
+<span class="sd">    - Split into parts using either a string delimiter or a regex delimiter.</span>
+<span class="sd">    - Enforce ``parameter_limit`` (optionally raising).</span>
+<span class="sd">    - Detect the UTF-8/Latin-1 charset via the ``utf8=…`` sentinel when enabled.</span>
+<span class="sd">    - For each ``key=value`` pair:</span>
+<span class="sd">        * Decode key/value via ``options.decoder`` (default: percent-decoding using the selected ``charset``).</span>
+<span class="sd">          Keys are passed with ``kind=DecodeKind.KEY`` and values with ``kind=DecodeKind.VALUE``; a custom decoder</span>
+<span class="sd">          may return the raw token or ``None``.</span>
+<span class="sd">        * Apply comma-split list logic to values (handled here). Index-based list growth from bracket segments is applied later in ``_parse_object``. When ``list_limit &lt; 0``, comma-split values always exceed the limit: they raise under ``raise_on_limit_exceeded=True`` and degrade to overflow dictionaries otherwise.</span>
+<span class="sd">        * Interpret numeric entities for Latin-1 when requested.</span>
+<span class="sd">        * Handle empty brackets ``[]`` as list markers (wrapping exactly once).</span>
+<span class="sd">        * Merge duplicate keys according to ``duplicates`` policy.</span>
+
+<span class="sd">    The output is a *flat* dict (keys are full key-path strings). Higher-level structure is constructed later by</span>
+<span class="sd">    ``_parse_keys`` / ``_parse_object``.</span>
+<span class="sd">    """</span>
+    <span class="n">obj</span><span class="p">:</span> <span class="n">t</span><span class="o">.</span><span class="n">Dict</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="n">t</span><span class="o">.</span><span class="n">Any</span><span class="p">]</span> <span class="o">=</span> <span class="p">{}</span>
+    <span class="c1"># the container `Utils.combine` returned for a key: nothing else references it, so it can grow in place</span>
+    <span class="n">combined</span><span class="p">:</span> <span class="n">t</span><span class="o">.</span><span class="n">Dict</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="n">t</span><span class="o">.</span><span class="n">Any</span><span class="p">]</span> <span class="o">=</span> <span class="p">{}</span>
+
+    <span class="n">clean_str</span><span class="p">:</span> <span class="nb">str</span> <span class="o">=</span> <span class="n">value</span><span class="p">[</span><span class="mi">1</span><span class="p">:]</span> <span class="k">if</span> <span class="n">options</span><span class="o">.</span><span class="n">ignore_query_prefix</span> <span class="ow">and</span> <span class="n">value</span><span class="o">.</span><span class="n">startswith</span><span class="p">(</span><span class="s2">"?"</span><span class="p">)</span> <span class="k">else</span> <span class="n">value</span>
+    <span class="n">raw_str</span><span class="p">:</span> <span class="nb">str</span> <span class="o">=</span> <span class="n">clean_str</span>
+    <span class="c1"># Normalize %5B/%5D to literal brackets before splitting (case-insensitive).</span>
+    <span class="c1"># Note: this operates on the entire query string (keys *and* values). That’s</span>
+    <span class="c1"># intentional: it keeps the splitter simple, and value tokens are subsequently</span>
+    <span class="c1"># passed through the scalar decoder, so this replacement is safe.</span>
+    <span class="n">clean_str</span> <span class="o">=</span> <span class="n">clean_str</span><span class="o">.</span><span class="n">replace</span><span class="p">(</span><span class="s2">"%5B"</span><span class="p">,</span> <span class="s2">"["</span><span class="p">)</span><span class="o">.</span><span class="n">replace</span><span class="p">(</span><span class="s2">"%5b"</span><span class="p">,</span> <span class="s2">"["</span><span class="p">)</span><span class="o">.</span><span class="n">replace</span><span class="p">(</span><span class="s2">"%5D"</span><span class="p">,</span> <span class="s2">"]"</span><span class="p">)</span><span class="o">.</span><span class="n">replace</span><span class="p">(</span><span class="s2">"</span><span class="si">%5d</span><span class="s2">"</span><span class="p">,</span> <span class="s2">"]"</span><span class="p">)</span>
+
+    <span class="c1"># Compute an effective parameter limit (None means "no limit").</span>
+    <span class="n">limit</span><span class="p">:</span> <span class="n">t</span><span class="o">.</span><span class="n">Optional</span><span class="p">[</span><span class="nb">int</span><span class="p">]</span> <span class="o">=</span> <span class="kc">None</span> <span class="k">if</span> <span class="n">isinf</span><span class="p">(</span><span class="n">options</span><span class="o">.</span><span class="n">parameter_limit</span><span class="p">)</span> <span class="k">else</span> <span class="n">options</span><span class="o">.</span><span class="n">parameter_limit</span>  <span class="c1"># type: ignore [assignment]</span>
+
+    <span class="c1"># Guard against non-positive limits early for clearer errors.</span>
+    <span class="k">if</span> <span class="n">limit</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span> <span class="ow">and</span> <span class="n">limit</span> <span class="o">&lt;=</span> <span class="mi">0</span><span class="p">:</span>
+        <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span><span class="s2">"Parameter limit must be a positive integer."</span><span class="p">)</span>
+
+    <span class="n">parts</span><span class="p">:</span> <span class="n">t</span><span class="o">.</span><span class="n">List</span><span class="p">[</span><span class="nb">str</span><span class="p">]</span> <span class="o">=</span> <span class="n">_split_parts</span><span class="p">(</span><span class="n">clean_str</span><span class="p">,</span> <span class="n">options</span><span class="p">,</span> <span class="n">limit</span><span class="p">)</span>
+    <span class="k">if</span> <span class="n">limit</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span> <span class="ow">and</span> <span class="n">options</span><span class="o">.</span><span class="n">raise_on_limit_exceeded</span> <span class="ow">and</span> <span class="nb">len</span><span class="p">(</span><span class="n">parts</span><span class="p">)</span> <span class="o">&gt;</span> <span class="n">limit</span><span class="p">:</span>
+        <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span><span class="sa">f</span><span class="s2">"Parameter limit exceeded: Only </span><span class="si">{</span><span class="n">limit</span><span class="si">}</span><span class="s2"> parameter</span><span class="si">{</span><span class="s1">'s'</span><span class="w"> </span><span class="k">if</span><span class="w"> </span><span class="n">limit</span><span class="w"> </span><span class="o">!=</span><span class="w"> </span><span class="mi">1</span><span class="w"> </span><span class="k">else</span><span class="w"> </span><span class="s1">''</span><span class="si">}</span><span class="s2"> allowed."</span><span class="p">)</span>
+
+    <span class="n">raw_parts</span><span class="p">:</span> <span class="n">t</span><span class="o">.</span><span class="n">Optional</span><span class="p">[</span><span class="n">t</span><span class="o">.</span><span class="n">List</span><span class="p">[</span><span class="nb">str</span><span class="p">]]</span> <span class="o">=</span> <span class="kc">None</span>  <span class="c1"># the parts before `%5B`/`%5D` were replaced, split only when needed</span>
+
+    <span class="n">skip_index</span><span class="p">:</span> <span class="nb">int</span> <span class="o">=</span> <span class="o">-</span><span class="mi">1</span>  <span class="c1"># Keep track of where the utf8 sentinel was found</span>
+    <span class="n">i</span><span class="p">:</span> <span class="nb">int</span>
+
+    <span class="n">charset</span><span class="p">:</span> <span class="n">Charset</span> <span class="o">=</span> <span class="n">options</span><span class="o">.</span><span class="n">charset</span>
+
+    <span class="c1"># Probe for `utf8=` charset sentinel and adjust decoding charset accordingly.</span>
+    <span class="k">if</span> <span class="n">options</span><span class="o">.</span><span class="n">charset_sentinel</span><span class="p">:</span>
+        <span class="k">for</span> <span class="n">i</span><span class="p">,</span> <span class="n">_part</span> <span class="ow">in</span> <span class="nb">enumerate</span><span class="p">(</span><span class="n">parts</span><span class="p">):</span>
+            <span class="k">if</span> <span class="n">_part</span><span class="o">.</span><span class="n">startswith</span><span class="p">(</span><span class="s2">"utf8="</span><span class="p">):</span>
+                <span class="c1"># percent escapes are case-insensitive, so the sentinel matches in either hex case</span>
+                <span class="nb">sentinel</span><span class="p">:</span> <span class="nb">str</span> <span class="o">=</span> <span class="n">_part</span><span class="o">.</span><span class="n">lower</span><span class="p">()</span>
+                <span class="k">if</span> <span class="nb">sentinel</span> <span class="o">==</span> <span class="n">_CHARSET_SENTINEL</span><span class="p">:</span>
+                    <span class="n">charset</span> <span class="o">=</span> <span class="n">Charset</span><span class="o">.</span><span class="n">UTF8</span>
+                <span class="k">elif</span> <span class="nb">sentinel</span> <span class="o">==</span> <span class="n">_ISO_SENTINEL</span><span class="p">:</span>
+                    <span class="n">charset</span> <span class="o">=</span> <span class="n">Charset</span><span class="o">.</span><span class="n">LATIN1</span>
+                <span class="n">skip_index</span> <span class="o">=</span> <span class="n">i</span>
+                <span class="k">break</span>
+
+    <span class="c1"># Local, non-optional decoder reference for type-checkers</span>
+    <span class="n">default_decoder</span> <span class="o">=</span> <span class="n">DecodeUtils</span><span class="o">.</span><span class="n">decode</span>
+    <span class="n">decoder_fn</span><span class="p">:</span> <span class="n">t</span><span class="o">.</span><span class="n">Callable</span><span class="p">[</span><span class="o">...</span><span class="p">,</span> <span class="n">t</span><span class="o">.</span><span class="n">Optional</span><span class="p">[</span><span class="nb">str</span><span class="p">]]</span> <span class="o">=</span> <span class="n">options</span><span class="o">.</span><span class="n">decoder</span> <span class="ow">or</span> <span class="n">default_decoder</span>
+    <span class="c1"># Classmethod lookups bind a new method object to the same underlying function.</span>
+    <span class="n">custom_decoder</span><span class="p">:</span> <span class="nb">bool</span> <span class="o">=</span> <span class="nb">getattr</span><span class="p">(</span><span class="n">decoder_fn</span><span class="p">,</span> <span class="s2">"__func__"</span><span class="p">,</span> <span class="n">decoder_fn</span><span class="p">)</span> <span class="ow">is</span> <span class="ow">not</span> <span class="nb">getattr</span><span class="p">(</span>
+        <span class="n">default_decoder</span><span class="p">,</span> <span class="s2">"__func__"</span><span class="p">,</span> <span class="n">default_decoder</span>
+    <span class="p">)</span>
+    <span class="c1"># Only a custom decoder can return containers, so only its values are watched for the merge limit.</span>
+    <span class="n">watched</span><span class="p">:</span> <span class="n">t</span><span class="o">.</span><span class="n">Optional</span><span class="p">[</span><span class="n">MergeBudget</span><span class="p">]</span> <span class="o">=</span> <span class="n">budget</span> <span class="k">if</span> <span class="n">custom_decoder</span> <span class="k">else</span> <span class="kc">None</span>
+    <span class="k">if</span> <span class="n">watched</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
+        <span class="n">watched</span><span class="o">.</span><span class="n">parts</span> <span class="o">=</span> <span class="n">parts</span>
+    <span class="n">duplicates</span><span class="p">:</span> <span class="n">Duplicates</span> <span class="o">=</span> <span class="n">options</span><span class="o">.</span><span class="n">duplicates</span>
+    <span class="c1"># The log orders the values of a key that is sent both plain and with `[]`. The library's own decoder cannot write</span>
+    <span class="c1"># `[]` into a key unless the text holds it.</span>
+    <span class="n">log</span><span class="p">:</span> <span class="n">t</span><span class="o">.</span><span class="n">Optional</span><span class="p">[</span><span class="n">t</span><span class="o">.</span><span class="n">List</span><span class="p">[</span><span class="n">t</span><span class="o">.</span><span class="n">Tuple</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="n">t</span><span class="o">.</span><span class="n">Any</span><span class="p">]]]</span> <span class="o">=</span> <span class="p">(</span>
+        <span class="p">[]</span>
+        <span class="k">if</span> <span class="n">duplicates</span> <span class="o">==</span> <span class="n">Duplicates</span><span class="o">.</span><span class="n">COMBINE</span> <span class="ow">and</span> <span class="n">options</span><span class="o">.</span><span class="n">parse_lists</span> <span class="ow">and</span> <span class="p">(</span><span class="n">custom_decoder</span> <span class="ow">or</span> <span class="s2">"[]"</span> <span class="ow">in</span> <span class="n">clean_str</span><span class="p">)</span>
+        <span class="k">else</span> <span class="kc">None</span>
+    <span class="p">)</span>
+    <span class="n">has_bracket_key</span><span class="p">:</span> <span class="nb">bool</span> <span class="o">=</span> <span class="kc">False</span>
+    <span class="n">has_pair</span><span class="p">:</span> <span class="nb">bool</span> <span class="o">=</span> <span class="kc">False</span>
+
+    <span class="c1"># Iterate over parts and decode each key/value pair.</span>
+    <span class="k">for</span> <span class="n">i</span><span class="p">,</span> <span class="n">part</span> <span class="ow">in</span> <span class="nb">enumerate</span><span class="p">(</span><span class="n">parts</span><span class="p">):</span>
+        <span class="k">if</span> <span class="n">i</span> <span class="o">==</span> <span class="n">skip_index</span><span class="p">:</span>
+            <span class="k">continue</span>
+
+        <span class="k">if</span> <span class="ow">not</span> <span class="n">part</span><span class="p">:</span>
+            <span class="k">continue</span>
+        <span class="c1"># `]=` lets a bracket group contain `=` (`a[&gt;=]=23`), but only a group that opens before the first `=`.</span>
+        <span class="n">equals_pos</span><span class="p">:</span> <span class="nb">int</span> <span class="o">=</span> <span class="n">part</span><span class="o">.</span><span class="n">find</span><span class="p">(</span><span class="s2">"="</span><span class="p">)</span>
+        <span class="n">bracket_equals_pos</span><span class="p">:</span> <span class="nb">int</span> <span class="o">=</span> <span class="n">part</span><span class="o">.</span><span class="n">find</span><span class="p">(</span><span class="s2">"]="</span><span class="p">)</span>
+        <span class="n">pos</span><span class="p">:</span> <span class="nb">int</span> <span class="o">=</span> <span class="n">equals_pos</span>
+        <span class="k">if</span> <span class="n">bracket_equals_pos</span> <span class="o">!=</span> <span class="o">-</span><span class="mi">1</span> <span class="ow">and</span> <span class="n">bracket_equals_pos</span> <span class="o">+</span> <span class="mi">1</span> <span class="o">!=</span> <span class="n">equals_pos</span><span class="p">:</span>
+            <span class="k">if</span> <span class="n">part</span><span class="o">.</span><span class="n">rfind</span><span class="p">(</span><span class="s2">"["</span><span class="p">,</span> <span class="mi">0</span><span class="p">,</span> <span class="n">equals_pos</span><span class="p">)</span> <span class="o">!=</span> <span class="o">-</span><span class="mi">1</span><span class="p">:</span>
+                <span class="n">pos</span> <span class="o">=</span> <span class="n">bracket_equals_pos</span> <span class="o">+</span> <span class="mi">1</span>
+            <span class="k">else</span><span class="p">:</span>
+                <span class="c1"># No group opens before the first `=`: only a literal `]=` still ends the key after it.</span>
+                <span class="k">if</span> <span class="n">raw_parts</span> <span class="ow">is</span> <span class="kc">None</span><span class="p">:</span>
+                    <span class="n">raw_parts</span> <span class="o">=</span> <span class="n">_split_parts</span><span class="p">(</span><span class="n">raw_str</span><span class="p">,</span> <span class="n">options</span><span class="p">,</span> <span class="n">limit</span><span class="p">)</span>
+                <span class="k">if</span> <span class="nb">len</span><span class="p">(</span><span class="n">raw_parts</span><span class="p">)</span> <span class="o">!=</span> <span class="nb">len</span><span class="p">(</span><span class="n">parts</span><span class="p">)</span> <span class="ow">or</span> <span class="s2">"]="</span> <span class="ow">in</span> <span class="n">raw_parts</span><span class="p">[</span><span class="n">i</span><span class="p">]:</span>
+                    <span class="n">pos</span> <span class="o">=</span> <span class="n">bracket_equals_pos</span> <span class="o">+</span> <span class="mi">1</span>
+        <span class="c1"># `[]` belongs to the key, so anchor strictly at the key/value split point (the end of a bare key), not in values.</span>
+        <span class="n">key_end</span><span class="p">:</span> <span class="nb">int</span> <span class="o">=</span> <span class="nb">len</span><span class="p">(</span><span class="n">part</span><span class="p">)</span> <span class="k">if</span> <span class="n">pos</span> <span class="o">==</span> <span class="o">-</span><span class="mi">1</span> <span class="k">else</span> <span class="n">pos</span>
+        <span class="n">bracket_array_assignment</span><span class="p">:</span> <span class="nb">bool</span> <span class="o">=</span> <span class="n">key_end</span> <span class="o">&gt;</span> <span class="mi">1</span> <span class="ow">and</span> <span class="n">part</span><span class="p">[</span><span class="n">key_end</span> <span class="o">-</span> <span class="mi">2</span> <span class="p">:</span> <span class="n">key_end</span><span class="p">]</span> <span class="o">==</span> <span class="s2">"[]"</span>
+
+        <span class="c1"># Decode key and value with a key-aware decoder; skip pairs whose key decodes to None</span>
+        <span class="n">split</span><span class="p">:</span> <span class="nb">bool</span> <span class="o">=</span> <span class="kc">False</span>  <span class="c1"># whether the value was split at its commas</span>
+        <span class="n">raw_key</span><span class="p">:</span> <span class="nb">str</span> <span class="o">=</span> <span class="s2">""</span>
+        <span class="k">if</span> <span class="n">pos</span> <span class="o">==</span> <span class="o">-</span><span class="mi">1</span><span class="p">:</span>
+            <span class="n">key_decoded</span><span class="p">:</span> <span class="n">t</span><span class="o">.</span><span class="n">Optional</span><span class="p">[</span><span class="nb">str</span><span class="p">]</span> <span class="o">=</span> <span class="n">decoder_fn</span><span class="p">(</span><span class="n">part</span><span class="p">,</span> <span class="n">charset</span><span class="p">,</span> <span class="n">kind</span><span class="o">=</span><span class="n">DecodeKind</span><span class="o">.</span><span class="n">KEY</span><span class="p">)</span>
+            <span class="k">if</span> <span class="n">key_decoded</span> <span class="ow">is</span> <span class="kc">None</span><span class="p">:</span>
+                <span class="k">continue</span>
+            <span class="n">key</span><span class="p">:</span> <span class="nb">str</span> <span class="o">=</span> <span class="n">key_decoded</span>
+            <span class="k">if</span> <span class="ow">not</span> <span class="n">key</span><span class="p">:</span>
+                <span class="k">continue</span>
+            <span class="k">if</span> <span class="n">options</span><span class="o">.</span><span class="n">decode_dot_in_keys</span> <span class="ow">and</span> <span class="s2">"</span><span class="si">%2e</span><span class="s2">"</span> <span class="ow">in</span> <span class="n">key</span><span class="p">:</span>
+                <span class="c1"># these escapes are decoded case-insensitively later, so give each one a single spelling for `duplicates`</span>
+                <span class="n">key</span> <span class="o">=</span> <span class="n">key</span><span class="o">.</span><span class="n">replace</span><span class="p">(</span><span class="s2">"</span><span class="si">%2e</span><span class="s2">"</span><span class="p">,</span> <span class="s2">"</span><span class="si">%2E</span><span class="s2">"</span><span class="p">)</span>
+            <span class="n">val</span><span class="p">:</span> <span class="n">t</span><span class="o">.</span><span class="n">Any</span> <span class="o">=</span> <span class="kc">None</span> <span class="k">if</span> <span class="n">options</span><span class="o">.</span><span class="n">strict_null_handling</span> <span class="k">else</span> <span class="s2">""</span>
+        <span class="k">else</span><span class="p">:</span>
+            <span class="n">raw_key</span> <span class="o">=</span> <span class="n">part</span><span class="p">[:</span><span class="n">pos</span><span class="p">]</span>
+            <span class="n">key_decoded</span> <span class="o">=</span> <span class="n">decoder_fn</span><span class="p">(</span><span class="n">raw_key</span><span class="p">,</span> <span class="n">charset</span><span class="p">,</span> <span class="n">kind</span><span class="o">=</span><span class="n">DecodeKind</span><span class="o">.</span><span class="n">KEY</span><span class="p">)</span>
+            <span class="k">if</span> <span class="n">key_decoded</span> <span class="ow">is</span> <span class="kc">None</span><span class="p">:</span>
+                <span class="k">continue</span>
+            <span class="n">key</span> <span class="o">=</span> <span class="n">key_decoded</span>
+            <span class="k">if</span> <span class="ow">not</span> <span class="n">key</span><span class="p">:</span>
+                <span class="k">continue</span>
+            <span class="k">if</span> <span class="n">options</span><span class="o">.</span><span class="n">decode_dot_in_keys</span> <span class="ow">and</span> <span class="s2">"</span><span class="si">%2e</span><span class="s2">"</span> <span class="ow">in</span> <span class="n">key</span><span class="p">:</span>
+                <span class="c1"># these escapes are decoded case-insensitively later, so give each one a single spelling for `duplicates`</span>
+                <span class="n">key</span> <span class="o">=</span> <span class="n">key</span><span class="o">.</span><span class="n">replace</span><span class="p">(</span><span class="s2">"</span><span class="si">%2e</span><span class="s2">"</span><span class="p">,</span> <span class="s2">"</span><span class="si">%2E</span><span class="s2">"</span><span class="p">)</span>
+            <span class="n">current_len</span><span class="p">:</span> <span class="nb">int</span> <span class="o">=</span> <span class="p">(</span>
+                <span class="nb">len</span><span class="p">(</span><span class="n">obj</span><span class="p">[</span><span class="n">key</span><span class="p">])</span>
+                <span class="k">if</span> <span class="n">key</span> <span class="ow">in</span> <span class="n">obj</span>
+                <span class="ow">and</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">obj</span><span class="p">[</span><span class="n">key</span><span class="p">],</span> <span class="p">(</span><span class="nb">list</span><span class="p">,</span> <span class="nb">tuple</span><span class="p">))</span>
+                <span class="ow">and</span> <span class="p">(</span><span class="n">duplicates</span> <span class="o">==</span> <span class="n">Duplicates</span><span class="o">.</span><span class="n">COMBINE</span> <span class="ow">or</span> <span class="n">bracket_array_assignment</span><span class="p">)</span>
+                <span class="k">else</span> <span class="mi">0</span>
+            <span class="p">)</span>
+            <span class="n">parsed_value</span><span class="p">:</span> <span class="n">t</span><span class="o">.</span><span class="n">Any</span> <span class="o">=</span> <span class="n">_parse_array_value</span><span class="p">(</span>
+                <span class="n">part</span><span class="p">[</span><span class="n">pos</span> <span class="o">+</span> <span class="mi">1</span> <span class="p">:],</span>
+                <span class="n">options</span><span class="p">,</span>
+                <span class="n">current_len</span><span class="p">,</span>
+            <span class="p">)</span>
+            <span class="k">if</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">parsed_value</span><span class="p">,</span> <span class="p">(</span><span class="nb">list</span><span class="p">,</span> <span class="nb">tuple</span><span class="p">)):</span>
+                <span class="n">split</span> <span class="o">=</span> <span class="kc">True</span>
+                <span class="n">val</span> <span class="o">=</span> <span class="p">[</span><span class="n">decoder_fn</span><span class="p">(</span><span class="n">v</span><span class="p">,</span> <span class="n">charset</span><span class="p">,</span> <span class="n">kind</span><span class="o">=</span><span class="n">DecodeKind</span><span class="o">.</span><span class="n">VALUE</span><span class="p">)</span> <span class="k">for</span> <span class="n">v</span> <span class="ow">in</span> <span class="n">parsed_value</span><span class="p">]</span>
+            <span class="k">else</span><span class="p">:</span>
+                <span class="n">val</span> <span class="o">=</span> <span class="n">decoder_fn</span><span class="p">(</span><span class="n">parsed_value</span><span class="p">,</span> <span class="n">charset</span><span class="p">,</span> <span class="n">kind</span><span class="o">=</span><span class="n">DecodeKind</span><span class="o">.</span><span class="n">VALUE</span><span class="p">)</span>
+            <span class="k">if</span> <span class="n">watched</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
+                <span class="k">if</span> <span class="n">split</span><span class="p">:</span>
+                    <span class="n">watched</span><span class="o">.</span><span class="n">entries</span> <span class="o">+=</span> <span class="nb">len</span><span class="p">(</span><span class="n">val</span><span class="p">)</span>
+                <span class="k">for</span> <span class="n">item</span> <span class="ow">in</span> <span class="n">val</span> <span class="k">if</span> <span class="n">split</span> <span class="k">else</span> <span class="p">(</span><span class="n">val</span><span class="p">,):</span>
+                    <span class="c1"># Most values are text, and testing each against an abstract type is slow.</span>
+                    <span class="k">if</span> <span class="n">item</span><span class="o">.</span><span class="vm">__class__</span> <span class="ow">is</span> <span class="ow">not</span> <span class="nb">str</span> <span class="ow">and</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">item</span><span class="p">,</span> <span class="n">CONTAINER_INPUT_TYPES</span><span class="p">):</span>
+                        <span class="n">watched</span><span class="o">.</span><span class="n">note</span><span class="p">(</span><span class="n">item</span><span class="p">)</span>
+
+        <span class="c1"># Testing text runs nothing of the caller's, so it is left out when entities are not interpreted anyway.</span>
+        <span class="k">if</span> <span class="p">(</span>
+            <span class="p">(</span><span class="nb">type</span><span class="p">(</span><span class="n">val</span><span class="p">)</span> <span class="ow">is</span> <span class="ow">not</span> <span class="nb">str</span> <span class="ow">or</span> <span class="n">options</span><span class="o">.</span><span class="n">interpret_numeric_entities</span><span class="p">)</span>  <span class="c1"># pylint: disable=unidiomatic-typecheck</span>
+            <span class="ow">and</span> <span class="n">_is_truthy_for_entity_interpretation</span><span class="p">(</span><span class="n">val</span><span class="p">)</span>
+            <span class="ow">and</span> <span class="n">options</span><span class="o">.</span><span class="n">interpret_numeric_entities</span>
+            <span class="ow">and</span> <span class="n">charset</span> <span class="o">==</span> <span class="n">Charset</span><span class="o">.</span><span class="n">LATIN1</span>
+        <span class="p">):</span>
+            <span class="k">if</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">val</span><span class="p">,</span> <span class="p">(</span><span class="nb">list</span><span class="p">,</span> <span class="nb">tuple</span><span class="p">)):</span>
+                <span class="k">if</span> <span class="n">watched</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
+                    <span class="n">watched</span><span class="o">.</span><span class="n">charge</span><span class="p">(</span><span class="n">val</span><span class="p">)</span>  <span class="c1"># the list is copied</span>
+                <span class="n">val</span> <span class="o">=</span> <span class="p">[</span>
+                    <span class="p">(</span>
+                        <span class="n">_interpret_numeric_entities</span><span class="p">(</span><span class="n">item</span> <span class="k">if</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">item</span><span class="p">,</span> <span class="nb">str</span><span class="p">)</span> <span class="k">else</span> <span class="nb">str</span><span class="p">(</span><span class="n">item</span><span class="p">))</span>
+                        <span class="k">if</span> <span class="n">_is_truthy_for_entity_interpretation</span><span class="p">(</span><span class="n">item</span><span class="p">)</span>
+                        <span class="k">else</span> <span class="n">item</span>
+                    <span class="p">)</span>
+                    <span class="k">for</span> <span class="n">item</span> <span class="ow">in</span> <span class="n">val</span>
+                <span class="p">]</span>
+            <span class="k">else</span><span class="p">:</span>
+                <span class="n">val</span> <span class="o">=</span> <span class="n">_interpret_numeric_entities</span><span class="p">(</span><span class="n">val</span> <span class="k">if</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">val</span><span class="p">,</span> <span class="nb">str</span><span class="p">)</span> <span class="k">else</span> <span class="nb">str</span><span class="p">(</span><span class="n">val</span><span class="p">))</span>
+
+        <span class="c1"># Upstream parity: if key ends with "[]=", only wrap values that are already arrays</span>
+        <span class="c1"># (typically produced by comma splitting), preserving list-of-lists semantics.</span>
+        <span class="k">if</span> <span class="n">bracket_array_assignment</span> <span class="ow">and</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">val</span><span class="p">,</span> <span class="p">(</span><span class="nb">list</span><span class="p">,</span> <span class="nb">tuple</span><span class="p">)):</span>
+            <span class="n">val</span> <span class="o">=</span> <span class="p">[</span><span class="n">val</span><span class="p">]</span>
+
+        <span class="c1"># Logged before soft comma-overflow promotion below, since later duplicates grow that object in place.</span>
+        <span class="k">if</span> <span class="n">log</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
+            <span class="n">log</span><span class="o">.</span><span class="n">append</span><span class="p">((</span><span class="n">key</span><span class="p">,</span> <span class="n">val</span><span class="p">))</span>
+
+        <span class="k">if</span> <span class="n">options</span><span class="o">.</span><span class="n">comma</span> <span class="ow">and</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">val</span><span class="p">,</span> <span class="p">(</span><span class="nb">list</span><span class="p">,</span> <span class="nb">tuple</span><span class="p">))</span> <span class="ow">and</span> <span class="nb">len</span><span class="p">(</span><span class="n">val</span><span class="p">)</span> <span class="o">&gt;</span> <span class="n">options</span><span class="o">.</span><span class="n">list_limit</span><span class="p">:</span>
+            <span class="k">if</span> <span class="n">options</span><span class="o">.</span><span class="n">raise_on_limit_exceeded</span><span class="p">:</span>
+                <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span><span class="n">_list_limit_exceeded_message</span><span class="p">(</span><span class="n">options</span><span class="o">.</span><span class="n">list_limit</span><span class="p">))</span>  <span class="c1"># pragma: no cover - pre-split guard</span>
+            <span class="k">if</span> <span class="n">watched</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
+                <span class="n">watched</span><span class="o">.</span><span class="n">charge</span><span class="p">(</span><span class="n">val</span><span class="p">)</span>
+            <span class="n">val</span> <span class="o">=</span> <span class="n">CommaOverflowDict</span><span class="p">(</span>
+                <span class="p">{</span><span class="nb">str</span><span class="p">(</span><span class="n">idx</span><span class="p">):</span> <span class="n">item</span> <span class="k">for</span> <span class="n">idx</span><span class="p">,</span> <span class="n">item</span> <span class="ow">in</span> <span class="nb">enumerate</span><span class="p">(</span><span class="n">val</span><span class="p">)},</span>
+                <span class="n">max_index</span><span class="o">=</span><span class="nb">len</span><span class="p">(</span><span class="n">val</span><span class="p">)</span> <span class="o">-</span> <span class="mi">1</span><span class="p">,</span>
+            <span class="p">)</span>
+
+        <span class="n">existing</span><span class="p">:</span> <span class="nb">bool</span> <span class="o">=</span> <span class="n">key</span> <span class="ow">in</span> <span class="n">obj</span>
+        <span class="k">if</span> <span class="n">log</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span> <span class="ow">and</span> <span class="ow">not</span> <span class="n">existing</span> <span class="ow">and</span> <span class="ow">not</span> <span class="n">has_pair</span><span class="p">:</span>
+            <span class="k">if</span> <span class="n">key</span><span class="o">.</span><span class="n">endswith</span><span class="p">(</span><span class="s2">"[]"</span><span class="p">):</span>
+                <span class="n">has_bracket_key</span> <span class="o">=</span> <span class="kc">True</span>
+                <span class="n">has_pair</span> <span class="o">=</span> <span class="n">key</span><span class="p">[:</span><span class="o">-</span><span class="mi">2</span><span class="p">]</span> <span class="ow">in</span> <span class="n">obj</span>
+            <span class="k">elif</span> <span class="n">has_bracket_key</span><span class="p">:</span>
+                <span class="n">has_pair</span> <span class="o">=</span> <span class="sa">f</span><span class="s2">"</span><span class="si">{</span><span class="n">key</span><span class="si">}</span><span class="s2">[]"</span> <span class="ow">in</span> <span class="n">obj</span>
+        <span class="n">part_duplicates</span><span class="p">:</span> <span class="n">Duplicates</span> <span class="o">=</span> <span class="n">Duplicates</span><span class="o">.</span><span class="n">COMBINE</span> <span class="k">if</span> <span class="n">bracket_array_assignment</span> <span class="k">else</span> <span class="n">duplicates</span>
+
+        <span class="c1"># Combine/overwrite according to the configured duplicates policy.</span>
+        <span class="k">if</span> <span class="n">existing</span> <span class="ow">and</span> <span class="n">part_duplicates</span> <span class="o">==</span> <span class="n">Duplicates</span><span class="o">.</span><span class="n">COMBINE</span><span class="p">:</span>
+            <span class="k">if</span> <span class="n">watched</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
+                <span class="c1"># Both are copied into the combined list.</span>
+                <span class="n">watched</span><span class="o">.</span><span class="n">charge</span><span class="p">(</span><span class="n">obj</span><span class="p">[</span><span class="n">key</span><span class="p">])</span>
+                <span class="n">watched</span><span class="o">.</span><span class="n">charge</span><span class="p">(</span><span class="n">val</span><span class="p">)</span>
+            <span class="c1"># The callback container graph is copied together after parsing.</span>
+            <span class="n">obj</span><span class="p">[</span><span class="n">key</span><span class="p">]</span> <span class="o">=</span> <span class="n">Utils</span><span class="o">.</span><span class="n">combine</span><span class="p">(</span>
+                <span class="n">obj</span><span class="p">[</span><span class="n">key</span><span class="p">],</span>
+                <span class="n">val</span><span class="p">,</span>
+                <span class="n">options</span><span class="p">,</span>
+                <span class="n">_copy_appended_values</span><span class="o">=</span><span class="kc">False</span><span class="p">,</span>
+                <span class="n">_own</span><span class="o">=</span><span class="n">key</span> <span class="ow">in</span> <span class="n">combined</span> <span class="ow">and</span> <span class="n">obj</span><span class="p">[</span><span class="n">key</span><span class="p">]</span> <span class="ow">is</span> <span class="n">combined</span><span class="p">[</span><span class="n">key</span><span class="p">],</span>
+            <span class="p">)</span>
+            <span class="n">combined</span><span class="p">[</span><span class="n">key</span><span class="p">]</span> <span class="o">=</span> <span class="n">obj</span><span class="p">[</span><span class="n">key</span><span class="p">]</span>
+        <span class="k">elif</span> <span class="ow">not</span> <span class="n">existing</span> <span class="ow">or</span> <span class="n">part_duplicates</span> <span class="o">==</span> <span class="n">Duplicates</span><span class="o">.</span><span class="n">LAST</span><span class="p">:</span>
+            <span class="n">obj</span><span class="p">[</span><span class="n">key</span><span class="p">]</span> <span class="o">=</span> <span class="n">val</span>
+
+    <span class="k">if</span> <span class="n">has_pair</span> <span class="ow">and</span> <span class="n">log</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
+        <span class="n">_fold_bracket_spellings</span><span class="p">(</span><span class="n">obj</span><span class="p">,</span> <span class="n">log</span><span class="p">,</span> <span class="n">options</span><span class="p">,</span> <span class="n">watched</span><span class="p">)</span>
+
+    <span class="k">if</span> <span class="n">custom_decoder</span> <span class="ow">and</span> <span class="nb">any</span><span class="p">(</span><span class="nb">isinstance</span><span class="p">(</span><span class="n">value</span><span class="p">,</span> <span class="n">CONTAINER_INPUT_TYPES</span><span class="p">)</span> <span class="k">for</span> <span class="n">value</span> <span class="ow">in</span> <span class="n">obj</span><span class="o">.</span><span class="n">values</span><span class="p">()):</span>
+        <span class="c1"># Copy all callback containers together to preserve aliases and cycles across tokens.</span>
+        <span class="c1"># What the copy holds includes lists made here, so only what it finds shared is kept.</span>
+        <span class="n">found</span><span class="p">:</span> <span class="n">MergeBudget</span> <span class="o">=</span> <span class="n">MergeBudget</span><span class="p">()</span>
+        <span class="n">copied</span><span class="p">:</span> <span class="n">t</span><span class="o">.</span><span class="n">Dict</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="n">t</span><span class="o">.</span><span class="n">Any</span><span class="p">]</span> <span class="o">=</span> <span class="n">_copy_input</span><span class="p">(</span><span class="n">obj</span><span class="p">,</span> <span class="n">found</span><span class="p">)</span>
+        <span class="k">if</span> <span class="n">watched</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span> <span class="ow">and</span> <span class="p">(</span><span class="n">watched</span><span class="o">.</span><span class="n">shared</span> <span class="ow">or</span> <span class="n">found</span><span class="o">.</span><span class="n">shared</span><span class="p">):</span>
+            <span class="n">watched</span><span class="o">.</span><span class="n">shared</span> <span class="o">=</span> <span class="kc">True</span>
+            <span class="n">watched</span><span class="o">.</span><span class="n">record_made</span><span class="p">(</span><span class="n">obj</span><span class="p">)</span>  <span class="c1"># only a shared input is counted</span>
+        <span class="k">return</span> <span class="n">copied</span>
+    <span class="k">return</span> <span class="n">obj</span>
+</pre></div>
+
+          </div>
+          
+        </div>
+      </div>
+      <div class="sphinxsidebar" role="navigation" aria-label="Main">
+        <div class="sphinxsidebarwrapper">
+<h1 class="logo"><a href="../../index.html">qs-codec</a></h1>
+
+
+
+
+
+
+
+
+
+<search id="searchbox" style="display: none" role="search">
+    <div class="searchformwrapper">
+    <form class="search" action="../../search.html" method="get">
+      <input type="text" name="q" aria-labelledby="searchlabel" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" placeholder="Search"/>
+      <input type="submit" value="Go" />
+    </form>
+    </div>
+</search>
+<script>document.getElementById('searchbox').style.display = "block"</script><h3>Navigation</h3>
+<p class="caption" role="heading"><span class="caption-text">Contents:</span></p>
+<ul>
+<li class="toctree-l1"><a class="reference internal" href="../../README.html">Thread safety</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../README.html#working-with-urls">Working with URLs</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../README.html#decoding">Decoding</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../README.html#encoding">Encoding</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../README.html#handling-none-values">Handling <code class="docutils literal notranslate"><span class="pre">None</span></code> values</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../README.html#dealing-with-special-character-sets">Dealing with special character sets</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../README.html#rfc-3986-rfc-1738-and-whatwg-encoding">RFC 3986, RFC 1738, and WHATWG encoding</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../README.html#security-compatibility-notes-qs-v6-17-2">Security &amp; compatibility notes (<code class="docutils literal notranslate"><span class="pre">qs</span></code> v6.17.2)</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../modules.html">qs_codec</a></li>
+</ul>
+
+<div class="relations">
+<h3>Related Topics</h3>
+<ul>
+  <li><a href="../../index.html">Documentation overview</a><ul>
+  <li><a href="../index.html">Module code</a><ul>
+  </ul></li>
+  </ul></li>
+</ul>
+</div>
+
+
+
+
+
+
+
+
+        </div>
+      </div>
+      <div class="clearer"></div>
+    </div>
+    <div class="footer">
+      &#169;2026, Klemen Tusar.
+      
+      |
+      Powered by <a href="https://www.sphinx-doc.org/">Sphinx 9.2.0</a>
+      &amp; <a href="https://alabaster.readthedocs.io">Alabaster 1.0.0</a>
+      
+    </div>
+
+    
+
+    
+  </body>
+</html>

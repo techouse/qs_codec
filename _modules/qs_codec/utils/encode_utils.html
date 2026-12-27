@@ -1,0 +1,529 @@
+<!DOCTYPE html>
+
+<html lang="en" data-content_root="../../../">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>qs_codec.utils.encode_utils &#8212; qs-codec 2.0.0 documentation</title>
+    <link rel="stylesheet" type="text/css" href="../../../_static/pygments.css?v=5ecbeea2" />
+    <link rel="stylesheet" type="text/css" href="../../../_static/basic.css?v=b08954a9" />
+    <link rel="stylesheet" type="text/css" href="../../../_static/alabaster.css?v=27fed22d" />
+    <script src="../../../_static/documentation_options.js?v=51b770b3"></script>
+    <script src="../../../_static/doctools.js?v=fd6eb6e6"></script>
+    <script src="../../../_static/sphinx_highlight.js?v=6ffebe34"></script>
+    <link rel="index" title="Index" href="../../../genindex.html" />
+    <link rel="search" title="Search" href="../../../search.html" />
+   
+  <link rel="stylesheet" href="../../../_static/custom.css" type="text/css" />
+  
+
+  
+  
+
+  </head><body>
+  
+
+    <div class="document">
+      <div class="documentwrapper">
+        <div class="bodywrapper">
+          
+
+          <div class="body" role="main">
+            
+  <h1>Source code for qs_codec.utils.encode_utils</h1><div class="highlight"><pre>
+<span></span><span class="sd">"""A collection of encode utility methods used by the library."""</span>
+
+<span class="kn">import</span><span class="w"> </span><span class="nn">re</span>
+<span class="kn">import</span><span class="w"> </span><span class="nn">typing</span><span class="w"> </span><span class="k">as</span><span class="w"> </span><span class="nn">t</span>
+<span class="kn">from</span><span class="w"> </span><span class="nn">contextvars</span><span class="w"> </span><span class="kn">import</span> <span class="n">ContextVar</span>
+<span class="kn">from</span><span class="w"> </span><span class="nn">datetime</span><span class="w"> </span><span class="kn">import</span> <span class="n">datetime</span>
+<span class="kn">from</span><span class="w"> </span><span class="nn">decimal</span><span class="w"> </span><span class="kn">import</span> <span class="n">Decimal</span>
+<span class="kn">from</span><span class="w"> </span><span class="nn">enum</span><span class="w"> </span><span class="kn">import</span> <span class="n">Enum</span>
+<span class="kn">from</span><span class="w"> </span><span class="nn">types</span><span class="w"> </span><span class="kn">import</span> <span class="n">MappingProxyType</span>
+
+<span class="kn">from</span><span class="w"> </span><span class="nn">..enums.charset</span><span class="w"> </span><span class="kn">import</span> <span class="n">Charset</span>
+<span class="kn">from</span><span class="w"> </span><span class="nn">..enums.format</span><span class="w"> </span><span class="kn">import</span> <span class="n">Format</span>
+<span class="kn">from</span><span class="w"> </span><span class="nn">..models.undefined</span><span class="w"> </span><span class="kn">import</span> <span class="n">Undefined</span>
+<span class="kn">from</span><span class="w"> </span><span class="nn">.js_number</span><span class="w"> </span><span class="kn">import</span> <span class="n">to_js_string</span>
+
+<span class="c1"># Active `[True]` scope while `encode` hands the items of a comma list to an encoder. An item arrives there as it is,</span>
+<span class="c1"># and `EncodeUtils.encode` then joins a nested list, whether it is the encoder itself or a custom encoder delegates to</span>
+<span class="c1"># it. Expiring `scope[0] = False` on exit prevents copied async contexts (such as `asyncio.create_task`) from observing</span>
+<span class="c1"># COMMA mode after the owning `encode()` call returns, while preserving `ContextVar.reset` restoration for nested calls.</span>
+<span class="n">encoding_comma_items</span><span class="p">:</span> <span class="s2">"ContextVar[t.Optional[t.List[bool]]]"</span> <span class="o">=</span> <span class="n">ContextVar</span><span class="p">(</span>
+    <span class="s2">"qs_codec_encoding_comma_items"</span><span class="p">,</span>
+    <span class="n">default</span><span class="o">=</span><span class="kc">None</span><span class="p">,</span>
+<span class="p">)</span>
+
+
+<div class="viewcode-block" id="EncodeUtils">
+<a class="viewcode-back" href="../../../qs_codec.utils.html#qs_codec.utils.encode_utils.EncodeUtils">[docs]</a>
+<span class="k">class</span><span class="w"> </span><span class="nc">EncodeUtils</span><span class="p">:</span>
+<span class="w">    </span><span class="sd">"""A collection of encode utility methods used by the library."""</span>
+
+    <span class="n">HEX_TABLE</span><span class="p">:</span> <span class="n">t</span><span class="o">.</span><span class="n">Tuple</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="o">...</span><span class="p">]</span> <span class="o">=</span> <span class="nb">tuple</span><span class="p">(</span><span class="sa">f</span><span class="s2">"%</span><span class="si">{</span><span class="n">i</span><span class="si">:</span><span class="s2">02X</span><span class="si">}</span><span class="s2">"</span> <span class="k">for</span> <span class="n">i</span> <span class="ow">in</span> <span class="nb">range</span><span class="p">(</span><span class="mi">256</span><span class="p">))</span>
+<span class="w">    </span><span class="sd">"""Hex table of all 256 characters"""</span>
+
+    <span class="n">SAFE_ALPHA</span><span class="p">:</span> <span class="n">t</span><span class="o">.</span><span class="n">Set</span><span class="p">[</span><span class="nb">int</span><span class="p">]</span> <span class="o">=</span> <span class="nb">set</span><span class="p">(</span><span class="nb">range</span><span class="p">(</span><span class="mh">0x30</span><span class="p">,</span> <span class="mh">0x3A</span><span class="p">))</span> <span class="o">|</span> <span class="nb">set</span><span class="p">(</span><span class="nb">range</span><span class="p">(</span><span class="mh">0x41</span><span class="p">,</span> <span class="mh">0x5B</span><span class="p">))</span> <span class="o">|</span> <span class="nb">set</span><span class="p">(</span><span class="nb">range</span><span class="p">(</span><span class="mh">0x61</span><span class="p">,</span> <span class="mh">0x7B</span><span class="p">))</span>
+<span class="w">    </span><span class="sd">"""0-9, A-Z, a-z"""</span>
+
+    <span class="n">SAFE_POINTS</span><span class="p">:</span> <span class="n">t</span><span class="o">.</span><span class="n">Set</span><span class="p">[</span><span class="nb">int</span><span class="p">]</span> <span class="o">=</span> <span class="n">SAFE_ALPHA</span> <span class="o">|</span> <span class="p">{</span><span class="mh">0x40</span><span class="p">,</span> <span class="mh">0x2A</span><span class="p">,</span> <span class="mh">0x5F</span><span class="p">,</span> <span class="mh">0x2D</span><span class="p">,</span> <span class="mh">0x2B</span><span class="p">,</span> <span class="mh">0x2E</span><span class="p">,</span> <span class="mh">0x2F</span><span class="p">}</span>
+<span class="w">    </span><span class="sd">"""0-9, A-Z, a-z, @, *, _, -, +, ., /"""</span>
+
+    <span class="n">RFC1738_SAFE_POINTS</span><span class="p">:</span> <span class="n">t</span><span class="o">.</span><span class="n">Set</span><span class="p">[</span><span class="nb">int</span><span class="p">]</span> <span class="o">=</span> <span class="n">SAFE_POINTS</span> <span class="o">|</span> <span class="p">{</span><span class="mh">0x28</span><span class="p">,</span> <span class="mh">0x29</span><span class="p">}</span>
+<span class="w">    </span><span class="sd">"""0-9, A-Z, a-z, @, *, _, -, +, ., /, (, )"""</span>
+
+    <span class="n">SAFE_CHARS</span><span class="p">:</span> <span class="n">t</span><span class="o">.</span><span class="n">Set</span><span class="p">[</span><span class="nb">int</span><span class="p">]</span> <span class="o">=</span> <span class="n">SAFE_ALPHA</span> <span class="o">|</span> <span class="p">{</span><span class="mh">0x2D</span><span class="p">,</span> <span class="mh">0x2E</span><span class="p">,</span> <span class="mh">0x5F</span><span class="p">,</span> <span class="mh">0x7E</span><span class="p">}</span>
+<span class="w">    </span><span class="sd">"""0-9, A-Z, a-z, -, ., _, ~"""</span>
+
+    <span class="n">RFC1738_SAFE_CHARS</span><span class="p">:</span> <span class="n">t</span><span class="o">.</span><span class="n">Set</span><span class="p">[</span><span class="nb">int</span><span class="p">]</span> <span class="o">=</span> <span class="n">SAFE_CHARS</span> <span class="o">|</span> <span class="p">{</span><span class="mh">0x28</span><span class="p">,</span> <span class="mh">0x29</span><span class="p">}</span>
+<span class="w">    </span><span class="sd">"""0-9, A-Z, a-z, -, ., _, ~, (, )"""</span>
+
+    <span class="n">WHATWG_SAFE_CHARS</span><span class="p">:</span> <span class="n">t</span><span class="o">.</span><span class="n">Set</span><span class="p">[</span><span class="nb">int</span><span class="p">]</span> <span class="o">=</span> <span class="n">SAFE_ALPHA</span> <span class="o">|</span> <span class="p">{</span><span class="mh">0x2A</span><span class="p">,</span> <span class="mh">0x2D</span><span class="p">,</span> <span class="mh">0x2E</span><span class="p">,</span> <span class="mh">0x5F</span><span class="p">}</span>
+<span class="w">    </span><span class="sd">"""0-9, A-Z, a-z, *, -, ., _ (WHATWG application/x-www-form-urlencoded)"""</span>
+
+    <span class="n">SAFE_POINTS_ASCII</span><span class="p">:</span> <span class="n">t</span><span class="o">.</span><span class="n">Tuple</span><span class="p">[</span><span class="nb">bool</span><span class="p">,</span> <span class="o">...</span><span class="p">]</span> <span class="o">=</span> <span class="nb">tuple</span><span class="p">(</span><span class="nb">map</span><span class="p">(</span><span class="n">SAFE_POINTS</span><span class="o">.</span><span class="fm">__contains__</span><span class="p">,</span> <span class="nb">range</span><span class="p">(</span><span class="mh">0x80</span><span class="p">)))</span>
+    <span class="n">RFC1738_SAFE_POINTS_ASCII</span><span class="p">:</span> <span class="n">t</span><span class="o">.</span><span class="n">Tuple</span><span class="p">[</span><span class="nb">bool</span><span class="p">,</span> <span class="o">...</span><span class="p">]</span> <span class="o">=</span> <span class="nb">tuple</span><span class="p">(</span><span class="nb">map</span><span class="p">(</span><span class="n">RFC1738_SAFE_POINTS</span><span class="o">.</span><span class="fm">__contains__</span><span class="p">,</span> <span class="nb">range</span><span class="p">(</span><span class="mh">0x80</span><span class="p">)))</span>
+    <span class="n">SAFE_CHARS_ASCII</span><span class="p">:</span> <span class="n">t</span><span class="o">.</span><span class="n">Tuple</span><span class="p">[</span><span class="nb">bool</span><span class="p">,</span> <span class="o">...</span><span class="p">]</span> <span class="o">=</span> <span class="nb">tuple</span><span class="p">(</span><span class="nb">map</span><span class="p">(</span><span class="n">SAFE_CHARS</span><span class="o">.</span><span class="fm">__contains__</span><span class="p">,</span> <span class="nb">range</span><span class="p">(</span><span class="mh">0x80</span><span class="p">)))</span>
+    <span class="n">RFC1738_SAFE_CHARS_ASCII</span><span class="p">:</span> <span class="n">t</span><span class="o">.</span><span class="n">Tuple</span><span class="p">[</span><span class="nb">bool</span><span class="p">,</span> <span class="o">...</span><span class="p">]</span> <span class="o">=</span> <span class="nb">tuple</span><span class="p">(</span><span class="nb">map</span><span class="p">(</span><span class="n">RFC1738_SAFE_CHARS</span><span class="o">.</span><span class="fm">__contains__</span><span class="p">,</span> <span class="nb">range</span><span class="p">(</span><span class="mh">0x80</span><span class="p">)))</span>
+    <span class="n">WHATWG_SAFE_CHARS_ASCII</span><span class="p">:</span> <span class="n">t</span><span class="o">.</span><span class="n">Tuple</span><span class="p">[</span><span class="nb">bool</span><span class="p">,</span> <span class="o">...</span><span class="p">]</span> <span class="o">=</span> <span class="nb">tuple</span><span class="p">(</span><span class="nb">map</span><span class="p">(</span><span class="n">WHATWG_SAFE_CHARS</span><span class="o">.</span><span class="fm">__contains__</span><span class="p">,</span> <span class="nb">range</span><span class="p">(</span><span class="mh">0x80</span><span class="p">)))</span>
+
+    <span class="c1"># `escape` writes a surrogate pair as two `%uXXXX` units; browsers write one numeric entity per code point.</span>
+    <span class="n">_RE_LATIN1_ESCAPE_UNIT</span> <span class="o">=</span> <span class="n">re</span><span class="o">.</span><span class="n">compile</span><span class="p">(</span><span class="sa">r</span><span class="s2">"</span><span class="si">%u</span><span class="s2">(D[89AB][0-9A-F]</span><span class="si">{2}</span><span class="s2">)</span><span class="si">%u</span><span class="s2">(D[C-F][0-9A-F]</span><span class="si">{2}</span><span class="s2">)|</span><span class="si">%u</span><span class="s2">([0-9A-F]</span><span class="si">{4}</span><span class="s2">)"</span><span class="p">,</span> <span class="n">re</span><span class="o">.</span><span class="n">IGNORECASE</span><span class="p">)</span>
+
+<div class="viewcode-block" id="EncodeUtils.escape">
+<a class="viewcode-back" href="../../../qs_codec.utils.html#qs_codec.utils.encode_utils.EncodeUtils.escape">[docs]</a>
+    <span class="nd">@classmethod</span>
+    <span class="k">def</span><span class="w"> </span><span class="nf">escape</span><span class="p">(</span>
+        <span class="bp">cls</span><span class="p">,</span>
+        <span class="n">string</span><span class="p">:</span> <span class="nb">str</span><span class="p">,</span>
+        <span class="nb">format</span><span class="p">:</span> <span class="n">t</span><span class="o">.</span><span class="n">Optional</span><span class="p">[</span><span class="n">Format</span><span class="p">]</span> <span class="o">=</span> <span class="n">Format</span><span class="o">.</span><span class="n">RFC3986</span><span class="p">,</span>
+    <span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">str</span><span class="p">:</span>
+<span class="w">        </span><span class="sd">"""Emulate the legacy JavaScript escaping behavior.</span>
+
+<span class="sd">        This function operates on UTF-16 *code units* to emulate JavaScript's legacy `%uXXXX` behavior.</span>
+<span class="sd">        Non-BMP code points are first expanded into surrogate pairs via `_to_surrogates`, then each code unit is</span>
+<span class="sd">        processed.</span>
+
+<span class="sd">        - Safe set: when `format == Format.RFC1738`, the characters `(` and `)` are additionally treated as safe.</span>
+<span class="sd">          Otherwise, the RFC3986 safe set is used.</span>
+<span class="sd">        - ASCII characters in the safe set are emitted unchanged.</span>
+<span class="sd">        - Code units &amp;lt; 256 are emitted as `%XX`.</span>
+<span class="sd">        - Other code units are emitted as `%uXXXX`.</span>
+
+<span class="sd">        Reference: https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/escape</span>
+<span class="sd">        """</span>
+        <span class="n">safe_points_ascii</span><span class="p">:</span> <span class="n">t</span><span class="o">.</span><span class="n">Tuple</span><span class="p">[</span><span class="nb">bool</span><span class="p">,</span> <span class="o">...</span><span class="p">]</span> <span class="o">=</span> <span class="p">(</span>
+            <span class="bp">cls</span><span class="o">.</span><span class="n">RFC1738_SAFE_POINTS_ASCII</span> <span class="k">if</span> <span class="nb">format</span> <span class="o">==</span> <span class="n">Format</span><span class="o">.</span><span class="n">RFC1738</span> <span class="k">else</span> <span class="bp">cls</span><span class="o">.</span><span class="n">SAFE_POINTS_ASCII</span>
+        <span class="p">)</span>
+        <span class="k">if</span> <span class="n">string</span><span class="o">.</span><span class="n">isascii</span><span class="p">()</span> <span class="ow">and</span> <span class="bp">cls</span><span class="o">.</span><span class="n">_all_ascii_safe</span><span class="p">(</span><span class="n">string</span><span class="p">,</span> <span class="n">safe_points_ascii</span><span class="p">):</span>
+            <span class="k">return</span> <span class="n">string</span>
+
+        <span class="k">if</span> <span class="ow">not</span> <span class="n">string</span><span class="o">.</span><span class="n">isascii</span><span class="p">():</span>
+            <span class="n">string</span> <span class="o">=</span> <span class="bp">cls</span><span class="o">.</span><span class="n">_to_surrogates</span><span class="p">(</span><span class="n">string</span><span class="p">)</span>
+
+        <span class="n">hex_table</span><span class="p">:</span> <span class="n">t</span><span class="o">.</span><span class="n">Tuple</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="o">...</span><span class="p">]</span> <span class="o">=</span> <span class="bp">cls</span><span class="o">.</span><span class="n">HEX_TABLE</span>
+
+        <span class="n">buffer</span><span class="p">:</span> <span class="n">t</span><span class="o">.</span><span class="n">List</span><span class="p">[</span><span class="nb">str</span><span class="p">]</span> <span class="o">=</span> <span class="p">[]</span>
+
+        <span class="n">i</span><span class="p">:</span> <span class="nb">int</span> <span class="o">=</span> <span class="mi">0</span>
+        <span class="n">n</span><span class="p">:</span> <span class="nb">int</span> <span class="o">=</span> <span class="nb">len</span><span class="p">(</span><span class="n">string</span><span class="p">)</span>
+        <span class="k">while</span> <span class="n">i</span> <span class="o">&lt;</span> <span class="n">n</span><span class="p">:</span>
+            <span class="n">c</span><span class="p">:</span> <span class="nb">int</span> <span class="o">=</span> <span class="nb">ord</span><span class="p">(</span><span class="n">string</span><span class="p">[</span><span class="n">i</span><span class="p">])</span>
+            <span class="c1"># If we detect a high surrogate and there is a following low surrogate, encode both.</span>
+            <span class="k">if</span> <span class="mh">0xD800</span> <span class="o">&lt;=</span> <span class="n">c</span> <span class="o">&lt;=</span> <span class="mh">0xDBFF</span> <span class="ow">and</span> <span class="p">(</span><span class="n">i</span> <span class="o">+</span> <span class="mi">1</span><span class="p">)</span> <span class="o">&lt;</span> <span class="n">n</span><span class="p">:</span>
+                <span class="n">next_c</span><span class="p">:</span> <span class="nb">int</span> <span class="o">=</span> <span class="nb">ord</span><span class="p">(</span><span class="n">string</span><span class="p">[</span><span class="n">i</span> <span class="o">+</span> <span class="mi">1</span><span class="p">])</span>
+                <span class="k">if</span> <span class="mh">0xDC00</span> <span class="o">&lt;=</span> <span class="n">next_c</span> <span class="o">&lt;=</span> <span class="mh">0xDFFF</span><span class="p">:</span>
+                    <span class="n">buffer</span><span class="o">.</span><span class="n">append</span><span class="p">(</span><span class="sa">f</span><span class="s2">"%u</span><span class="si">{</span><span class="n">c</span><span class="si">:</span><span class="s2">04X</span><span class="si">}</span><span class="s2">"</span><span class="p">)</span>
+                    <span class="n">buffer</span><span class="o">.</span><span class="n">append</span><span class="p">(</span><span class="sa">f</span><span class="s2">"%u</span><span class="si">{</span><span class="n">next_c</span><span class="si">:</span><span class="s2">04X</span><span class="si">}</span><span class="s2">"</span><span class="p">)</span>
+                    <span class="n">i</span> <span class="o">+=</span> <span class="mi">2</span>
+                    <span class="k">continue</span>
+
+            <span class="k">if</span> <span class="n">c</span> <span class="o">&lt;</span> <span class="mh">0x80</span> <span class="ow">and</span> <span class="n">safe_points_ascii</span><span class="p">[</span><span class="n">c</span><span class="p">]:</span>
+                <span class="n">buffer</span><span class="o">.</span><span class="n">append</span><span class="p">(</span><span class="n">string</span><span class="p">[</span><span class="n">i</span><span class="p">])</span>
+            <span class="k">elif</span> <span class="n">c</span> <span class="o">&lt;</span> <span class="mi">256</span><span class="p">:</span>
+                <span class="n">buffer</span><span class="o">.</span><span class="n">append</span><span class="p">(</span><span class="n">hex_table</span><span class="p">[</span><span class="n">c</span><span class="p">])</span>
+            <span class="k">else</span><span class="p">:</span>
+                <span class="n">buffer</span><span class="o">.</span><span class="n">append</span><span class="p">(</span><span class="sa">f</span><span class="s2">"%u</span><span class="si">{</span><span class="n">c</span><span class="si">:</span><span class="s2">04X</span><span class="si">}</span><span class="s2">"</span><span class="p">)</span>
+            <span class="n">i</span> <span class="o">+=</span> <span class="mi">1</span>
+
+        <span class="k">return</span> <span class="s2">""</span><span class="o">.</span><span class="n">join</span><span class="p">(</span><span class="n">buffer</span><span class="p">)</span></div>
+
+
+<div class="viewcode-block" id="EncodeUtils.encode">
+<a class="viewcode-back" href="../../../qs_codec.utils.html#qs_codec.utils.encode_utils.EncodeUtils.encode">[docs]</a>
+    <span class="nd">@classmethod</span>
+    <span class="k">def</span><span class="w"> </span><span class="nf">encode</span><span class="p">(</span>
+        <span class="bp">cls</span><span class="p">,</span>
+        <span class="n">value</span><span class="p">:</span> <span class="n">t</span><span class="o">.</span><span class="n">Any</span><span class="p">,</span>
+        <span class="n">charset</span><span class="p">:</span> <span class="n">t</span><span class="o">.</span><span class="n">Optional</span><span class="p">[</span><span class="n">Charset</span><span class="p">]</span> <span class="o">=</span> <span class="n">Charset</span><span class="o">.</span><span class="n">UTF8</span><span class="p">,</span>
+        <span class="nb">format</span><span class="p">:</span> <span class="n">t</span><span class="o">.</span><span class="n">Optional</span><span class="p">[</span><span class="n">Format</span><span class="p">]</span> <span class="o">=</span> <span class="n">Format</span><span class="o">.</span><span class="n">RFC3986</span><span class="p">,</span>
+    <span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">str</span><span class="p">:</span>
+<span class="w">        </span><span class="sd">"""Encode a scalar value to a URL-encoded string.</span>
+
+<span class="sd">        - `str`, `bytes`, `bool`, `int`, `float`, `Decimal` and `Enum` values are written as text.</span>
+<span class="sd">        - Any other value is written as its `str()` if its class defines a `__str__` of its own, as `date`, `UUID` and</span>
+<span class="sd">          path classes do. Otherwise it yields an empty string, as `None`, a `list`, a `set`, a generator, a function</span>
+<span class="sd">          and a plain object do.</span>
+<span class="sd">        - A `datetime`, a `bytearray` and a `MappingProxyType` yield an empty string too. `qs_codec.encode` passes a</span>
+<span class="sd">          `datetime` through `serialize_date` before it gets here.</span>
+<span class="sd">        - While `qs_codec.encode` is running the encoder for an item of a `ListFormat.COMMA` list, a list or tuple is</span>
+<span class="sd">          joined with commas, as Node `qs` does, so a custom encoder can delegate comma items to this method. This</span>
+<span class="sd">          covers everything passed to it during that time, also lists of the encoder's own.</span>
+<span class="sd">        - For `Charset.LATIN1`, the output mirrors the JS `%uXXXX` + numeric entity trick so the result can be safely transported as latin-1.</span>
+<span class="sd">          Each code point outside Latin-1 becomes one numeric entity (`😀` is `%26%23128512%3B`), a lone surrogate becomes U+FFFD</span>
+<span class="sd">          (`%26%2365533%3B`), and `format` is ignored: `(` and `)` are always written as `%28` and `%29`, as Node `qs` 6.17.2 does.</span>
+<span class="sd">        - Otherwise, values are encoded as UTF-8 using `_encode_string`.</span>
+<span class="sd">        """</span>
+        <span class="c1"># Text, bytes and numbers are the usual values and need nothing here.</span>
+        <span class="k">if</span> <span class="ow">not</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">value</span><span class="p">,</span> <span class="p">(</span><span class="nb">str</span><span class="p">,</span> <span class="nb">int</span><span class="p">,</span> <span class="nb">float</span><span class="p">,</span> <span class="nb">bytes</span><span class="p">,</span> <span class="n">Decimal</span><span class="p">,</span> <span class="n">Enum</span><span class="p">)):</span>
+            <span class="n">comma_scope</span><span class="p">:</span> <span class="n">t</span><span class="o">.</span><span class="n">Optional</span><span class="p">[</span><span class="n">t</span><span class="o">.</span><span class="n">List</span><span class="p">[</span><span class="nb">bool</span><span class="p">]]</span> <span class="o">=</span> <span class="p">(</span>
+                <span class="n">encoding_comma_items</span><span class="o">.</span><span class="n">get</span><span class="p">()</span> <span class="k">if</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">value</span><span class="p">,</span> <span class="p">(</span><span class="nb">list</span><span class="p">,</span> <span class="nb">tuple</span><span class="p">))</span> <span class="k">else</span> <span class="kc">None</span>
+            <span class="p">)</span>
+            <span class="k">if</span> <span class="n">comma_scope</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span> <span class="ow">and</span> <span class="n">comma_scope</span><span class="p">[</span><span class="mi">0</span><span class="p">]:</span>
+                <span class="n">value</span> <span class="o">=</span> <span class="n">join_nested_list</span><span class="p">(</span><span class="n">value</span><span class="p">,</span> <span class="n">_nested_list_leaf_text</span><span class="p">)</span>
+            <span class="k">else</span><span class="p">:</span>
+                <span class="n">value</span> <span class="o">=</span> <span class="n">_other_value_text</span><span class="p">(</span><span class="n">value</span><span class="p">)</span>
+
+        <span class="n">string</span><span class="p">:</span> <span class="nb">str</span> <span class="o">=</span> <span class="bp">cls</span><span class="o">.</span><span class="n">_convert_value_to_string</span><span class="p">(</span><span class="n">value</span><span class="p">)</span>
+
+        <span class="k">if</span> <span class="ow">not</span> <span class="n">string</span><span class="p">:</span>
+            <span class="k">return</span> <span class="s2">""</span>
+
+        <span class="k">if</span> <span class="n">charset</span> <span class="o">==</span> <span class="n">Charset</span><span class="o">.</span><span class="n">LATIN1</span><span class="p">:</span>
+            <span class="c1"># `format` does not apply to Latin-1 output: `escape` leaves `(` and `)` unreserved only for RFC 1738, but</span>
+            <span class="c1"># the Latin-1 path writes them as `%28`/`%29` in every format.</span>
+            <span class="n">escaped</span><span class="p">:</span> <span class="nb">str</span> <span class="o">=</span> <span class="bp">cls</span><span class="o">.</span><span class="n">escape</span><span class="p">(</span><span class="n">string</span><span class="p">)</span>
+            <span class="k">return</span> <span class="bp">cls</span><span class="o">.</span><span class="n">_RE_LATIN1_ESCAPE_UNIT</span><span class="o">.</span><span class="n">sub</span><span class="p">(</span><span class="bp">cls</span><span class="o">.</span><span class="n">_latin1_entity</span><span class="p">,</span> <span class="n">escaped</span><span class="p">)</span><span class="o">.</span><span class="n">replace</span><span class="p">(</span><span class="s2">"+"</span><span class="p">,</span> <span class="s2">"%2B"</span><span class="p">)</span>
+
+        <span class="k">return</span> <span class="bp">cls</span><span class="o">.</span><span class="n">_encode_string</span><span class="p">(</span><span class="n">string</span><span class="p">,</span> <span class="nb">format</span><span class="p">)</span></div>
+
+
+    <span class="nd">@staticmethod</span>
+    <span class="k">def</span><span class="w"> </span><span class="nf">_latin1_entity</span><span class="p">(</span><span class="n">match</span><span class="p">:</span> <span class="n">t</span><span class="o">.</span><span class="n">Match</span><span class="p">[</span><span class="nb">str</span><span class="p">])</span> <span class="o">-&gt;</span> <span class="nb">str</span><span class="p">:</span>
+<span class="w">        </span><span class="sd">"""Write one `%uXXXX` unit, or one high+low surrogate pair, as a single URL-encoded numeric entity."""</span>
+        <span class="n">high</span><span class="p">:</span> <span class="n">t</span><span class="o">.</span><span class="n">Optional</span><span class="p">[</span><span class="nb">str</span><span class="p">]</span> <span class="o">=</span> <span class="n">match</span><span class="o">.</span><span class="n">group</span><span class="p">(</span><span class="mi">1</span><span class="p">)</span>
+        <span class="k">if</span> <span class="n">high</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
+            <span class="n">code_point</span><span class="p">:</span> <span class="nb">int</span> <span class="o">=</span> <span class="mh">0x10000</span> <span class="o">+</span> <span class="p">((</span><span class="nb">int</span><span class="p">(</span><span class="n">high</span><span class="p">,</span> <span class="mi">16</span><span class="p">)</span> <span class="o">-</span> <span class="mh">0xD800</span><span class="p">)</span> <span class="o">&lt;&lt;</span> <span class="mi">10</span><span class="p">)</span> <span class="o">+</span> <span class="p">(</span><span class="nb">int</span><span class="p">(</span><span class="n">match</span><span class="o">.</span><span class="n">group</span><span class="p">(</span><span class="mi">2</span><span class="p">),</span> <span class="mi">16</span><span class="p">)</span> <span class="o">-</span> <span class="mh">0xDC00</span><span class="p">)</span>
+        <span class="k">else</span><span class="p">:</span>
+            <span class="n">code_point</span> <span class="o">=</span> <span class="nb">int</span><span class="p">(</span><span class="n">match</span><span class="o">.</span><span class="n">group</span><span class="p">(</span><span class="mi">3</span><span class="p">),</span> <span class="mi">16</span><span class="p">)</span>
+            <span class="k">if</span> <span class="mh">0xD800</span> <span class="o">&lt;=</span> <span class="n">code_point</span> <span class="o">&lt;=</span> <span class="mh">0xDFFF</span><span class="p">:</span>
+                <span class="n">code_point</span> <span class="o">=</span> <span class="mh">0xFFFD</span>
+        <span class="k">return</span> <span class="sa">f</span><span class="s2">"%26%23</span><span class="si">{</span><span class="n">code_point</span><span class="si">}</span><span class="s2">%3B"</span>
+
+    <span class="nd">@staticmethod</span>
+    <span class="k">def</span><span class="w"> </span><span class="nf">_convert_value_to_string</span><span class="p">(</span><span class="n">value</span><span class="p">:</span> <span class="n">t</span><span class="o">.</span><span class="n">Any</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">str</span><span class="p">:</span>
+<span class="w">        </span><span class="sd">"""Coerce a supported scalar to `str`.</span>
+
+<span class="sd">        - `bytes` are decoded as UTF-8.</span>
+<span class="sd">        - `bool` values are lower-cased (`"true"` / `"false"`).</span>
+<span class="sd">        - `str` passes through.</span>
+<span class="sd">        - `float` values are formatted like JavaScript `String(x)` (`1e20` -&gt; `100000000000000000000`).</span>
+<span class="sd">        - `Enum` members that are numbers are written as that number unless their class defines `__str__`.</span>
+<span class="sd">        - All other supported scalars use `str(value)`.</span>
+<span class="sd">        """</span>
+        <span class="k">if</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">value</span><span class="p">,</span> <span class="nb">bytes</span><span class="p">):</span>
+            <span class="k">return</span> <span class="n">value</span><span class="o">.</span><span class="n">decode</span><span class="p">(</span><span class="s2">"utf-8"</span><span class="p">)</span>
+        <span class="k">if</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">value</span><span class="p">,</span> <span class="nb">bool</span><span class="p">):</span>
+            <span class="k">return</span> <span class="nb">str</span><span class="p">(</span><span class="n">value</span><span class="p">)</span><span class="o">.</span><span class="n">lower</span><span class="p">()</span>
+        <span class="k">if</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">value</span><span class="p">,</span> <span class="nb">str</span><span class="p">):</span>
+            <span class="k">return</span> <span class="n">value</span>
+        <span class="k">return</span> <span class="n">to_js_string</span><span class="p">(</span><span class="n">value</span><span class="p">)</span>
+
+    <span class="nd">@classmethod</span>
+    <span class="k">def</span><span class="w"> </span><span class="nf">_safe_chars_for_format</span><span class="p">(</span><span class="bp">cls</span><span class="p">,</span> <span class="n">encoding_format</span><span class="p">:</span> <span class="n">t</span><span class="o">.</span><span class="n">Optional</span><span class="p">[</span><span class="n">Format</span><span class="p">])</span> <span class="o">-&gt;</span> <span class="n">t</span><span class="o">.</span><span class="n">Tuple</span><span class="p">[</span><span class="nb">bool</span><span class="p">,</span> <span class="o">...</span><span class="p">]:</span>
+<span class="w">        </span><span class="sd">"""Return the ASCII safe-character lookup table for the encoding format."""</span>
+        <span class="k">if</span> <span class="n">encoding_format</span> <span class="o">==</span> <span class="n">Format</span><span class="o">.</span><span class="n">RFC1738</span><span class="p">:</span>
+            <span class="k">return</span> <span class="bp">cls</span><span class="o">.</span><span class="n">RFC1738_SAFE_CHARS_ASCII</span>
+        <span class="k">if</span> <span class="n">encoding_format</span> <span class="o">==</span> <span class="n">Format</span><span class="o">.</span><span class="n">WHATWG</span><span class="p">:</span>
+            <span class="k">return</span> <span class="bp">cls</span><span class="o">.</span><span class="n">WHATWG_SAFE_CHARS_ASCII</span>
+        <span class="k">return</span> <span class="bp">cls</span><span class="o">.</span><span class="n">SAFE_CHARS_ASCII</span>
+
+    <span class="nd">@classmethod</span>
+    <span class="k">def</span><span class="w"> </span><span class="nf">_encode_string</span><span class="p">(</span><span class="bp">cls</span><span class="p">,</span> <span class="n">string</span><span class="p">:</span> <span class="nb">str</span><span class="p">,</span> <span class="nb">format</span><span class="p">:</span> <span class="n">t</span><span class="o">.</span><span class="n">Optional</span><span class="p">[</span><span class="n">Format</span><span class="p">])</span> <span class="o">-&gt;</span> <span class="nb">str</span><span class="p">:</span>
+<span class="w">        </span><span class="sd">"""Percent-encode `string` per RFC3986, RFC1738, or WHATWG, operating on UTF-16 code units.</span>
+
+<span class="sd">        We first expand non-BMP code points into surrogate pairs so that indexing and length checks are done in</span>
+<span class="sd">        *code units*, matching JavaScript semantics. We then walk the string with a manual index, skipping the low</span>
+<span class="sd">        surrogate when we emit a surrogate pair, and emitting U+FFFD (``%EF%BF%BD``) for lone surrogates.</span>
+<span class="sd">        """</span>
+        <span class="n">safe_chars_ascii</span><span class="p">:</span> <span class="n">t</span><span class="o">.</span><span class="n">Tuple</span><span class="p">[</span><span class="nb">bool</span><span class="p">,</span> <span class="o">...</span><span class="p">]</span> <span class="o">=</span> <span class="bp">cls</span><span class="o">.</span><span class="n">_safe_chars_for_format</span><span class="p">(</span><span class="nb">format</span><span class="p">)</span>
+        <span class="k">if</span> <span class="n">string</span><span class="o">.</span><span class="n">isascii</span><span class="p">():</span>
+            <span class="k">if</span> <span class="bp">cls</span><span class="o">.</span><span class="n">_all_ascii_safe</span><span class="p">(</span><span class="n">string</span><span class="p">,</span> <span class="n">safe_chars_ascii</span><span class="p">):</span>
+                <span class="k">return</span> <span class="n">string</span>
+            <span class="n">s</span> <span class="o">=</span> <span class="n">string</span>
+        <span class="k">else</span><span class="p">:</span>
+            <span class="n">s</span> <span class="o">=</span> <span class="bp">cls</span><span class="o">.</span><span class="n">_to_surrogates</span><span class="p">(</span><span class="n">string</span><span class="p">)</span>
+
+        <span class="n">hex_table</span><span class="p">:</span> <span class="n">t</span><span class="o">.</span><span class="n">Tuple</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="o">...</span><span class="p">]</span> <span class="o">=</span> <span class="bp">cls</span><span class="o">.</span><span class="n">HEX_TABLE</span>
+        <span class="n">buffer</span><span class="p">:</span> <span class="n">t</span><span class="o">.</span><span class="n">List</span><span class="p">[</span><span class="nb">str</span><span class="p">]</span> <span class="o">=</span> <span class="p">[]</span>
+
+        <span class="n">i</span><span class="p">:</span> <span class="nb">int</span> <span class="o">=</span> <span class="mi">0</span>
+        <span class="n">n</span><span class="p">:</span> <span class="nb">int</span> <span class="o">=</span> <span class="nb">len</span><span class="p">(</span><span class="n">s</span><span class="p">)</span>
+        <span class="k">while</span> <span class="n">i</span> <span class="o">&lt;</span> <span class="n">n</span><span class="p">:</span>
+            <span class="n">c</span><span class="p">:</span> <span class="nb">int</span> <span class="o">=</span> <span class="nb">ord</span><span class="p">(</span><span class="n">s</span><span class="p">[</span><span class="n">i</span><span class="p">])</span>
+
+            <span class="k">if</span> <span class="n">c</span> <span class="o">&lt;</span> <span class="mh">0x80</span> <span class="ow">and</span> <span class="n">safe_chars_ascii</span><span class="p">[</span><span class="n">c</span><span class="p">]:</span>
+                <span class="n">buffer</span><span class="o">.</span><span class="n">append</span><span class="p">(</span><span class="n">s</span><span class="p">[</span><span class="n">i</span><span class="p">])</span>
+                <span class="n">i</span> <span class="o">+=</span> <span class="mi">1</span>
+                <span class="k">continue</span>
+            <span class="c1"># ASCII</span>
+            <span class="k">if</span> <span class="n">c</span> <span class="o">&lt;</span> <span class="mh">0x80</span><span class="p">:</span>
+                <span class="n">buffer</span><span class="o">.</span><span class="n">append</span><span class="p">(</span><span class="n">hex_table</span><span class="p">[</span><span class="n">c</span><span class="p">])</span>
+                <span class="n">i</span> <span class="o">+=</span> <span class="mi">1</span>
+                <span class="k">continue</span>
+            <span class="c1"># Two-byte UTF-8</span>
+            <span class="k">if</span> <span class="n">c</span> <span class="o">&lt;</span> <span class="mh">0x800</span><span class="p">:</span>
+                <span class="n">buffer</span><span class="o">.</span><span class="n">extend</span><span class="p">(</span>
+                    <span class="p">[</span>
+                        <span class="n">hex_table</span><span class="p">[</span><span class="mh">0xC0</span> <span class="o">|</span> <span class="p">(</span><span class="n">c</span> <span class="o">&gt;&gt;</span> <span class="mi">6</span><span class="p">)],</span>
+                        <span class="n">hex_table</span><span class="p">[</span><span class="mh">0x80</span> <span class="o">|</span> <span class="p">(</span><span class="n">c</span> <span class="o">&amp;</span> <span class="mh">0x3F</span><span class="p">)],</span>
+                    <span class="p">]</span>
+                <span class="p">)</span>
+                <span class="n">i</span> <span class="o">+=</span> <span class="mi">1</span>
+                <span class="k">continue</span>
+            <span class="c1"># 3-byte UTF-8 (non-surrogate BMP)</span>
+            <span class="k">if</span> <span class="n">c</span> <span class="o">&lt;</span> <span class="mh">0xD800</span> <span class="ow">or</span> <span class="n">c</span> <span class="o">&gt;=</span> <span class="mh">0xE000</span><span class="p">:</span>
+                <span class="n">buffer</span><span class="o">.</span><span class="n">extend</span><span class="p">(</span>
+                    <span class="p">[</span>
+                        <span class="n">hex_table</span><span class="p">[</span><span class="mh">0xE0</span> <span class="o">|</span> <span class="p">(</span><span class="n">c</span> <span class="o">&gt;&gt;</span> <span class="mi">12</span><span class="p">)],</span>
+                        <span class="n">hex_table</span><span class="p">[</span><span class="mh">0x80</span> <span class="o">|</span> <span class="p">((</span><span class="n">c</span> <span class="o">&gt;&gt;</span> <span class="mi">6</span><span class="p">)</span> <span class="o">&amp;</span> <span class="mh">0x3F</span><span class="p">)],</span>
+                        <span class="n">hex_table</span><span class="p">[</span><span class="mh">0x80</span> <span class="o">|</span> <span class="p">(</span><span class="n">c</span> <span class="o">&amp;</span> <span class="mh">0x3F</span><span class="p">)],</span>
+                    <span class="p">]</span>
+                <span class="p">)</span>
+                <span class="n">i</span> <span class="o">+=</span> <span class="mi">1</span>
+                <span class="k">continue</span>
+            <span class="c1"># Surrogates → 4-byte UTF-8 for valid high+low pairs, or U+FFFD (%EF%BF%BD) for lone surrogates</span>
+            <span class="k">if</span> <span class="n">c</span> <span class="o">&lt;=</span> <span class="mh">0xDBFF</span> <span class="ow">and</span> <span class="p">(</span><span class="n">i</span> <span class="o">+</span> <span class="mi">1</span><span class="p">)</span> <span class="o">&lt;</span> <span class="n">n</span><span class="p">:</span>
+                <span class="n">next_c</span> <span class="o">=</span> <span class="nb">ord</span><span class="p">(</span><span class="n">s</span><span class="p">[</span><span class="n">i</span> <span class="o">+</span> <span class="mi">1</span><span class="p">])</span>
+                <span class="k">if</span> <span class="mh">0xDC00</span> <span class="o">&lt;=</span> <span class="n">next_c</span> <span class="o">&lt;=</span> <span class="mh">0xDFFF</span><span class="p">:</span>
+                    <span class="n">buffer</span><span class="o">.</span><span class="n">extend</span><span class="p">(</span><span class="bp">cls</span><span class="o">.</span><span class="n">_encode_surrogate_pair</span><span class="p">(</span><span class="n">s</span><span class="p">,</span> <span class="n">i</span><span class="p">,</span> <span class="n">c</span><span class="p">))</span>
+                    <span class="n">i</span> <span class="o">+=</span> <span class="mi">2</span>
+                    <span class="k">continue</span>
+            <span class="n">buffer</span><span class="o">.</span><span class="n">append</span><span class="p">(</span><span class="s2">"</span><span class="si">%E</span><span class="s2">F%BF%BD"</span><span class="p">)</span>
+            <span class="n">i</span> <span class="o">+=</span> <span class="mi">1</span>
+
+        <span class="k">return</span> <span class="s2">""</span><span class="o">.</span><span class="n">join</span><span class="p">(</span><span class="n">buffer</span><span class="p">)</span>
+
+    <span class="nd">@classmethod</span>
+    <span class="k">def</span><span class="w"> </span><span class="nf">_is_safe_char</span><span class="p">(</span><span class="bp">cls</span><span class="p">,</span> <span class="n">c</span><span class="p">:</span> <span class="nb">int</span><span class="p">,</span> <span class="nb">format</span><span class="p">:</span> <span class="n">t</span><span class="o">.</span><span class="n">Optional</span><span class="p">[</span><span class="n">Format</span><span class="p">])</span> <span class="o">-&gt;</span> <span class="nb">bool</span><span class="p">:</span>
+<span class="w">        </span><span class="sd">"""Return True if code unit `c` is allowed unescaped for the given `format`."""</span>
+        <span class="n">safe_chars_ascii</span><span class="p">:</span> <span class="n">t</span><span class="o">.</span><span class="n">Tuple</span><span class="p">[</span><span class="nb">bool</span><span class="p">,</span> <span class="o">...</span><span class="p">]</span> <span class="o">=</span> <span class="bp">cls</span><span class="o">.</span><span class="n">_safe_chars_for_format</span><span class="p">(</span><span class="nb">format</span><span class="p">)</span>
+        <span class="k">return</span> <span class="n">c</span> <span class="o">&lt;</span> <span class="mh">0x80</span> <span class="ow">and</span> <span class="n">safe_chars_ascii</span><span class="p">[</span><span class="n">c</span><span class="p">]</span>
+
+    <span class="nd">@classmethod</span>
+    <span class="k">def</span><span class="w"> </span><span class="nf">_encode_char</span><span class="p">(</span><span class="bp">cls</span><span class="p">,</span> <span class="n">string</span><span class="p">:</span> <span class="nb">str</span><span class="p">,</span> <span class="n">i</span><span class="p">:</span> <span class="nb">int</span><span class="p">,</span> <span class="n">c</span><span class="p">:</span> <span class="nb">int</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">t</span><span class="o">.</span><span class="n">List</span><span class="p">[</span><span class="nb">str</span><span class="p">]:</span>
+<span class="w">        </span><span class="sd">"""Encode one UTF-16 code unit (at index `i`) into percent-encoded UTF-8 bytes.</span>
+
+<span class="sd">        - ASCII (`c &amp;lt; 0x80`) → single `%XX`.</span>
+<span class="sd">        - Two-byte, three-byte UTF-8 forms as needed.</span>
+<span class="sd">        - If `c` is a valid high+low surrogate pair, defer to `_encode_surrogate_pair`;</span>
+<span class="sd">          lone surrogates emit U+FFFD (``["%EF", "%BF", "%BD"]``).</span>
+<span class="sd">        """</span>
+        <span class="k">if</span> <span class="n">c</span> <span class="o">&lt;</span> <span class="mh">0x80</span><span class="p">:</span>  <span class="c1"># ASCII</span>
+            <span class="k">return</span> <span class="p">[</span><span class="bp">cls</span><span class="o">.</span><span class="n">HEX_TABLE</span><span class="p">[</span><span class="n">c</span><span class="p">]]</span>
+        <span class="k">if</span> <span class="n">c</span> <span class="o">&lt;</span> <span class="mh">0x800</span><span class="p">:</span>  <span class="c1"># 2 bytes</span>
+            <span class="k">return</span> <span class="p">[</span>
+                <span class="bp">cls</span><span class="o">.</span><span class="n">HEX_TABLE</span><span class="p">[</span><span class="mh">0xC0</span> <span class="o">|</span> <span class="p">(</span><span class="n">c</span> <span class="o">&gt;&gt;</span> <span class="mi">6</span><span class="p">)],</span>
+                <span class="bp">cls</span><span class="o">.</span><span class="n">HEX_TABLE</span><span class="p">[</span><span class="mh">0x80</span> <span class="o">|</span> <span class="p">(</span><span class="n">c</span> <span class="o">&amp;</span> <span class="mh">0x3F</span><span class="p">)],</span>
+            <span class="p">]</span>
+        <span class="k">if</span> <span class="n">c</span> <span class="o">&lt;</span> <span class="mh">0xD800</span> <span class="ow">or</span> <span class="n">c</span> <span class="o">&gt;=</span> <span class="mh">0xE000</span><span class="p">:</span>  <span class="c1"># 3 bytes</span>
+            <span class="k">return</span> <span class="p">[</span>
+                <span class="bp">cls</span><span class="o">.</span><span class="n">HEX_TABLE</span><span class="p">[</span><span class="mh">0xE0</span> <span class="o">|</span> <span class="p">(</span><span class="n">c</span> <span class="o">&gt;&gt;</span> <span class="mi">12</span><span class="p">)],</span>
+                <span class="bp">cls</span><span class="o">.</span><span class="n">HEX_TABLE</span><span class="p">[</span><span class="mh">0x80</span> <span class="o">|</span> <span class="p">((</span><span class="n">c</span> <span class="o">&gt;&gt;</span> <span class="mi">6</span><span class="p">)</span> <span class="o">&amp;</span> <span class="mh">0x3F</span><span class="p">)],</span>
+                <span class="bp">cls</span><span class="o">.</span><span class="n">HEX_TABLE</span><span class="p">[</span><span class="mh">0x80</span> <span class="o">|</span> <span class="p">(</span><span class="n">c</span> <span class="o">&amp;</span> <span class="mh">0x3F</span><span class="p">)],</span>
+            <span class="p">]</span>
+        <span class="k">if</span> <span class="n">c</span> <span class="o">&lt;=</span> <span class="mh">0xDBFF</span> <span class="ow">and</span> <span class="p">(</span><span class="n">i</span> <span class="o">+</span> <span class="mi">1</span><span class="p">)</span> <span class="o">&lt;</span> <span class="nb">len</span><span class="p">(</span><span class="n">string</span><span class="p">):</span>
+            <span class="n">next_c</span><span class="p">:</span> <span class="nb">int</span> <span class="o">=</span> <span class="nb">ord</span><span class="p">(</span><span class="n">string</span><span class="p">[</span><span class="n">i</span> <span class="o">+</span> <span class="mi">1</span><span class="p">])</span>
+            <span class="k">if</span> <span class="mh">0xDC00</span> <span class="o">&lt;=</span> <span class="n">next_c</span> <span class="o">&lt;=</span> <span class="mh">0xDFFF</span><span class="p">:</span>
+                <span class="k">return</span> <span class="bp">cls</span><span class="o">.</span><span class="n">_encode_surrogate_pair</span><span class="p">(</span><span class="n">string</span><span class="p">,</span> <span class="n">i</span><span class="p">,</span> <span class="n">c</span><span class="p">)</span>
+        <span class="k">return</span> <span class="p">[</span><span class="s2">"</span><span class="si">%E</span><span class="s2">F"</span><span class="p">,</span> <span class="s2">"%BF"</span><span class="p">,</span> <span class="s2">"%BD"</span><span class="p">]</span>
+
+    <span class="nd">@classmethod</span>
+    <span class="k">def</span><span class="w"> </span><span class="nf">_encode_surrogate_pair</span><span class="p">(</span><span class="bp">cls</span><span class="p">,</span> <span class="n">string</span><span class="p">:</span> <span class="nb">str</span><span class="p">,</span> <span class="n">i</span><span class="p">:</span> <span class="nb">int</span><span class="p">,</span> <span class="n">c</span><span class="p">:</span> <span class="nb">int</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">t</span><span class="o">.</span><span class="n">List</span><span class="p">[</span><span class="nb">str</span><span class="p">]:</span>
+<span class="w">        </span><span class="sd">"""Encode a surrogate pair starting at `i` as a 4-byte UTF-8 sequence."""</span>
+        <span class="n">low</span><span class="p">:</span> <span class="nb">int</span> <span class="o">=</span> <span class="nb">ord</span><span class="p">(</span><span class="n">string</span><span class="p">[</span><span class="n">i</span> <span class="o">+</span> <span class="mi">1</span><span class="p">])</span>
+        <span class="n">c</span> <span class="o">=</span> <span class="mh">0x10000</span> <span class="o">+</span> <span class="p">(((</span><span class="n">c</span> <span class="o">&amp;</span> <span class="mh">0x3FF</span><span class="p">)</span> <span class="o">&lt;&lt;</span> <span class="mi">10</span><span class="p">)</span> <span class="o">|</span> <span class="p">(</span><span class="n">low</span> <span class="o">&amp;</span> <span class="mh">0x3FF</span><span class="p">))</span>
+        <span class="k">return</span> <span class="p">[</span>
+            <span class="bp">cls</span><span class="o">.</span><span class="n">HEX_TABLE</span><span class="p">[</span><span class="mh">0xF0</span> <span class="o">|</span> <span class="p">(</span><span class="n">c</span> <span class="o">&gt;&gt;</span> <span class="mi">18</span><span class="p">)],</span>
+            <span class="bp">cls</span><span class="o">.</span><span class="n">HEX_TABLE</span><span class="p">[</span><span class="mh">0x80</span> <span class="o">|</span> <span class="p">((</span><span class="n">c</span> <span class="o">&gt;&gt;</span> <span class="mi">12</span><span class="p">)</span> <span class="o">&amp;</span> <span class="mh">0x3F</span><span class="p">)],</span>
+            <span class="bp">cls</span><span class="o">.</span><span class="n">HEX_TABLE</span><span class="p">[</span><span class="mh">0x80</span> <span class="o">|</span> <span class="p">((</span><span class="n">c</span> <span class="o">&gt;&gt;</span> <span class="mi">6</span><span class="p">)</span> <span class="o">&amp;</span> <span class="mh">0x3F</span><span class="p">)],</span>
+            <span class="bp">cls</span><span class="o">.</span><span class="n">HEX_TABLE</span><span class="p">[</span><span class="mh">0x80</span> <span class="o">|</span> <span class="p">(</span><span class="n">c</span> <span class="o">&amp;</span> <span class="mh">0x3F</span><span class="p">)],</span>
+        <span class="p">]</span>
+
+    <span class="nd">@staticmethod</span>
+    <span class="k">def</span><span class="w"> </span><span class="nf">_to_surrogates</span><span class="p">(</span><span class="n">string</span><span class="p">:</span> <span class="nb">str</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">str</span><span class="p">:</span>
+<span class="w">        </span><span class="sd">"""Expand non-BMP code points (code point &amp;gt; 0xFFFF) into UTF-16 surrogate pairs.</span>
+
+<span class="sd">        This mirrors how JavaScript strings store characters, allowing compatibility with legacy `%uXXXX` encoding paths</span>
+<span class="sd">        and consistent behavior with the Node `qs` implementation. If no non-BMP code point is present, the original</span>
+<span class="sd">        string is returned unchanged.</span>
+<span class="sd">        """</span>
+        <span class="n">buffer</span><span class="p">:</span> <span class="n">t</span><span class="o">.</span><span class="n">Optional</span><span class="p">[</span><span class="n">t</span><span class="o">.</span><span class="n">List</span><span class="p">[</span><span class="nb">str</span><span class="p">]]</span> <span class="o">=</span> <span class="kc">None</span>
+
+        <span class="k">for</span> <span class="n">index</span><span class="p">,</span> <span class="n">ch</span> <span class="ow">in</span> <span class="nb">enumerate</span><span class="p">(</span><span class="n">string</span><span class="p">):</span>
+            <span class="n">cp</span><span class="p">:</span> <span class="nb">int</span> <span class="o">=</span> <span class="nb">ord</span><span class="p">(</span><span class="n">ch</span><span class="p">)</span>
+            <span class="k">if</span> <span class="n">cp</span> <span class="o">&lt;=</span> <span class="mh">0xFFFF</span><span class="p">:</span>
+                <span class="k">if</span> <span class="n">buffer</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
+                    <span class="n">buffer</span><span class="o">.</span><span class="n">append</span><span class="p">(</span><span class="n">ch</span><span class="p">)</span>
+                <span class="k">continue</span>
+
+            <span class="k">if</span> <span class="n">buffer</span> <span class="ow">is</span> <span class="kc">None</span><span class="p">:</span>
+                <span class="n">buffer</span> <span class="o">=</span> <span class="nb">list</span><span class="p">(</span><span class="n">string</span><span class="p">[:</span><span class="n">index</span><span class="p">])</span>
+
+            <span class="c1"># Convert to surrogate pair.</span>
+            <span class="n">cp</span> <span class="o">-=</span> <span class="mh">0x10000</span>
+            <span class="n">high</span><span class="p">:</span> <span class="nb">int</span> <span class="o">=</span> <span class="mh">0xD800</span> <span class="o">+</span> <span class="p">(</span><span class="n">cp</span> <span class="o">&gt;&gt;</span> <span class="mi">10</span><span class="p">)</span>
+            <span class="n">low</span><span class="p">:</span> <span class="nb">int</span> <span class="o">=</span> <span class="mh">0xDC00</span> <span class="o">+</span> <span class="p">(</span><span class="n">cp</span> <span class="o">&amp;</span> <span class="mh">0x3FF</span><span class="p">)</span>
+            <span class="n">buffer</span><span class="o">.</span><span class="n">append</span><span class="p">(</span><span class="nb">chr</span><span class="p">(</span><span class="n">high</span><span class="p">))</span>
+            <span class="n">buffer</span><span class="o">.</span><span class="n">append</span><span class="p">(</span><span class="nb">chr</span><span class="p">(</span><span class="n">low</span><span class="p">))</span>
+
+        <span class="k">return</span> <span class="n">string</span> <span class="k">if</span> <span class="n">buffer</span> <span class="ow">is</span> <span class="kc">None</span> <span class="k">else</span> <span class="s2">""</span><span class="o">.</span><span class="n">join</span><span class="p">(</span><span class="n">buffer</span><span class="p">)</span>
+
+    <span class="nd">@staticmethod</span>
+    <span class="k">def</span><span class="w"> </span><span class="nf">_all_ascii_safe</span><span class="p">(</span><span class="n">string</span><span class="p">:</span> <span class="nb">str</span><span class="p">,</span> <span class="n">safe_table</span><span class="p">:</span> <span class="n">t</span><span class="o">.</span><span class="n">Tuple</span><span class="p">[</span><span class="nb">bool</span><span class="p">,</span> <span class="o">...</span><span class="p">])</span> <span class="o">-&gt;</span> <span class="nb">bool</span><span class="p">:</span>
+<span class="w">        </span><span class="sd">"""Return True when every ASCII code unit in `string` is marked safe by `safe_table`.</span>
+
+<span class="sd">        Callers must ensure `string.isascii()` is `True` before calling this helper.</span>
+<span class="sd">        `safe_table` is indexed by `ord(ch)` and is sized only for ASCII code units.</span>
+<span class="sd">        """</span>
+        <span class="k">for</span> <span class="n">ch</span> <span class="ow">in</span> <span class="n">string</span><span class="p">:</span>
+            <span class="k">if</span> <span class="ow">not</span> <span class="n">safe_table</span><span class="p">[</span><span class="nb">ord</span><span class="p">(</span><span class="n">ch</span><span class="p">)]:</span>
+                <span class="k">return</span> <span class="kc">False</span>
+        <span class="k">return</span> <span class="kc">True</span>
+
+<div class="viewcode-block" id="EncodeUtils.serialize_date">
+<a class="viewcode-back" href="../../../qs_codec.utils.html#qs_codec.utils.encode_utils.EncodeUtils.serialize_date">[docs]</a>
+    <span class="nd">@staticmethod</span>
+    <span class="k">def</span><span class="w"> </span><span class="nf">serialize_date</span><span class="p">(</span><span class="n">dt</span><span class="p">:</span> <span class="n">datetime</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">str</span><span class="p">:</span>
+<span class="w">        </span><span class="sd">"""Serialize a `datetime` to ISO-8601 using `datetime.isoformat()`."""</span>
+        <span class="k">return</span> <span class="n">dt</span><span class="o">.</span><span class="n">isoformat</span><span class="p">()</span></div>
+</div>
+
+
+
+<div class="viewcode-block" id="join_nested_list">
+<a class="viewcode-back" href="../../../qs_codec.utils.html#qs_codec.utils.encode_utils.join_nested_list">[docs]</a>
+<span class="k">def</span><span class="w"> </span><span class="nf">join_nested_list</span><span class="p">(</span><span class="n">items</span><span class="p">:</span> <span class="n">t</span><span class="o">.</span><span class="n">Union</span><span class="p">[</span><span class="n">t</span><span class="o">.</span><span class="n">List</span><span class="p">[</span><span class="n">t</span><span class="o">.</span><span class="n">Any</span><span class="p">],</span> <span class="n">t</span><span class="o">.</span><span class="n">Tuple</span><span class="p">[</span><span class="n">t</span><span class="o">.</span><span class="n">Any</span><span class="p">,</span> <span class="o">...</span><span class="p">]],</span> <span class="n">leaf_text</span><span class="p">:</span> <span class="n">t</span><span class="o">.</span><span class="n">Callable</span><span class="p">[[</span><span class="n">t</span><span class="o">.</span><span class="n">Any</span><span class="p">],</span> <span class="nb">str</span><span class="p">])</span> <span class="o">-&gt;</span> <span class="nb">str</span><span class="p">:</span>
+<span class="w">    </span><span class="sd">"""Join a list nested in a comma list and the lists inside it, as JavaScript ``Array.prototype.join`` does.</span>
+
+<span class="sd">    Nested lists are flattened into one comma-separated text, an empty list is an empty entry, and a list that is</span>
+<span class="sd">    already being joined (a cycle) is an empty entry. ``leaf_text`` writes everything else. The walk is iterative.</span>
+<span class="sd">    """</span>
+    <span class="n">parts</span><span class="p">:</span> <span class="n">t</span><span class="o">.</span><span class="n">List</span><span class="p">[</span><span class="nb">str</span><span class="p">]</span> <span class="o">=</span> <span class="p">[]</span>
+    <span class="n">stack</span><span class="p">:</span> <span class="n">t</span><span class="o">.</span><span class="n">List</span><span class="p">[</span><span class="n">t</span><span class="o">.</span><span class="n">Tuple</span><span class="p">[</span><span class="nb">int</span><span class="p">,</span> <span class="n">t</span><span class="o">.</span><span class="n">Iterator</span><span class="p">[</span><span class="n">t</span><span class="o">.</span><span class="n">Any</span><span class="p">]]]</span> <span class="o">=</span> <span class="p">[(</span><span class="nb">id</span><span class="p">(</span><span class="n">items</span><span class="p">),</span> <span class="nb">iter</span><span class="p">(</span><span class="n">items</span><span class="p">))]</span>
+    <span class="n">active</span><span class="p">:</span> <span class="n">t</span><span class="o">.</span><span class="n">Set</span><span class="p">[</span><span class="nb">int</span><span class="p">]</span> <span class="o">=</span> <span class="p">{</span><span class="nb">id</span><span class="p">(</span><span class="n">items</span><span class="p">)}</span>
+    <span class="k">while</span> <span class="n">stack</span><span class="p">:</span>
+        <span class="k">for</span> <span class="n">entry</span> <span class="ow">in</span> <span class="n">stack</span><span class="p">[</span><span class="o">-</span><span class="mi">1</span><span class="p">][</span><span class="mi">1</span><span class="p">]:</span>
+            <span class="k">if</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">entry</span><span class="p">,</span> <span class="p">(</span><span class="nb">list</span><span class="p">,</span> <span class="nb">tuple</span><span class="p">)):</span>
+                <span class="k">if</span> <span class="ow">not</span> <span class="n">entry</span> <span class="ow">or</span> <span class="nb">id</span><span class="p">(</span><span class="n">entry</span><span class="p">)</span> <span class="ow">in</span> <span class="n">active</span><span class="p">:</span>
+                    <span class="n">parts</span><span class="o">.</span><span class="n">append</span><span class="p">(</span><span class="s2">""</span><span class="p">)</span>
+                    <span class="k">continue</span>
+                <span class="n">active</span><span class="o">.</span><span class="n">add</span><span class="p">(</span><span class="nb">id</span><span class="p">(</span><span class="n">entry</span><span class="p">))</span>
+                <span class="n">stack</span><span class="o">.</span><span class="n">append</span><span class="p">((</span><span class="nb">id</span><span class="p">(</span><span class="n">entry</span><span class="p">),</span> <span class="nb">iter</span><span class="p">(</span><span class="n">entry</span><span class="p">)))</span>
+                <span class="k">break</span>
+            <span class="n">parts</span><span class="o">.</span><span class="n">append</span><span class="p">(</span><span class="n">leaf_text</span><span class="p">(</span><span class="n">entry</span><span class="p">))</span>
+        <span class="k">else</span><span class="p">:</span>
+            <span class="n">active</span><span class="o">.</span><span class="n">discard</span><span class="p">(</span><span class="n">stack</span><span class="o">.</span><span class="n">pop</span><span class="p">()[</span><span class="mi">0</span><span class="p">])</span>
+    <span class="k">return</span> <span class="s2">","</span><span class="o">.</span><span class="n">join</span><span class="p">(</span><span class="n">parts</span><span class="p">)</span></div>
+
+
+
+<span class="k">def</span><span class="w"> </span><span class="nf">_other_value_text</span><span class="p">(</span><span class="n">value</span><span class="p">:</span> <span class="n">t</span><span class="o">.</span><span class="n">Any</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">str</span><span class="p">:</span>
+<span class="w">    </span><span class="sd">"""Return the text the default encoder writes for a value of a type it has no rule for.</span>
+
+<span class="sd">    That is the value's ``str()`` if its class defines a ``__str__`` of its own (a ``date``, a ``UUID``, a path).</span>
+<span class="sd">    ``object.__str__`` only returns the ``repr()``, which for a plain object, a generator or a function holds a memory</span>
+<span class="sd">    address; such a value is empty. So are ``bytearray`` and ``MappingProxyType``, which only repeat their ``repr()``,</span>
+<span class="sd">    and a ``datetime``, which ``serialize_date`` handles.</span>
+<span class="sd">    """</span>
+    <span class="k">if</span> <span class="n">value</span> <span class="ow">is</span> <span class="kc">None</span> <span class="ow">or</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">value</span><span class="p">,</span> <span class="p">(</span><span class="n">datetime</span><span class="p">,</span> <span class="n">Undefined</span><span class="p">,</span> <span class="nb">bytearray</span><span class="p">,</span> <span class="n">MappingProxyType</span><span class="p">)):</span>
+        <span class="k">return</span> <span class="s2">""</span>
+    <span class="c1"># PyPy 3.8-3.9 defines a custom complex.__str__ instead of inheriting object.__str__.</span>
+    <span class="k">return</span> <span class="s2">""</span> <span class="k">if</span> <span class="nb">type</span><span class="p">(</span><span class="n">value</span><span class="p">)</span><span class="o">.</span><span class="fm">__str__</span> <span class="ow">in</span> <span class="p">(</span><span class="nb">object</span><span class="o">.</span><span class="fm">__str__</span><span class="p">,</span> <span class="nb">complex</span><span class="o">.</span><span class="fm">__str__</span><span class="p">)</span> <span class="k">else</span> <span class="nb">str</span><span class="p">(</span><span class="n">value</span><span class="p">)</span>
+
+
+<span class="k">def</span><span class="w"> </span><span class="nf">_nested_list_leaf_text</span><span class="p">(</span><span class="n">item</span><span class="p">:</span> <span class="n">t</span><span class="o">.</span><span class="n">Any</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">str</span><span class="p">:</span>
+<span class="w">    </span><span class="sd">"""Return the text the default encoder reads from an item of a list nested in a comma list."""</span>
+    <span class="k">if</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">item</span><span class="p">,</span> <span class="nb">bytes</span><span class="p">):</span>
+        <span class="k">return</span> <span class="n">item</span><span class="o">.</span><span class="n">decode</span><span class="p">(</span><span class="s2">"utf-8"</span><span class="p">)</span>
+    <span class="k">if</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">item</span><span class="p">,</span> <span class="nb">bool</span><span class="p">):</span>
+        <span class="k">return</span> <span class="s2">"true"</span> <span class="k">if</span> <span class="n">item</span> <span class="k">else</span> <span class="s2">"false"</span>
+    <span class="k">if</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">item</span><span class="p">,</span> <span class="p">(</span><span class="nb">int</span><span class="p">,</span> <span class="nb">float</span><span class="p">,</span> <span class="n">Decimal</span><span class="p">,</span> <span class="n">Enum</span><span class="p">,</span> <span class="nb">str</span><span class="p">)):</span>
+        <span class="k">return</span> <span class="n">to_js_string</span><span class="p">(</span><span class="n">item</span><span class="p">)</span>
+    <span class="k">return</span> <span class="n">_other_value_text</span><span class="p">(</span><span class="n">item</span><span class="p">)</span>
+</pre></div>
+
+          </div>
+          
+        </div>
+      </div>
+      <div class="sphinxsidebar" role="navigation" aria-label="Main">
+        <div class="sphinxsidebarwrapper">
+<h1 class="logo"><a href="../../../index.html">qs-codec</a></h1>
+
+
+
+
+
+
+
+
+
+<search id="searchbox" style="display: none" role="search">
+    <div class="searchformwrapper">
+    <form class="search" action="../../../search.html" method="get">
+      <input type="text" name="q" aria-labelledby="searchlabel" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" placeholder="Search"/>
+      <input type="submit" value="Go" />
+    </form>
+    </div>
+</search>
+<script>document.getElementById('searchbox').style.display = "block"</script><h3>Navigation</h3>
+<p class="caption" role="heading"><span class="caption-text">Contents:</span></p>
+<ul>
+<li class="toctree-l1"><a class="reference internal" href="../../../README.html">Thread safety</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../../README.html#working-with-urls">Working with URLs</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../../README.html#decoding">Decoding</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../../README.html#encoding">Encoding</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../../README.html#handling-none-values">Handling <code class="docutils literal notranslate"><span class="pre">None</span></code> values</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../../README.html#dealing-with-special-character-sets">Dealing with special character sets</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../../README.html#rfc-3986-rfc-1738-and-whatwg-encoding">RFC 3986, RFC 1738, and WHATWG encoding</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../../README.html#security-compatibility-notes-qs-v6-17-2">Security &amp; compatibility notes (<code class="docutils literal notranslate"><span class="pre">qs</span></code> v6.17.2)</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../../modules.html">qs_codec</a></li>
+</ul>
+
+<div class="relations">
+<h3>Related Topics</h3>
+<ul>
+  <li><a href="../../../index.html">Documentation overview</a><ul>
+  <li><a href="../../index.html">Module code</a><ul>
+  </ul></li>
+  </ul></li>
+</ul>
+</div>
+
+
+
+
+
+
+
+
+        </div>
+      </div>
+      <div class="clearer"></div>
+    </div>
+    <div class="footer">
+      &#169;2026, Klemen Tusar.
+      
+      |
+      Powered by <a href="https://www.sphinx-doc.org/">Sphinx 9.2.0</a>
+      &amp; <a href="https://alabaster.readthedocs.io">Alabaster 1.0.0</a>
+      
+    </div>
+
+    
+
+    
+  </body>
+</html>
