@@ -16,7 +16,6 @@ Nothing in this module mutates caller objects: inputs are shallow-normalized and
 
 from __future__ import annotations
 
-import itertools
 import sys
 import typing as t
 from collections.abc import Mapping as ABCMapping
@@ -362,6 +361,7 @@ def _serialize_uncached_dates(
     active: t.Set[int],
     serialize_date: t.Union[t.Callable[[datetime], t.Optional[str]], str],
     last_completed: t.Optional[t.List[t.Any]] = None,
+    pending: t.Optional[t.List[t.Any]] = None,
 ) -> t.Union[t.List[t.Any], t.Tuple[t.Any, ...]]:
     """Finish the walk with live iterators and materialized prefixes after caching is disabled."""
     list_or_tuple = (list, tuple)
@@ -372,7 +372,17 @@ def _serialize_uncached_dates(
         last_completed.clear()
     while True:
         frame = stack[-1]
-        for entry in frame[1]:
+        iterator = frame[1]
+        exhausted = False
+        while True:
+            if pending:
+                entry = pending.pop()
+            else:
+                try:
+                    entry = next(iterator)
+                except StopIteration:
+                    exhausted = True
+                    break
             # Exact datetimes cannot match (list, tuple) or have dynamic __class__.
             is_exact_date = type(entry) is datetime  # pylint: disable=unidiomatic-typecheck
             if not is_exact_date and isinstance(entry, list_or_tuple):
@@ -389,17 +399,18 @@ def _serialize_uncached_dates(
                 frame[3] = True
             else:
                 frame[2].append(entry)
-        else:
-            source, _, entries, changed = stack.pop()
-            active.discard(id(source))
-            result: t.Union[t.List[t.Any], t.Tuple[t.Any, ...]] = source
-            if changed:
-                result = tuple(entries) if isinstance(source, tuple) else entries
-            if not stack:
-                return result
-            parent = stack[-1]
-            parent[2].append(result)
-            parent[3] = parent[3] or result is not source
+        if not exhausted:
+            continue
+        source, _, entries, changed = stack.pop()
+        active.discard(id(source))
+        result: t.Union[t.List[t.Any], t.Tuple[t.Any, ...]] = source
+        if changed:
+            result = tuple(entries) if isinstance(source, tuple) else entries
+        if not stack:
+            return result
+        parent = stack[-1]
+        parent[2].append(result)
+        parent[3] = parent[3] or result is not source
 
 
 # Taken once, so that a replaced `EncodeUtils.encode` counts as a custom encoder.
@@ -490,6 +501,7 @@ def _serialize_cached_dates(
     active: t.Set[int],
     state: _CommaDatePrepState,
     last_completed: t.List[t.Any],
+    pending: t.List[t.Any],
 ) -> t.Optional[t.Union[t.List[t.Any], t.Tuple[t.Any, ...]]]:
     """Walk trusted entries until complete or until the stack must resume uncached."""
     clean = state.clean
@@ -551,8 +563,8 @@ def _serialize_cached_dates(
             elif done is not None:
                 last_completed.extend((done[0], done[2] if done[2] is not None else list(done[0])))
             state.invalidate()
-            # The tuple iterator drops its replay reference when it advances past the entry.
-            frame[1] = itertools.chain(iter((entry,)), frame[1])
+            # Hand off the entry directly so no wrapper iterator retains it across callbacks.
+            pending.append(entry)
             return None
         else:
             done = stack.pop()
@@ -616,12 +628,13 @@ def _serialize_nested_dates(
         # While caching is enabled, a frame is ineligible exactly when it or a child was changed by a cycle.
         stack: t.List[t.List[t.Any]] = [[value, iter(value), None, False, 0, 1, root_id]]
         last_completed: t.List[t.Any] = []
-        result = _serialize_cached_dates(stack, active, state, last_completed)
+        pending: t.List[t.Any] = []
+        result = _serialize_cached_dates(stack, active, state, last_completed, pending)
         if result is not None:
             return result
         # The cache-enabled walk has returned, so none of its traversal locals
         # can keep previously visited objects alive through later callbacks.
-        return _serialize_uncached_dates(stack, active, serialize_date, last_completed)
+        return _serialize_uncached_dates(stack, active, serialize_date, last_completed, pending)
     finally:
         if owns_state:
             state.invalidate()

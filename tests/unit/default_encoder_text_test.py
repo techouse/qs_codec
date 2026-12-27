@@ -438,3 +438,16 @@ def test_a_generator_value_is_not_consumed() -> None:
     encode({"a": items, "b": [items, [items]]}, EncodeOptions(**_COMMA))
     encode({"a": items, "b": [items]})
     assert list(items) == [1, 2]
+
+
+def test_complex_subclass_with_own_str_is_written() -> None:
+    class _LabeledComplex(complex):
+        def __str__(self) -> str:
+            return f"{self.real:g}+{self.imag:g}i"
+
+    class _PlainComplex(complex):
+        pass
+
+    assert EncodeUtils.encode(_LabeledComplex(1, 2)) == "1%2B2i"
+    assert EncodeUtils.encode(_PlainComplex(1, 2)) == ""
+    assert encode({"a": _LabeledComplex(1, 2), "b": _PlainComplex(1, 2)}) == "a=1%2B2i&b="

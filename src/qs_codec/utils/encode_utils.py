@@ -383,7 +383,8 @@ def _other_value_text(value: t.Any) -> str:
     """
     if value is None or isinstance(value, (datetime, Undefined, bytearray, MappingProxyType)):
         return ""
-    return "" if type(value).__str__ is object.__str__ else str(value)
+    # PyPy 3.8-3.9 defines a custom complex.__str__ instead of inheriting object.__str__.
+    return "" if type(value).__str__ in (object.__str__, complex.__str__) else str(value)
 
 
 def _nested_list_leaf_text(item: t.Any) -> str:

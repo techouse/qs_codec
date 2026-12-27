@@ -1865,3 +1865,11 @@ class TestOverflowProvenanceAndShift:
         # Large arbitrary-precision integers must not coerce to float (OverflowError).
         huge = 10**400
         assert Utils.merge("kept", huge) == ["kept", huge]  # type: ignore[arg-type]
+
+    def test_compact_materializes_sparse_list_inside_tuple(self) -> None:
+        from qs_codec.utils.merge_support import SparseList
+
+        sparse = SparseList()
+        sparse[0] = "a"
+        sparse[2] = "b"
+        assert Utils.compact({"t": (sparse, Undefined(), "z")}) == {"t": (["a", "b"], "z")}
